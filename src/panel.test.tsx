@@ -82,6 +82,37 @@ describe('panel UI states & interactions', () => {
     await view.unmount()
   })
 
+  test('renders Loading skeleton on fresh install (lastSyncedAt === null) instead of flashing EmptyState until first poll completes', async () => {
+    const host = mockHost({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            lastSyncedAt: null,
+            pollError: null
+          })
+      }
+    })
+    const view = await mount(panel, { host })
+    assert.ok(view.findAll({ type: 'Skeleton' }).length >= 2)
+    assert.equal(view.find({ type: 'EmptyState' }), null)
+
+    await view.post(
+      'inbox.updated',
+      makeSnapshot({
+        items: [],
+        lastSyncedAt: 1_700_000_050_000,
+        pollError: null
+      })
+    )
+    assert.equal(view.findAll({ type: 'Skeleton' }).length, 0)
+    assert.ok(view.find({ type: 'EmptyState' }))
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+
   test('renders No-Permission / Unavailable callout when host denies capability', async () => {
     const host = mockHost({
       requests: {

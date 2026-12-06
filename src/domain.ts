@@ -274,7 +274,8 @@ export function extractExternalLinks(
   }
 
   const markdownLinkRe = /\[([^\]]+)\]\(([^)\s]+)\)/g
-  const bareUrlRe = /https?:\/\/[^\s<>"')\]]+/g
+  const bareUrlRe =
+    /https?:\/\/[^\s<>"')\]`\uff08\uff09\u3010\u3011\u300a\u300b\u300c\u300d\u300e\u300f\uff0c\u3002\uff1b\uff1a\uff01\uff1f\u3001]+/g
 
   for (const text of extraTexts) {
     if (!text) {
@@ -287,7 +288,7 @@ export function extractExternalLinks(
     }
     bareUrlRe.lastIndex = 0
     while ((match = bareUrlRe.exec(text)) !== null) {
-      const cleaned = match[0].replace(/[.,;:!?]+$/, '')
+      const cleaned = match[0].replace(/[.,;:!?`）》】」』，。；：！？、]+$/, '')
       addLink(cleaned)
     }
   }
@@ -295,20 +296,26 @@ export function extractExternalLinks(
   return Array.from(seen.values())
 }
 
-function mapOptions(rawOptions: readonly RawQuestionReply[] | undefined): InboxOption[] {
-  const out: InboxOption[] = []
+function filterValidOptions(rawOptions: readonly RawQuestionReply[] | undefined): RawQuestionReply[] {
+  const out: RawQuestionReply[] = []
   for (const opt of rawOptions ?? []) {
     if (!opt || typeof opt.label !== 'string') {
       continue
     }
-    const label = opt.label.trim()
-    if (!label) {
+    if (!opt.label.trim()) {
       continue
     }
-    const detail = typeof opt.detail === 'string' && opt.detail.trim() ? opt.detail.trim() : undefined
-    out.push(detail ? { label, detail } : { label })
+    out.push(opt)
   }
   return out
+}
+
+function mapOptions(validOptions: readonly RawQuestionReply[]): InboxOption[] {
+  return validOptions.map((opt) => {
+    const label = (opt.label as string).trim()
+    const detail = typeof opt.detail === 'string' && opt.detail.trim() ? opt.detail.trim() : undefined
+    return detail ? { label, detail } : { label }
+  })
 }
 
 export function mapDecisionsToQuestions(decisions: readonly RawDecision[] | undefined): InboxQuestion[] {
@@ -323,9 +330,9 @@ export function mapDecisionsToQuestions(decisions: readonly RawDecision[] | unde
         : typeof decision.prompt === 'string' && decision.prompt.trim()
           ? decision.prompt.trim()
           : '请选择批复'
-    const replies = decision.replies ?? []
-    const options = mapOptions(replies)
-    const recommendedIndex = replies.findIndex((reply) => reply?.recommended === true)
+    const validReplies = filterValidOptions(decision.replies)
+    const options = mapOptions(validReplies)
+    const recommendedIndex = validReplies.findIndex((reply) => reply.recommended === true)
     const question: InboxQuestion = {
       prompt,
       options,
@@ -351,8 +358,8 @@ export function mapAskEventQuestions(askQuestions: readonly RawAskQuestion[] | u
         : typeof q.question === 'string' && q.question.trim()
           ? q.question.trim()
           : '请选择批复'
-    const rawChoices = q.options ?? q.replies ?? []
-    const options = mapOptions(rawChoices)
+    const validChoices = filterValidOptions(q.options ?? q.replies)
+    const options = mapOptions(validChoices)
     let recommended: number | undefined
     if (
       typeof q.recommended === 'number' &&
@@ -362,7 +369,7 @@ export function mapAskEventQuestions(askQuestions: readonly RawAskQuestion[] | u
     ) {
       recommended = q.recommended
     } else {
-      const boolIdx = rawChoices.findIndex((choice) => choice?.recommended === true)
+      const boolIdx = validChoices.findIndex((choice) => choice.recommended === true)
       if (boolIdx >= 0 && boolIdx < options.length) {
         recommended = boolIdx
       }
@@ -401,7 +408,7 @@ export function findLatestAskEvent(
   return null
 }
 
-function mergeQuestionDetails(
+export function mergeQuestionDetails(
   fromDecisions: InboxQuestion[],
   fromShow: InboxQuestion[]
 ): InboxQuestion[] {
@@ -426,7 +433,8 @@ function mergeQuestionDetails(
     return {
       ...q,
       options: mergedOptions,
-      recommended: q.recommended ?? showQ.recommended
+      recommended: q.recommended ?? showQ.recommended,
+      multi: Boolean(q.multi || showQ.multi)
     }
   })
 }
@@ -596,7 +604,8 @@ export function buildOwnerReplyMessage(
 export function reconcileRepliedSnapshots(
   items: readonly InboxItem[],
   replied: RepliedSnapshotsMap,
-  nowMs: number
+  nowMs: number,
+  options?: { preserveMissing?: boolean | ReadonlySet<string> }
 ): { visibleItems: InboxItem[]; nextReplied: RepliedSnapshotsMap; changed: boolean } {
   const rawByUid = new Map<string, InboxItem>()
   for (const item of items) {
@@ -609,6 +618,16 @@ export function reconcileRepliedSnapshots(
   for (const [uid, snap] of Object.entries(replied)) {
     const live = rawByUid.get(uid)
     if (!live) {
+      const shouldPreserve =
+        options?.preserveMissing === true
+          ? nowMs - snap.repliedAt < PENDING_ACK_TTL_MS
+          : options?.preserveMissing instanceof Set
+            ? options.preserveMissing.has(uid)
+            : false
+      if (shouldPreserve) {
+        nextReplied[uid] = snap
+        continue
+      }
       changed = true
       continue
     }

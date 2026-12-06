@@ -30,4 +30,5 @@ declare module 'node:child_process' {
 declare var process: {
   env: Record<string, string | undefined>
   argv: string[]
+  execPath: string
 }

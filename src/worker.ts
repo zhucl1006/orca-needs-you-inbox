@@ -2,6 +2,7 @@ import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/w
 import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   buildOwnerReplyMessage,
+  capRepliedSnapshots,
   computeStatusBarState,
   findLatestAskEvent,
   formatReplySummary,
@@ -34,8 +35,9 @@ import {
   type SubmitReplyInput
 } from './protocol.ts'
 
-const POLL_CONCURRENCY = 4
-const POLL_CLI_TIMEOUT_MS = 10_000
+export const POLL_CONCURRENCY = 4
+export const POLL_CLI_TIMEOUT_MS = 10_000
+export const POLL_TOTAL_BUDGET_MS = 20_000
 const SEND_CLI_TIMEOUT_MS = 15_000
 const MAX_ITEM_LIST_PAGES = 5
 const MAX_SHOW_CACHE_ENTRIES = 200
@@ -60,6 +62,8 @@ export type WorkerDeps = {
   cliRunner?: CliRunner
   now?: () => number
   isCheckMode?: boolean
+  pollTotalBudgetMs?: number
+  pollCliTimeoutMs?: number
 }
 
 const activeTeardowns = new Set<() => void>()
@@ -165,13 +169,35 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const cliRunner = deps.cliRunner ?? createNodeCliRunner()
   const now = deps.now ?? (() => Date.now())
   const isCheckMode = deps.isCheckMode ?? detectPluginCheckRuntime()
+  const pollTotalBudgetMs = deps.pollTotalBudgetMs ?? POLL_TOTAL_BUDGET_MS
+  const pollCliTimeoutMs = deps.pollCliTimeoutMs ?? POLL_CLI_TIMEOUT_MS
 
   let disposed = false
+  const lifecycleController = new AbortController()
   let initialized = false
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let activePollController: AbortController | null = null
   let inFlightPoll: Promise<InboxSnapshot> | null = null
   let cachedPluginKey: string | null = null
+
+  let replyEpoch = 0
+  const repliedEpochByUid = new Map<string, number>()
+  let latestRepliedSnapshots: RepliedSnapshotsMap | null = null
+  let stateMutexChain: Promise<void> = Promise.resolve()
+
+  const withStateLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = stateMutexChain
+    let release!: () => void
+    stateMutexChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
 
   let currentSettings: PluginSettingsValues = {
     pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
@@ -294,12 +320,17 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const fetchBotNeedsYouItems = async (
     bot: RawBotSummary,
-    signal: AbortSignal
+    signal: AbortSignal,
+    getRemainingTimeout: () => number | null
   ): Promise<RawBotItem[]> => {
     const items: RawBotItem[] = []
     let cursor: string | null = null
 
     for (let page = 0; page < MAX_ITEM_LIST_PAGES; page++) {
+      const timeoutMs = getRemainingTimeout()
+      if (timeoutMs === null) {
+        throw new InboxRpcError('timeout', `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算。`)
+      }
       const args = ['bot', 'item', 'list', '--bot', bot.id, '--status', 'needs-you', '--limit', '100']
       if (cursor) {
         args.push('--cursor', cursor)
@@ -307,7 +338,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       args.push('--json')
 
       const env = await runOrcaJson<BotItemListResult>(cliRunner, args, {
-        timeoutMs: POLL_CLI_TIMEOUT_MS,
+        timeoutMs,
         signal
       })
       if (!env.ok) {
@@ -331,7 +362,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const fetchShowDetails = async (
     rawItem: RawBotItem,
-    signal: AbortSignal
+    signal: AbortSignal,
+    getRemainingTimeout: () => number | null,
+    checkBudgetExceeded: () => boolean
   ): Promise<RawItemShowResult | null> => {
     const uid = typeof rawItem.uid === 'string' ? rawItem.uid.trim() : ''
     const number = typeof rawItem.number === 'number' ? rawItem.number : NaN
@@ -348,19 +381,27 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       return cached
     }
 
+    const timeoutMs = getRemainingTimeout()
+    if (timeoutMs === null) {
+      return null
+    }
+
     try {
       const env = await runOrcaJson<RawItemShowResult>(
         cliRunner,
         ['bot', 'item', 'show', String(number), '--json'],
-        { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+        { timeoutMs, signal }
       )
       if (env.ok && env.result) {
         setShowCache(cacheKey, env.result)
         return env.result
       }
     } catch (err) {
-      if (signal.aborted) {
-        throw err
+      if (disposed || lifecycleController.signal.aborted) {
+        return null
+      }
+      if (checkBudgetExceeded() || signal.aborted) {
+        return null
       }
       orca.log(`needs-you-inbox: item show #${number} skipped (${shortErrorForLog(err)})`)
     }
@@ -369,20 +410,78 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const runPoll = async (): Promise<InboxSnapshot> => {
     await initializeState()
-    if (disposed || isCheckMode) {
+    if (disposed || lifecycleController.signal.aborted || isCheckMode) {
       return currentSnapshot
     }
+
+    const pollStartEpoch = replyEpoch
+    const deadline = now() + pollTotalBudgetMs
+    let budgetExceeded = false
 
     const controller = new AbortController()
     activePollController = controller
     const signal = controller.signal
 
+    const onLifecycleAbort = (): void => {
+      controller.abort()
+    }
+    if (lifecycleController.signal.aborted) {
+      controller.abort()
+    } else {
+      lifecycleController.signal.addEventListener('abort', onLifecycleAbort, { once: true })
+    }
+
+    const initialRemaining = Math.max(0, deadline - now())
+    const budgetTimer = setTimeout(() => {
+      if (!disposed && !lifecycleController.signal.aborted) {
+        budgetExceeded = true
+        controller.abort()
+      }
+    }, initialRemaining)
+
+    const checkBudgetExceeded = (): boolean => {
+      if (disposed || lifecycleController.signal.aborted) {
+        return false
+      }
+      if (budgetExceeded || now() >= deadline) {
+        budgetExceeded = true
+        if (!controller.signal.aborted) {
+          controller.abort()
+        }
+        return true
+      }
+      return false
+    }
+
+    const getRemainingTimeout = (): number | null => {
+      if (disposed || lifecycleController.signal.aborted) {
+        return null
+      }
+      const remaining = deadline - now()
+      if (remaining <= 0 || budgetExceeded) {
+        budgetExceeded = true
+        if (!controller.signal.aborted) {
+          controller.abort()
+        }
+        return null
+      }
+      return Math.min(pollCliTimeoutMs, Math.max(1, remaining))
+    }
+
     try {
       await loadSettings()
+      const botListTimeout = getRemainingTimeout()
+      if (botListTimeout === null) {
+        if (disposed || lifecycleController.signal.aborted) {
+          return currentSnapshot
+        }
+        throw new InboxRpcError('timeout', `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算。`)
+      }
+
       const botListEnv = await runOrcaJson<BotListResult>(
         cliRunner,
         ['bot', 'list', '--json'],
-        { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+        { timeoutMs: botListTimeout, signal }
       )
       if (!botListEnv.ok) {
         throw new InboxRpcError(
@@ -397,20 +496,29 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       )
 
       const botErrors: string[] = []
+      const succeededBotIds = new Set<string>()
       const botRawPairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
 
       await mapWithConcurrency(bots, POLL_CONCURRENCY, async (bot) => {
-        if (signal.aborted) {
+        if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
         try {
-          const items = await fetchBotNeedsYouItems(bot, signal)
+          const items = await fetchBotNeedsYouItems(bot, signal, getRemainingTimeout)
+          if (disposed || lifecycleController.signal.aborted) {
+            return
+          }
+          succeededBotIds.add(bot.id)
           for (const rawItem of items) {
             botRawPairs.push({ bot, rawItem })
           }
         } catch (err) {
-          if (signal.aborted) {
-            throw err
+          if (disposed || lifecycleController.signal.aborted) {
+            return
+          }
+          if (checkBudgetExceeded() || signal.aborted) {
+            budgetExceeded = true
+            return
           }
           const code = shortErrorForLog(err)
           orca.log(`needs-you-inbox: poll bot ${bot.name} failed (${code})`)
@@ -418,7 +526,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       })
 
-      if (signal.aborted || disposed) {
+      if (disposed || lifecycleController.signal.aborted) {
         return currentSnapshot
       }
 
@@ -426,52 +534,107 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         botRawPairs,
         POLL_CONCURRENCY,
         async ({ bot, rawItem }) => {
-          const showResult = await fetchShowDetails(rawItem, signal)
+          if (disposed || lifecycleController.signal.aborted) {
+            return null
+          }
+          const showResult = await fetchShowDetails(
+            rawItem,
+            signal,
+            getRemainingTimeout,
+            checkBudgetExceeded
+          )
+          if (disposed || lifecycleController.signal.aborted) {
+            return null
+          }
           return mapRawItemToInboxItem(rawItem, bot, showResult, now())
         }
       )
 
-      if (signal.aborted || disposed) {
+      if (disposed || lifecycleController.signal.aborted) {
         return currentSnapshot
       }
 
       const rawMappedItems = mappedMaybe.filter((item): item is InboxItem => item !== null)
       const nowMs = now()
+      const allBotsSucceeded =
+        botErrors.length === 0 && !budgetExceeded && succeededBotIds.size === bots.length
+      const allBotsFailed = bots.length > 0 && succeededBotIds.size === 0
 
-      const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-        await safeStorageGet(STORAGE_KEY_REPLIED)
-      )
-      const { visibleItems, nextReplied, changed: repliedChanged } = reconcileRepliedSnapshots(
-        rawMappedItems,
-        storedReplied,
-        nowMs
-      )
-      if (repliedChanged) {
-        await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
+      let pollError: string | null = null
+      if (budgetExceeded) {
+        const budgetDetail =
+          bots.length > 0 && succeededBotIds.size < bots.length
+            ? `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算（已完成 ${succeededBotIds.size}/${bots.length} 个 Bot）`
+            : `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算，部分详情加载已跳过`
+        pollError =
+          botErrors.length > 0
+            ? `部分 Bot 轮询失败：${[...botErrors, budgetDetail].join('；')}`
+            : budgetDetail
+      } else if (allBotsFailed) {
+        pollError = `全部 Bot 轮询失败（${botErrors.join('；')}）`
+      } else if (botErrors.length > 0) {
+        pollError = `部分 Bot 轮询失败：${botErrors.join('；')}`
       }
 
-      const allBotsFailed = bots.length > 0 && botErrors.length === bots.length
-      const nextItems = allBotsFailed ? currentSnapshot.items : visibleItems
-      const pollError = allBotsFailed
-        ? `全部 Bot 轮询失败（${botErrors.join('；')}）`
-        : botErrors.length > 0
-          ? `部分 Bot 轮询失败：${botErrors.join('；')}`
-          : null
+      let epochAfterInitialReconcile = replyEpoch
+      let reconciledItems = await withStateLock(async () => {
+        const rawUids = new Set(rawMappedItems.map((item) => item.uid))
+        const preservedFromUnsyncedBots = allBotsSucceeded
+          ? []
+          : currentSnapshot.items.filter(
+              (item) => !succeededBotIds.has(item.botId) && !rawUids.has(item.uid)
+            )
+        const candidateItems = allBotsFailed
+          ? currentSnapshot.items
+          : [...rawMappedItems, ...preservedFromUnsyncedBots]
 
-      const nextSnapshot: InboxSnapshot = {
-        items: sortInboxItems(nextItems),
-        lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
-        pollError,
-        pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-        notificationsEnabled: currentSettings.notificationsEnabled
-      }
+        let preserveMissing: boolean | ReadonlySet<string> = true
+        if (allBotsSucceeded) {
+          const concurrentUids = new Set<string>()
+          for (const [uid, epoch] of repliedEpochByUid.entries()) {
+            if (epoch > pollStartEpoch) {
+              concurrentUids.add(uid)
+            }
+          }
+          preserveMissing = concurrentUids
+        }
 
-      if (!allBotsFailed) {
+        const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
+          await safeStorageGet(STORAGE_KEY_REPLIED)
+        )
+        const { visibleItems, nextReplied, changed: repliedChanged } = reconcileRepliedSnapshots(
+          candidateItems,
+          storedReplied,
+          nowMs,
+          { preserveMissing }
+        )
+        latestRepliedSnapshots = nextReplied
+        for (const uid of Array.from(repliedEpochByUid.keys())) {
+          if (!(uid in nextReplied)) {
+            repliedEpochByUid.delete(uid)
+          }
+        }
+        if (repliedChanged) {
+          await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
+        }
+        epochAfterInitialReconcile = replyEpoch
+        return visibleItems
+      })
+
+      if (!allBotsFailed && !disposed && !lifecycleController.signal.aborted) {
         const storedNotified = parseStoredRecord<number>(
           await safeStorageGet(STORAGE_KEY_NOTIFIED)
         ) as NotifiedKeysMap
+        if (replyEpoch !== epochAfterInitialReconcile && latestRepliedSnapshots) {
+          reconciledItems = reconcileRepliedSnapshots(
+            reconciledItems,
+            latestRepliedSnapshots,
+            now(),
+            { preserveMissing: true }
+          ).visibleItems
+        }
         const { toNotify, nextNotified, changed: notifiedChanged } = selectItemsToNotify(
-          nextSnapshot.items,
+          reconciledItems,
           storedNotified,
           currentSettings.notificationsEnabled,
           nowMs
@@ -480,8 +643,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           await safeStorageSet(STORAGE_KEY_NOTIFIED, nextNotified as unknown as JsonValue)
         }
         for (const item of toNotify) {
-          if (disposed) {
+          if (disposed || lifecycleController.signal.aborted) {
             break
+          }
+          if (replyEpoch !== epochAfterInitialReconcile && latestRepliedSnapshots) {
+            const stillVisible = reconcileRepliedSnapshots(
+              [item],
+              latestRepliedSnapshots,
+              now(),
+              { preserveMissing: true }
+            ).visibleItems
+            if (stillVisible.length === 0) {
+              continue
+            }
           }
           const summary = item.title
           try {
@@ -495,43 +669,90 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
-      currentSnapshot = nextSnapshot
-      await safeStorageSet(
-        STORAGE_KEY_CACHED,
-        truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
-      )
-      await safeUpdateStatusBar(nextSnapshot)
-      if (!disposed) {
-        orca.panels.post('inbox.updated', nextSnapshot)
-      }
-      return nextSnapshot
-    } catch (err) {
-      if (signal.aborted || disposed) {
-        return currentSnapshot
-      }
-      const errCode = shortErrorForLog(err)
-      orca.log(`needs-you-inbox: poll failed (${errCode})`)
-      const nextSnapshot: InboxSnapshot = {
-        ...currentSnapshot,
-        pollError: toUserErrorMessage(err),
-        pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-        notificationsEnabled: currentSettings.notificationsEnabled
-      }
-      currentSnapshot = nextSnapshot
-      try {
+      return await withStateLock(async () => {
+        if (disposed || lifecycleController.signal.aborted) {
+          return currentSnapshot
+        }
+        let finalItems = reconciledItems
+        if (replyEpoch !== epochAfterInitialReconcile) {
+          const latestReplied =
+            latestRepliedSnapshots ??
+            parseStoredRecord<RepliedSnapshotsMap[string]>(
+              await safeStorageGet(STORAGE_KEY_REPLIED)
+            )
+          finalItems = reconcileRepliedSnapshots(finalItems, latestReplied, now(), {
+            preserveMissing: true
+          }).visibleItems
+        }
+        const nextSnapshot: InboxSnapshot = {
+          items: sortInboxItems(finalItems),
+          lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
+          pollError,
+          pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+          notificationsEnabled: currentSettings.notificationsEnabled
+        }
+        currentSnapshot = nextSnapshot
         await safeStorageSet(
           STORAGE_KEY_CACHED,
           truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
         )
-      } catch {
-        // Permission error already captured in pollError
+        await safeUpdateStatusBar(nextSnapshot)
+        if (!disposed) {
+          orca.panels.post('inbox.updated', nextSnapshot)
+        }
+        return nextSnapshot
+      })
+    } catch (err) {
+      if (disposed || lifecycleController.signal.aborted) {
+        return currentSnapshot
       }
-      await safeUpdateStatusBar(nextSnapshot)
-      if (!disposed) {
-        orca.panels.post('inbox.updated', nextSnapshot)
-      }
-      return nextSnapshot
+      checkBudgetExceeded()
+      const errCode = shortErrorForLog(err)
+      orca.log(`needs-you-inbox: poll failed (${errCode})`)
+      const rawErrMsg = toUserErrorMessage(err)
+      const errMsg =
+        budgetExceeded && !rawErrMsg.includes('预算')
+          ? `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算：${rawErrMsg}`
+          : rawErrMsg
+
+      return await withStateLock(async () => {
+        if (disposed || lifecycleController.signal.aborted) {
+          return currentSnapshot
+        }
+        let preservedItems = currentSnapshot.items
+        if (latestRepliedSnapshots) {
+          preservedItems = reconcileRepliedSnapshots(
+            preservedItems,
+            latestRepliedSnapshots,
+            now(),
+            { preserveMissing: true }
+          ).visibleItems
+        }
+        const nextSnapshot: InboxSnapshot = {
+          ...currentSnapshot,
+          items: preservedItems,
+          pollError: errMsg,
+          pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+          notificationsEnabled: currentSettings.notificationsEnabled
+        }
+        currentSnapshot = nextSnapshot
+        try {
+          await safeStorageSet(
+            STORAGE_KEY_CACHED,
+            truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
+          )
+        } catch {
+          // Permission error already captured in pollError
+        }
+        await safeUpdateStatusBar(nextSnapshot)
+        if (!disposed) {
+          orca.panels.post('inbox.updated', nextSnapshot)
+        }
+        return nextSnapshot
+      })
     } finally {
+      clearTimeout(budgetTimer)
+      lifecycleController.signal.removeEventListener('abort', onLifecycleAbort)
       if (activePollController === controller) {
         activePollController = null
       }
@@ -578,7 +799,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     const showEnv = await runOrcaJson<RawItemShowResult>(
       cliRunner,
       ['bot', 'item', 'show', String(input.itemNumber), '--json'],
-      { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+      { timeoutMs: pollCliTimeoutMs, signal }
     )
     if (!showEnv.ok || !showEnv.result?.item) {
       const code = showEnv.ok ? 'action_failed' : showEnv.error.code || 'action_failed'
@@ -651,7 +872,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const openEnv = await runOrcaJson<unknown>(
         cliRunner,
         ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
-        { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+        { timeoutMs: pollCliTimeoutMs, signal }
       )
       if (!openEnv.ok) {
         throw new InboxRpcError(
@@ -674,34 +895,40 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       throw new InboxRpcError(code, sendEnv.error.message || '批复投递失败，草稿已保留。')
     }
 
-    // Step 3: Optimistic removal & Pending-Ack snapshot persistence.
-    const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-      await safeStorageGet(STORAGE_KEY_REPLIED)
-    )
-    const nextReplied: RepliedSnapshotsMap = {
-      ...storedReplied,
-      [input.uid]: {
-        version: liveVersion,
-        askEventId: liveAskEventId,
-        repliedAt: now(),
-        summary
-      }
-    }
-    await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
+    // Step 3: Serialized optimistic removal & Pending-Ack snapshot persistence.
+    const nextSnapshot = await withStateLock(async () => {
+      const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
+        await safeStorageGet(STORAGE_KEY_REPLIED)
+      )
+      const nextReplied = capRepliedSnapshots({
+        ...storedReplied,
+        [input.uid]: {
+          version: liveVersion,
+          askEventId: liveAskEventId,
+          repliedAt: now(),
+          summary
+        }
+      })
+      replyEpoch++
+      repliedEpochByUid.set(input.uid, replyEpoch)
+      latestRepliedSnapshots = nextReplied
+      await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
 
-    const nextSnapshot: InboxSnapshot = {
-      ...currentSnapshot,
-      items: currentSnapshot.items.filter((item) => item.uid !== input.uid)
-    }
-    currentSnapshot = nextSnapshot
-    await safeStorageSet(
-      STORAGE_KEY_CACHED,
-      truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
-    )
-    await safeUpdateStatusBar(nextSnapshot)
-    if (!disposed) {
-      orca.panels.post('inbox.updated', nextSnapshot)
-    }
+      const updatedSnapshot: InboxSnapshot = {
+        ...currentSnapshot,
+        items: currentSnapshot.items.filter((item) => item.uid !== input.uid)
+      }
+      currentSnapshot = updatedSnapshot
+      await safeStorageSet(
+        STORAGE_KEY_CACHED,
+        truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
+      )
+      await safeUpdateStatusBar(updatedSnapshot)
+      if (!disposed) {
+        orca.panels.post('inbox.updated', updatedSnapshot)
+      }
+      return updatedSnapshot
+    })
     orca.log(`needs-you-inbox: submitReply #${input.itemNumber} (v${liveVersion}) accepted`)
     return { ok: true as const, snapshot: nextSnapshot }
   }
@@ -715,7 +942,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     const env = await runOrcaJson<unknown>(
       cliRunner,
       ['bot', 'chats', 'open', cleanChatId, '--bot', cleanBotId, '--focus', '--json'],
-      { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+      { timeoutMs: pollCliTimeoutMs, signal }
     )
     if (!env.ok) {
       throw new InboxRpcError('unavailable', env.error.message || '无法打开原会话。')
@@ -732,7 +959,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         const listEnv = await runOrcaJson<PluginListResult>(
           cliRunner,
           ['plugin', 'list', '--json'],
-          { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+          { timeoutMs: pollCliTimeoutMs, signal }
         )
         if (listEnv.ok) {
           const match = (listEnv.result?.plugins ?? []).find((p) =>
@@ -747,7 +974,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         const openEnv = await runOrcaJson<unknown>(
           cliRunner,
           ['plugin', 'open', cachedPluginKey, '--panel', PANEL_ID, '--json'],
-          { timeoutMs: POLL_CLI_TIMEOUT_MS, signal }
+          { timeoutMs: pollCliTimeoutMs, signal }
         )
         if (!openEnv.ok && openEnv.error.code !== 'no_workspace') {
           orca.log(`needs-you-inbox: plugin open failed (${openEnv.error.code ?? 'unknown'})`)
@@ -811,18 +1038,23 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       void (async () => {
         try {
           const nextSettings = await loadSettings()
-          currentSnapshot = {
-            ...currentSnapshot,
-            pollIntervalSeconds: nextSettings.pollIntervalSeconds,
-            notificationsEnabled: nextSettings.notificationsEnabled
-          }
-          await safeStorageSet(
-            STORAGE_KEY_CACHED,
-            truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-          )
-          if (!disposed) {
-            orca.panels.post('inbox.updated', currentSnapshot)
-          }
+          await withStateLock(async () => {
+            if (disposed) {
+              return
+            }
+            currentSnapshot = {
+              ...currentSnapshot,
+              pollIntervalSeconds: nextSettings.pollIntervalSeconds,
+              notificationsEnabled: nextSettings.notificationsEnabled
+            }
+            await safeStorageSet(
+              STORAGE_KEY_CACHED,
+              truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
+            )
+            if (!disposed) {
+              orca.panels.post('inbox.updated', currentSnapshot)
+            }
+          })
           scheduleNextPoll()
         } catch (err) {
           orca.log(`needs-you-inbox: settings reload failed (${shortErrorForLog(err)})`)
@@ -833,6 +1065,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const teardown = (): void => {
     disposed = true
+    lifecycleController.abort()
     clearPollTimer()
     if (activePollController) {
       activePollController.abort()
