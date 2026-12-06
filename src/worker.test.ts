@@ -1,10 +1,13 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
-import type { CliRunner } from './cli.ts'
+import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   classifyLinkKind,
+  extractExternalLinks,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
+  mapRawItemToInboxItem,
+  mergeQuestionDetails,
   pruneNotifiedKeys,
   sanitizeExternalUrl
 } from './domain.ts'
@@ -92,6 +95,7 @@ async function flushAsync(): Promise<void> {
 
 describe('worker & domain behavior', () => {
   afterEach(() => {
+    workerModule.deactivate()
     workerModule.setWorkerTestDeps(undefined)
   })
 
@@ -129,6 +133,91 @@ describe('worker & domain behavior', () => {
       }
     ])
     assert.equal(fromShow[0].recommended, 0)
+
+    // Skipped empty/whitespace labels must not shift recommendedIndex
+    const withEmptyReplies = mapDecisionsToQuestions([
+      {
+        question: 'Choose target',
+        replies: [
+          { label: '' },
+          { label: '   ' },
+          { label: 'Canary', recommended: true },
+          { label: 'Full rollout', recommended: false }
+        ]
+      }
+    ])
+    assert.deepEqual(
+      withEmptyReplies[0].options.map((o) => o.label),
+      ['Canary', 'Full rollout']
+    )
+    assert.equal(withEmptyReplies[0].recommended, 0)
+
+    // mergeQuestionDetails preserves multi: true from showQ when item list omits multi
+    const mergedMulti = mergeQuestionDetails(
+      mapDecisionsToQuestions([
+        {
+          question: 'Select checks',
+          replies: [{ label: 'Lint' }, { label: 'Unit' }]
+        }
+      ]),
+      mapAskEventQuestions([
+        {
+          prompt: 'Select checks',
+          multi: true,
+          options: [
+            { label: 'Lint', detail: 'Run linter' },
+            { label: 'Unit', detail: 'Run tests' }
+          ]
+        }
+      ])
+    )
+    assert.equal(mergedMulti[0].multi, true)
+    assert.equal(mergedMulti[0].options[0].detail, 'Run linter')
+
+    const mappedItemWithShowMulti = mapRawItemToInboxItem(
+      makeRawItem({
+        question: {
+          eventId: 'ev-m',
+          text: 'Pick',
+          decisions: [{ question: 'Gates', replies: [{ label: 'A' }, { label: 'B' }] }]
+        }
+      }),
+      { id: 'bot-1', name: 'qa-bot' },
+      {
+        item: null,
+        events: [
+          {
+            id: 'ev-m',
+            kind: 'commented',
+            data: {
+              ask: {
+                questions: [{ prompt: 'Gates', multi: true, options: [{ label: 'A' }, { label: 'B' }] }]
+              }
+            }
+          }
+        ]
+      }
+    )
+    assert.equal(mappedItemWithShowMulti?.questions[0].multi, true)
+
+    // extractExternalLinks strips trailing full-width CJK punctuation & backticks while enforcing http/https
+    const extracted = extractExternalLinks(undefined, [
+      '请核查（https://github.com/example/repo/pull/18）。详见 `https://github.com/example/repo/issues/9`、' +
+        '【https://www.notion.so/team/spec-1】，《https://example.com/guide》；' +
+        '备选：https://example.com/a？以及 https://example.com/b！还有 https://example.com/c：javascript:alert(1)'
+    ])
+    assert.deepEqual(
+      extracted.map((l) => l.url),
+      [
+        'https://github.com/example/repo/pull/18',
+        'https://github.com/example/repo/issues/9',
+        'https://www.notion.so/team/spec-1',
+        'https://example.com/guide',
+        'https://example.com/a',
+        'https://example.com/b',
+        'https://example.com/c'
+      ]
+    )
   })
 
   test('AC-01: aggregates across bots including paused, paginates, caches item show, and updates statusBar tones', async () => {
@@ -759,5 +848,583 @@ describe('worker & domain behavior', () => {
     assert.equal(host.data().storage[STORAGE_KEY_REPLIED], undefined)
 
     await worker.deactivate()
+  })
+
+  test('AC-01 (P1-1): enforces per-poll total budget across multi-wave bots, aborts in-flight CLI, preserves healthy bots, and sets degraded statusBar', async () => {
+    assert.equal(workerModule.POLL_TOTAL_BUDGET_MS, 20_000)
+    const bots = Array.from({ length: 12 }, (_, idx) => ({
+      id: `bot-${idx + 1}`,
+      name: `worker-bot-${idx + 1}`,
+      paused: false
+    }))
+    let sawAborted = false
+
+    const { runner } = createFakeRunner((args, options) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botId = args[args.indexOf('--bot') + 1]
+        const botNum = Number(botId.replace('bot-', ''))
+        return new Promise<string>((resolve, reject) => {
+          const onAbort = () => {
+            sawAborted = true
+            clearTimeout(timer)
+            reject(new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。'))
+          }
+          if (options.signal?.aborted) {
+            onAbort()
+            return
+          }
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+          const timer = setTimeout(() => {
+            options.signal?.removeEventListener('abort', onAbort)
+            resolve(
+              okJson({
+                items: [makeRawItem({ uid: `u-b${botNum}`, number: 200 + botNum, updatedAt: 1000 + botNum })],
+                nextCursor: null
+              })
+            )
+          }, 35)
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        return okJson({
+          item: makeRawItem({ uid: `u-b${num - 200}`, number: num }),
+          events: []
+        })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      pollTotalBudgetMs: 90,
+      pollCliTimeoutMs: 500
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const startMs = Date.now()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await new Promise((r) => setTimeout(r, 120))
+      const state = await worker.request('inbox.getState')
+      const elapsedMs = Date.now() - startMs
+
+      assert.equal(sawAborted, true, 'in-flight wave 3 CLI calls should be aborted when budget expires')
+      assert.ok(elapsedMs < 200, `poll should stop near budget, took ${elapsedMs}ms`)
+      assert.equal(state.items.length, 8, 'healthy bots from waves 1 and 2 must be preserved')
+      assert.ok(state.pollError, 'pollError must be non-null on total budget exceedance')
+
+      const statusCalls = host.callsOf('statusBar.update') as Array<{
+        text: string
+        icon: string
+        tone: string
+        tooltip: string
+      }>
+      const lastStatus = statusCalls[statusCalls.length - 1]
+      assert.equal(lastStatus.text, 'Needs You: 8 (!)')
+      assert.equal(lastStatus.icon, 'warning')
+      assert.equal(lastStatus.tone, 'danger')
+      assert.match(lastStatus.tooltip, /Poll failed:/)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('AC-01 (P1-1): zero-item budget timeout sets Needs You: ! and deactivate() during in-flight poll exits cleanly without spurious error or leaked timer', async () => {
+    let sawZeroItemAbort = false
+    const { runner: slowFirstWaveRunner } = createFakeRunner((args, options) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-slow', name: 'slow-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return new Promise<string>((_resolve, reject) => {
+          const onAbort = () => {
+            sawZeroItemAbort = true
+            reject(new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。'))
+          }
+          if (options.signal?.aborted) {
+            onAbort()
+            return
+          }
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: slowFirstWaveRunner,
+      pollTotalBudgetMs: 45,
+      pollCliTimeoutMs: 500
+    })
+    const hostZero = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const workerZero = await mountWorker(workerModule, { host: hostZero })
+    try {
+      await new Promise((r) => setTimeout(r, 70))
+      const stateZero = await workerZero.request('inbox.getState')
+      assert.equal(sawZeroItemAbort, true)
+      assert.equal(stateZero.items.length, 0)
+      assert.ok(stateZero.pollError)
+      const statusCalls = hostZero.callsOf('statusBar.update') as Array<{
+        text: string
+        icon: string
+        tone: string
+      }>
+      const last = statusCalls[statusCalls.length - 1]
+      assert.equal(last.text, 'Needs You: !')
+      assert.equal(last.icon, 'warning')
+      assert.equal(last.tone, 'danger')
+    } finally {
+      await workerZero.deactivate()
+    }
+
+    // Now verify deactivate() during in-flight poll aborts cleanly without degraded error or leaked budget timer
+    let sawDeactivateAbort = false
+    const { runner: deactivateRunner } = createFakeRunner((args, options) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-1', name: 'active-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return new Promise<string>((_resolve, reject) => {
+          const onAbort = () => {
+            sawDeactivateAbort = true
+            reject(new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。'))
+          }
+          if (options.signal?.aborted) {
+            onAbort()
+            return
+          }
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: deactivateRunner,
+      pollTotalBudgetMs: 60,
+      pollCliTimeoutMs: 500
+    })
+    const hostDeact = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const workerDeact = await mountWorker(workerModule, { host: hostDeact })
+    await new Promise((r) => setTimeout(r, 15))
+    await workerDeact.deactivate()
+    assert.equal(sawDeactivateAbort, true)
+
+    // Wait past pollTotalBudgetMs (60ms) to prove budgetTimer was cleared and no spurious updates fire
+    await new Promise((r) => setTimeout(r, 75))
+    const deactStatusCalls = hostDeact.callsOf('statusBar.update') as Array<{
+      text: string
+      icon: string
+    }>
+    assert.equal(
+      deactStatusCalls.some((s) => s.icon === 'warning' || s.text.includes('!')),
+      false,
+      'deactivate() must not trigger degraded statusBar warning'
+    )
+    assert.equal(
+      workerDeact.posts.some(
+        (p) => p.event === 'inbox.updated' && Boolean((p.payload as { pollError?: unknown })?.pollError)
+      ),
+      false,
+      'deactivate() must not broadcast spurious pollError'
+    )
+  })
+
+  test('AC-04 (P1-2): concurrent submitReply while runPoll is suspended in notifications.show never resurrects replied item and skips notifying already-replied items', async () => {
+    let notifyEnteredResolve!: () => void
+    const notifyEntered = new Promise<void>((resolve) => {
+      notifyEnteredResolve = resolve
+    })
+    let releaseNotification!: () => void
+    const notificationGate = new Promise<void>((resolve) => {
+      releaseNotification = resolve
+    })
+
+    const rawItem1 = makeRawItem({
+      uid: 'u-race-1',
+      number: 301,
+      version: 1,
+      updatedAt: 2000,
+      question: { eventId: 'ev-301', text: 'Approve #1?', decisions: [] }
+    })
+    const rawItem2 = makeRawItem({
+      uid: 'u-race-2',
+      number: 302,
+      version: 1,
+      updatedAt: 1000,
+      question: { eventId: 'ev-302', text: 'Approve #2?', decisions: [] }
+    })
+    let returnItems = false
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-1', name: 'release-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return okJson({ items: returnItems ? [rawItem1, rawItem2] : [], nextCursor: null })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        const target = num === 301 ? rawItem1 : rawItem2
+        const evId = num === 301 ? 'ev-301' : 'ev-302'
+        return okJson({
+          item: target,
+          events: [{ id: evId, kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+        })
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        return okJson({ accepted: true })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_700_000_500_000 })
+    const host = mockHost({
+      settings: { pollIntervalSeconds: 60, notificationsEnabled: true }
+    })
+
+    let notifyCallCount = 0
+    const origDefault = workerModule.default
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          const wrappedHost: OrcaWorkerApi['host'] = {
+            ...orca.host,
+            call: (async (method: string, params?: unknown) => {
+              if (method === 'notifications.show') {
+                notifyCallCount++
+                if (notifyCallCount === 1) {
+                  notifyEnteredResolve()
+                  await notificationGate
+                }
+              }
+              return (orca.host.call as (m: string, p?: unknown) => Promise<unknown>)(method, params)
+            }) as OrcaWorkerApi['host']['call']
+          }
+          return origDefault({ ...orca, host: wrappedHost })
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+    try {
+      await flushAsync()
+      returnItems = true
+      const refreshPromise = worker.request('inbox.refresh')
+      await notifyEntered
+
+      // While runPoll is paused in notifications.show for #301, user replies to BOTH #301 and #302!
+      const submitRes1 = await worker.request('inbox.submitReply', {
+        uid: 'u-race-1',
+        itemNumber: 301,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000301',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-301',
+        submissionId: 'sub-race-301',
+        answers: [],
+        customText: 'Approved 301'
+      })
+      assert.equal(submitRes1.snapshot.items.length, 0)
+
+      const submitRes2 = await worker.request('inbox.submitReply', {
+        uid: 'u-race-2',
+        itemNumber: 302,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000302',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-302',
+        submissionId: 'sub-race-302',
+        answers: [],
+        customText: 'Approved 302'
+      })
+      assert.equal(submitRes2.snapshot.items.length, 0)
+      const postsAfterSubmit = worker.posts.length
+
+      // Release notifications.show: #302 notification must be skipped and neither item may resurrect!
+      releaseNotification()
+      await refreshPromise
+
+      assert.equal(notifyCallCount, 1, 'already-replied #302 should not trigger notifications.show')
+      const finalState = await worker.request('inbox.getState')
+      assert.equal(finalState.items.length, 0, 'replied items must NOT resurrect after in-flight poll finishes')
+
+      const statusCalls = host.callsOf('statusBar.update') as Array<{ text: string }>
+      assert.equal(statusCalls[statusCalls.length - 1].text, 'Needs You: 0')
+
+      const laterPosts = worker.posts.slice(postsAfterSubmit).filter((p) => p.event === 'inbox.updated')
+      for (const post of laterPosts) {
+        const snap = post.payload as { items: unknown[] }
+        assert.equal(snap.items.length, 0, 'inbox.updated must never broadcast resurrected items')
+      }
+    } finally {
+      releaseNotification()
+      await worker.deactivate()
+    }
+  })
+
+  test('AC-04 (P1-2): concurrent submitReply racing with runPoll STORAGE_KEY_REPLIED cleanup write preserves new Pending-Ack entry', async () => {
+    let cleanupSetEnteredResolve!: () => void
+    const cleanupSetEntered = new Promise<void>((resolve) => {
+      cleanupSetEnteredResolve = resolve
+    })
+    let releaseCleanupSet!: () => void
+    const cleanupSetGate = new Promise<void>((resolve) => {
+      releaseCleanupSet = resolve
+    })
+
+    const liveItemA = makeRawItem({
+      uid: 'u-live-a',
+      number: 401,
+      version: 2,
+      question: { eventId: 'ev-401', text: 'Approve A?', decisions: [] }
+    })
+    const liveItemB = makeRawItem({
+      uid: 'u-live-b',
+      number: 402,
+      version: 1,
+      question: { eventId: 'ev-402', text: 'Approve B?', decisions: [] }
+    })
+
+    let showEnteredResolve!: () => void
+    const showEntered = new Promise<void>((resolve) => {
+      showEnteredResolve = resolve
+    })
+    let releaseShow!: () => void
+    const showGate = new Promise<void>((resolve) => {
+      releaseShow = resolve
+    })
+    let gateShowOnce = false
+    let gateRepliedCleanupWriteOnce = false
+
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-1', name: 'release-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        // Note: 'u-obsolete' from initial STORAGE_KEY_REPLIED is absent -> repliedChanged = true!
+        return okJson({ items: [liveItemA, liveItemB], nextCursor: null })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        if (gateShowOnce && num === 401) {
+          gateShowOnce = false
+          showEnteredResolve()
+          await showGate
+        }
+        const target = num === 401 ? liveItemA : liveItemB
+        const evId = target.question?.eventId ?? (num === 401 ? 'ev-401' : 'ev-402')
+        return okJson({
+          item: target,
+          events: [{ id: evId, kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+        })
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        return okJson({ accepted: true })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    const nowMs = 1_700_000_600_000
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => nowMs })
+    const host = mockHost({
+      settings: { pollIntervalSeconds: 60, notificationsEnabled: false },
+      storage: {
+        [STORAGE_KEY_REPLIED]: {
+          'u-obsolete-1': {
+            version: 1,
+            askEventId: 'ev-old-1',
+            repliedAt: nowMs - 10_000,
+            summary: 'Old 1'
+          }
+        }
+      }
+    })
+
+    const origDefault = workerModule.default
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          const wrappedStorage: OrcaWorkerApi['storage'] = {
+            ...orca.storage,
+            async set(key, value) {
+              if (key === STORAGE_KEY_REPLIED && gateRepliedCleanupWriteOnce) {
+                gateRepliedCleanupWriteOnce = false
+                cleanupSetEnteredResolve()
+                await cleanupSetGate
+              }
+              return orca.storage.set(key, value)
+            }
+          }
+          return origDefault({ ...orca, storage: wrappedStorage })
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+
+    try {
+      await flushAsync()
+      // Seed another obsolete entry to force repliedChanged === true on refresh,
+      // and test BOTH race windows in one poll:
+      // 1) submitReply(u-live-a) commits while runPoll is in item show (before cleanup)
+      // 2) submitReply(u-live-b) is invoked while runPoll is mid-write in storage.set(STORAGE_KEY_REPLIED)
+      await host.data()
+      showCacheResetViaVersionBump()
+
+      function showCacheResetViaVersionBump() {
+        liveItemA.version = 3
+        liveItemA.question = {
+          eventId: 'ev-401-v3',
+          gist: 'Need approval',
+          text: 'Approve A v3?',
+          decisions: []
+        }
+      }
+
+      // Put an obsolete entry in storage by submitting on a temporary item or pre-existing state:
+      // Actually u-obsolete-1 was already cleaned on initial poll; let's reply to u-live-b first, then remove u-live-b from list!
+      await worker.request('inbox.submitReply', {
+        uid: 'u-live-b',
+        itemNumber: 402,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000402',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-402',
+        submissionId: 'sub-prep-402',
+        answers: [],
+        customText: 'Prep'
+      })
+      // Now advance u-live-b to v2 so runPoll sees version mismatch on u-live-b -> repliedChanged === true!
+      liveItemB.version = 2
+      liveItemB.question = {
+        eventId: 'ev-402-v2',
+        gist: 'Need approval',
+        text: 'Approve B v2?',
+        decisions: []
+      }
+
+      gateShowOnce = true
+
+      const refreshPromise = worker.request('inbox.refresh')
+      await showEntered
+
+      // Race 1: submitReply for u-live-a (v3) while runPoll is suspended in item show
+      await worker.request('inbox.submitReply', {
+        uid: 'u-live-a',
+        itemNumber: 401,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000401',
+        expectedVersion: 3,
+        expectedAskEventId: 'ev-401-v3',
+        submissionId: 'sub-race-401',
+        answers: [],
+        customText: 'Reply A during show'
+      })
+
+      gateRepliedCleanupWriteOnce = true
+      releaseShow()
+      await cleanupSetEntered
+
+      // Race 2: submitReply for u-live-b (v2) while runPoll is suspended inside storage.set(STORAGE_KEY_REPLIED)!
+      const concurrentSubmitB = worker.request('inbox.submitReply', {
+        uid: 'u-live-b',
+        itemNumber: 402,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000402',
+        expectedVersion: 2,
+        expectedAskEventId: 'ev-402-v2',
+        submissionId: 'sub-race-402',
+        answers: [],
+        customText: 'Reply B during cleanup write'
+      })
+
+      // Give submitReply(B) time to finish its CLI calls and queue on the state mutex
+      await flushAsync()
+      releaseCleanupSet()
+
+      await Promise.all([refreshPromise, concurrentSubmitB])
+
+      const storedReplied = host.data().storage[STORAGE_KEY_REPLIED] as Record<
+        string,
+        { version: number; askEventId: string }
+      >
+      assert.ok(storedReplied['u-live-a'], 'Pending-Ack for u-live-a must be preserved')
+      assert.equal(storedReplied['u-live-a'].version, 3)
+      assert.ok(storedReplied['u-live-b'], 'Pending-Ack for u-live-b must be preserved and not clobbered')
+      assert.equal(storedReplied['u-live-b'].version, 2)
+
+      const finalState = await worker.request('inbox.getState')
+      assert.equal(finalState.items.length, 0, 'both replied items must remain suppressed')
+    } finally {
+      releaseShow()
+      releaseCleanupSet()
+      await worker.deactivate()
+    }
+  })
+
+  test('createNodeCliRunner: parses non-zero error envelope, enforces timeout, honors AbortSignal, and maps ENOENT (offline/hermetic)', async () => {
+    const nodeRunner = createNodeCliRunner({ command: process.execPath })
+
+    // 1. Non-zero exit with structured JSON error envelope on stdout -> resolved & parsed cleanly
+    const errEnv = await runOrcaJson(
+      nodeRunner,
+      [
+        '-e',
+        'process.stdout.write(JSON.stringify({ ok: false, error: { code: "agent_unknown", message: "session offline" } })); process.exit(1)'
+      ],
+      { timeoutMs: 3000 }
+    )
+    assert.equal(errEnv.ok, false)
+    if (!errEnv.ok) {
+      assert.equal(errEnv.error.code, 'agent_unknown')
+      assert.equal(errEnv.error.message, 'session offline')
+    }
+
+    // 2. Non-zero exit without JSON envelope -> rejects with action_failed
+    await assert.rejects(
+      () =>
+        nodeRunner.exec(['-e', 'process.stderr.write("plain failure"); process.exit(2)'], {
+          timeoutMs: 3000
+        }),
+      (err: unknown) =>
+        err instanceof InboxRpcError &&
+        err.code === 'action_failed' &&
+        err.message.includes('plain failure')
+    )
+
+    // 3. Timeout handling -> rejects with timeout
+    await assert.rejects(
+      () => nodeRunner.exec(['-e', 'setTimeout(() => {}, 5000)'], { timeoutMs: 45 }),
+      (err: unknown) => err instanceof InboxRpcError && err.code === 'timeout'
+    )
+
+    // 4. AbortSignal cancellation -> kills child process and rejects with timeout
+    const controller = new AbortController()
+    const abortTimer = setTimeout(() => controller.abort(), 25)
+    try {
+      await assert.rejects(
+        () =>
+          nodeRunner.exec(['-e', 'setTimeout(() => {}, 5000)'], {
+            timeoutMs: 5000,
+            signal: controller.signal
+          }),
+        (err: unknown) => err instanceof InboxRpcError && err.code === 'timeout'
+      )
+    } finally {
+      clearTimeout(abortTimer)
+    }
+
+    // 5. Missing binary ENOENT -> rejects with unavailable
+    const missingRunner = createNodeCliRunner({
+      command: '/nonexistent-hermetic-orca-binary-check'
+    })
+    await assert.rejects(
+      () => missingRunner.exec(['bot', 'list', '--json'], { timeoutMs: 1000 }),
+      (err: unknown) => err instanceof InboxRpcError && err.code === 'unavailable'
+    )
   })
 })

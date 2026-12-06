@@ -32,12 +32,17 @@ function tryParseErrorEnvelope(stdout: string): boolean {
   }
 }
 
-export function createNodeCliRunner(): CliRunner {
+export type NodeCliRunnerOptions = {
+  command?: string
+}
+
+export function createNodeCliRunner(runnerOptions: NodeCliRunnerOptions = {}): CliRunner {
+  const binary = runnerOptions.command ?? 'orca'
   return {
     exec(args, options) {
       return new Promise((resolve, reject) => {
         execFile(
-          'orca',
+          binary,
           [...args],
           {
             timeout: options.timeoutMs,

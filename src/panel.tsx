@@ -562,8 +562,14 @@ export default function Panel() {
   const submitErrors = read(submitErrorsByUid)
   const notice = read(actionNotice)
 
-  // State 1: Loading
-  if (snap === null && err === null) {
+  const isInitialUnsynced =
+    snap !== null &&
+    snap.lastSyncedAt === null &&
+    snap.pollError === null &&
+    snap.items.length === 0
+
+  // State 1: Loading (initial RPC pending or fresh install awaiting first poll)
+  if ((snap === null && err === null) || (isInitialUnsynced && err === null)) {
     return (
       <Stack gap="md">
         <Row justify="between" align="center">
