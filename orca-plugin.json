@@ -3,9 +3,9 @@
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Unified approval inbox aggregating needs_you items across all local Orca bots.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,15 +15,66 @@
       {
         "id": "needs-you-inbox",
         "title": "Needs You Inbox",
-        "icon": "blocks",
+        "icon": "bell",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "needs-you-count",
+        "text": "Needs You: 0",
+        "icon": "bell",
+        "tone": "neutral",
+        "tooltip": "Needs You Inbox — No pending approvals",
+        "command": "needsYouInbox.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "needsYouInbox.open",
+        "title": "Open Needs You Inbox",
+        "when": "global"
+      },
+      {
+        "id": "needsYouInbox.refresh",
+        "title": "Refresh Needs You Inbox",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "pollIntervalSeconds",
+        "type": "integer",
+        "title": "Polling interval (seconds)",
+        "description": "How often the background worker polls local bots for needs_you items.",
+        "default": 15,
+        "enum": [10, 15, 30, 60],
+        "enumLabels": [
+          "10s",
+          "15s (Default)",
+          "30s",
+          "60s"
+        ]
+      },
+      {
+        "key": "notificationsEnabled",
+        "type": "boolean",
+        "title": "Desktop notifications",
+        "description": "Show a desktop notification when a new or updated needs_you question arrives.",
+        "default": true
       }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }
