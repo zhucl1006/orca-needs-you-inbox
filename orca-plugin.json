@@ -2,8 +2,37 @@
   "manifestVersion": 2,
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
-  "version": "0.1.0",
-  "description": "Unified approval inbox aggregating needs_you items across all local Orca bots.",
+  "version": "0.1.1",
+  "description": "统一聚合所有 Orca Bot 待你审批/决策事项，支持底部状态栏计数、桌面通知与侧边栏一键批复。",
+  "author": {
+    "name": "zhucl1006",
+    "url": "https://github.com/zhucl1006"
+  },
+  "repository": "https://github.com/zhucl1006/orca-needs-you-inbox",
+  "homepage": "https://github.com/zhucl1006/orca-needs-you-inbox#readme",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Needs You Inbox 插件封面：跨 Bot 待审批与决策事项统一收件箱，展示桌面通知、状态栏计数与一键批复面板"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-inbox-overview.png",
+      "alt": "Orca 右侧栏 Needs You Inbox 面板聚合多个 Bot 的待确认卡片，底部状态栏同步显示 Needs You: 2",
+      "caption": "跨 Bot 统一聚合待审批事项：支持 ★ 推荐单选一键批复、安全外链跳转与底部状态栏实时计数"
+    },
+    {
+      "path": "assets/screenshot-multi-reply.png",
+      "alt": "Needs You Inbox 多选决策勾选、补充批复说明提交与去重桌面通知提醒",
+      "caption": "支持多选框、复合问题与自定义补充说明合并提交，新待办到达时自动触发去重桌面通知"
+    },
+    {
+      "path": "assets/screenshot-zero-inbox-settings.png",
+      "alt": "Needs You Inbox 清零空状态面板、免重启热更新设置项与底部状态栏 Needs You: 0 中性态",
+      "caption": "全部审批处理完毕后自动回归清爽空状态，轮询间隔与桌面通知开关支持免重启热更新"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.248"
   },
