@@ -457,7 +457,8 @@ describe('worker & domain behavior', () => {
     let itemVersion = 3
     let itemEventId = 'ev-3'
     let failFirstSendWithAgentUnknown = true
-    const sentMessages: Array<{ target: string; message: string; retryId: string }> = []
+    const knownReceipts = new Set<string>()
+    const sentMessages: Array<{ target: string; message: string; retryId: string | null }> = []
     const openedChats: string[] = []
 
     const { runner, calls } = createFakeRunner((args) => {
@@ -494,13 +495,31 @@ describe('worker & domain behavior', () => {
       if (args[0] === 'agent' && args[1] === 'send') {
         const target = args[2]
         const message = args[3]
-        const retryId = args[args.indexOf('--retry-request') + 1]
+        const retryFlagIdx = args.indexOf('--retry-request')
+        const retryId = retryFlagIdx >= 0 ? args[retryFlagIdx + 1] : null
+        if (retryId !== null && !knownReceipts.has(retryId)) {
+          return JSON.stringify({
+            id: 'rpc-no-receipt',
+            ok: false,
+            error: {
+              code: 'retry_not_replayable',
+              message: `Mutation request ${retryId} has no receipt to replay; it may already have taken effect, so it was not run again.`,
+              data: {
+                requestId: retryId,
+                reason: 'receipt_absent',
+                effectsApplied: false
+              }
+            }
+          })
+        }
         if (failFirstSendWithAgentUnknown) {
           failFirstSendWithAgentUnknown = false
           return errJson('agent_unknown', 'Session is not loaded')
         }
+        const requestId = retryId ?? `host-req-${sentMessages.length + 1}`
+        knownReceipts.add(requestId)
         sentMessages.push({ target, message, retryId })
-        return okJson({ accepted: true, requestId: retryId })
+        return okJson({ accepted: true, requestId })
       }
       if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
         openedChats.push(args[3])
@@ -530,11 +549,11 @@ describe('worker & domain behavior', () => {
     assert.equal(res.ok, true)
     assert.equal(res.snapshot.items.length, 0)
 
-    // Self-healed agent_unknown: chats open called, then exact same --retry-request retried
+    // Self-healed agent_unknown: chats open called, fresh send omits --retry-request
     assert.equal(openedChats.length, 1)
     assert.equal(sentMessages.length, 1)
     assert.equal(sentMessages[0].target, 'orca_session_id:00000000-0000-4000-8000-000000000042')
-    assert.equal(sentMessages[0].retryId, 'sub-fixed-123')
+    assert.equal(sentMessages[0].retryId, null)
     assert.match(sentMessages[0].message, /\[Needs You Inbox — Owner 批复 \| Item #42 \(v3\)\]/)
     assert.match(sentMessages[0].message, /Staging/)
     assert.match(sentMessages[0].message, /CONFIDENTIAL_CUSTOM_NOTE/)
@@ -1426,5 +1445,343 @@ describe('worker & domain behavior', () => {
       () => missingRunner.exec(['bot', 'list', '--json'], { timeoutMs: 1000 }),
       (err: unknown) => err instanceof InboxRpcError && err.code === 'unavailable'
     )
+  })
+
+  test('submission idempotency: omits --retry-request on initial send, replays host requestId on runtime_timeout, and blocks concurrent duplicate mutations', async () => {
+    let sendGateRelease!: () => void
+    const sendGate = new Promise<void>((resolve) => {
+      sendGateRelease = resolve
+    })
+    let sendEnteredResolve!: () => void
+    const sendEntered = new Promise<void>((resolve) => {
+      sendEnteredResolve = resolve
+    })
+
+    let mode: 'timeout_then_replay_ok' | 'slow_send' = 'timeout_then_replay_ok'
+    let sendAttemptCount = 0
+    const recordedSendArgs: Array<readonly string[]> = []
+
+    const item1 = makeRawItem({ uid: 'u-idem-1', number: 501, version: 1 })
+    const item2 = makeRawItem({ uid: 'u-idem-2', number: 502, version: 1 })
+
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-1', name: 'release-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return okJson({ items: [item1, item2], nextCursor: null })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        return okJson({
+          item: num === 501 ? item1 : item2,
+          events: [{ id: 'ev-1', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+        })
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        sendAttemptCount++
+        recordedSendArgs.push(args)
+        if (mode === 'timeout_then_replay_ok') {
+          const retryIdx = args.indexOf('--retry-request')
+          if (retryIdx === -1) {
+            return JSON.stringify({
+              id: 'host-req-501',
+              ok: false,
+              error: {
+                code: 'runtime_timeout',
+                message: 'Timed out waiting for runtime receipt',
+                data: { requestId: 'host-req-501' }
+              }
+            })
+          }
+          const replayId = args[retryIdx + 1]
+          assert.equal(replayId, 'host-req-501')
+          return okJson({ accepted: true, requestId: replayId })
+        }
+        sendEnteredResolve()
+        await sendGate
+        return okJson({ accepted: true, requestId: 'host-req-502' })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_700_000_700_000 })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await flushAsync()
+
+      // 1. Initial send omits --retry-request; on runtime_timeout with host requestId, replays exact host requestId
+      const res1 = await worker.request('inbox.submitReply', {
+        uid: 'u-idem-1',
+        itemNumber: 501,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000501',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-1',
+        submissionId: 'sub-idem-501',
+        answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+      })
+      assert.equal(res1.ok, true)
+      assert.equal(recordedSendArgs.length, 2)
+      assert.equal(recordedSendArgs[0].includes('--retry-request'), false)
+      assert.equal(recordedSendArgs[1].includes('--retry-request'), true)
+      assert.equal(recordedSendArgs[1][recordedSendArgs[1].indexOf('--retry-request') + 1], 'host-req-501')
+
+      // Replaying an already-completed submissionId returns ok without invoking CLI again
+      const callsBeforeCompletedReplay = sendAttemptCount
+      const duplicateCompleted = await worker.request('inbox.submitReply', {
+        uid: 'u-idem-1',
+        itemNumber: 501,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000501',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-1',
+        submissionId: 'sub-idem-501',
+        answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+      })
+      assert.equal(duplicateCompleted.ok, true)
+      assert.equal(sendAttemptCount, callsBeforeCompletedReplay)
+
+      // 2. Concurrent submissions for the same uid: same submissionId joins in-flight; different submissionId rejects with conflict
+      mode = 'slow_send'
+      const base502: SubmitReplyInput = {
+        uid: 'u-idem-2',
+        itemNumber: 502,
+        botId: 'bot-1',
+        chatId: '00000000-0000-4000-8000-000000000502',
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-1',
+        submissionId: 'sub-idem-502-a',
+        answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+      }
+      const inFlightA1 = worker.request('inbox.submitReply', base502)
+      const inFlightA2 = worker.request('inbox.submitReply', base502)
+      await sendEntered
+
+      await assert.rejects(
+        () =>
+          worker.request('inbox.submitReply', {
+            ...base502,
+            submissionId: 'sub-idem-502-b'
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'conflict'
+      )
+
+      sendGateRelease()
+      const [settledA1, settledA2] = await Promise.all([inFlightA1, inFlightA2])
+      assert.equal(settledA1.ok, true)
+      assert.equal(settledA2.ok, true)
+      // Only 1 CLI agent send was executed for item #502 across all 3 concurrent RPC calls!
+      assert.equal(sendAttemptCount - callsBeforeCompletedReplay, 1)
+    } finally {
+      sendGateRelease()
+      await worker.deactivate()
+    }
+  })
+
+  test('uncertain submission reconciliation: reconciles retry_not_replayable and timeout across applied (status/comment/chat) and not-applied retry paths', async () => {
+    let scenario:
+      | 'applied_status_changed'
+      | 'applied_comment_and_version'
+      | 'applied_chat_transcript'
+      | 'not_applied_then_retry_ok' = 'applied_status_changed'
+
+    let item601Status = 'needs_you'
+    let item602Version = 2
+    let item602Events = [
+      { id: 'ev-602', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }
+    ]
+    const chat603Entries: Array<{ kind: string; role: string; text: string }> = []
+    let item604FailOnce = true
+    const item604SendArgs: Array<readonly string[]> = []
+
+    const makeScenarioItem = (num: number, status = 'needs_you', version = 2, evId = `ev-${num}`) =>
+      makeRawItem({
+        uid: `u-rec-${num}`,
+        number: num,
+        status,
+        version,
+        lastEventId: evId,
+        question: { eventId: `ev-${num}`, text: `Approve #${num}?`, decisions: [] }
+      })
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [{ id: 'bot-1', name: 'release-bot', paused: false }] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const list = []
+        if (item601Status === 'needs_you') list.push(makeScenarioItem(601, item601Status, 2))
+        list.push(makeScenarioItem(602, 'needs_you', item602Version, item602Events[item602Events.length - 1].id))
+        list.push(makeScenarioItem(603, 'needs_you', 2))
+        list.push(makeScenarioItem(604, 'needs_you', 2))
+        return okJson({ items: list, nextCursor: null })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        if (num === 601) {
+          return okJson({
+            item: makeScenarioItem(601, item601Status, item601Status === 'needs_you' ? 2 : 3),
+            events: [{ id: 'ev-601', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+          })
+        }
+        if (num === 602) {
+          return okJson({
+            item: makeScenarioItem(602, 'needs_you', item602Version, item602Events[item602Events.length - 1].id),
+            events: item602Events
+          })
+        }
+        if (num === 603) {
+          return okJson({
+            item: makeScenarioItem(603, 'needs_you', 2),
+            events: [{ id: 'ev-603', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+          })
+        }
+        return okJson({
+          item: makeScenarioItem(604, 'needs_you', 2),
+          events: [{ id: 'ev-604', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+        })
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        const target = args[2]
+        if (target.endsWith('0603')) {
+          return okJson({ entries: chat603Entries })
+        }
+        return okJson({ entries: [] })
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const message = args[3]
+        if (scenario === 'applied_status_changed') {
+          // Simulate effect already applied on server (status moved to in_progress), then CLI returned no receipt to replay
+          item601Status = 'in_progress'
+          return errJson(
+            'retry_not_replayable',
+            'Mutation request 11111111-1111-4111-8111-111111111111 has no receipt to replay; it may already have taken effect, so it was not run again.'
+          )
+        }
+        if (scenario === 'applied_comment_and_version') {
+          // Simulate comment written & version bumped while local CLI timed out
+          item602Version = 3
+          item602Events = [
+            ...item602Events,
+            { id: 'ev-602-comment', kind: 'commented', at: 1_700_000_010_000, data: { ask: null as unknown as Record<string, never> } }
+          ]
+          throw new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。')
+        }
+        if (scenario === 'applied_chat_transcript') {
+          // Simulate message delivered to chat transcript before Bot turn updates item, then CLI timed out
+          chat603Entries.push({ kind: 'message', role: 'user', text: message })
+          throw new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。')
+        }
+        // scenario === 'not_applied_then_retry_ok'
+        item604SendArgs.push(args)
+        if (item604FailOnce) {
+          item604FailOnce = false
+          return errJson(
+            'retry_not_replayable',
+            'Mutation request 22222222-2222-4222-8222-222222222222 has no receipt to replay; it may already have taken effect, so it was not run again.'
+          )
+        }
+        return okJson({ accepted: true, requestId: 'host-req-604-fresh' })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_700_000_800_000 })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    await flushAsync()
+
+    // Case 1: retry_not_replayable + item status moved out of needs_you -> reconciled success & removed
+    scenario = 'applied_status_changed'
+    const res601 = await worker.request('inbox.submitReply', {
+      uid: 'u-rec-601',
+      itemNumber: 601,
+      botId: 'bot-1',
+      chatId: '00000000-0000-4000-8000-000000000601',
+      expectedVersion: 2,
+      expectedAskEventId: 'ev-601',
+      submissionId: 'sub-rec-601',
+      answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+    })
+    assert.equal(res601.ok, true)
+    assert.equal(res601.reconciled, true)
+    assert.match(res601.notice ?? '', /已生效/)
+    assert.equal(res601.snapshot.items.some((i) => i.uid === 'u-rec-601'), false)
+
+    // Case 2: CLI timeout + item version & comment event updated -> reconciled success & hidden via Pending-Ack
+    scenario = 'applied_comment_and_version'
+    const res602 = await worker.request('inbox.submitReply', {
+      uid: 'u-rec-602',
+      itemNumber: 602,
+      botId: 'bot-1',
+      chatId: '00000000-0000-4000-8000-000000000602',
+      expectedVersion: 2,
+      expectedAskEventId: 'ev-602',
+      submissionId: 'sub-rec-602',
+      answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+    })
+    assert.equal(res602.ok, true)
+    assert.equal(res602.reconciled, true)
+    assert.match(res602.notice ?? '', /已生效/)
+    assert.equal(res602.snapshot.items.some((i) => i.uid === 'u-rec-602'), false)
+
+    // Case 3: CLI timeout + message present in chat transcript -> reconciled success & hidden via Pending-Ack
+    scenario = 'applied_chat_transcript'
+    const res603 = await worker.request('inbox.submitReply', {
+      uid: 'u-rec-603',
+      itemNumber: 603,
+      botId: 'bot-1',
+      chatId: '00000000-0000-4000-8000-000000000603',
+      expectedVersion: 2,
+      expectedAskEventId: 'ev-603',
+      submissionId: 'sub-rec-603',
+      answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+    })
+    assert.equal(res603.ok, true)
+    assert.equal(res603.reconciled, true)
+    assert.ok(res603.notice)
+    assert.equal(res603.snapshot.items.some((i) => i.uid === 'u-rec-603'), false)
+
+    // Case 4: retry_not_replayable + NOT applied -> clear diagnostic error, item stays in inbox, retry with new submissionId succeeds
+    scenario = 'not_applied_then_retry_ok'
+    await assert.rejects(
+      () =>
+        worker.request('inbox.submitReply', {
+          uid: 'u-rec-604',
+          itemNumber: 604,
+          botId: 'bot-1',
+          chatId: '00000000-0000-4000-8000-000000000604',
+          expectedVersion: 2,
+          expectedAskEventId: 'ev-604',
+          submissionId: 'sub-rec-604-try1',
+          answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+        }),
+      (err: unknown) => {
+        const msg = (err as { message?: string }).message ?? ''
+        return /尚未生效/.test(msg) && !msg.includes('has no receipt to replay')
+      }
+    )
+
+    const midState = await worker.request('inbox.getState')
+    assert.equal(midState.items.some((i) => i.uid === 'u-rec-604'), true)
+
+    const retryRes604 = await worker.request('inbox.submitReply', {
+      uid: 'u-rec-604',
+      itemNumber: 604,
+      botId: 'bot-1',
+      chatId: '00000000-0000-4000-8000-000000000604',
+      expectedVersion: 2,
+      expectedAskEventId: 'ev-604',
+      submissionId: 'sub-rec-604-try2',
+      answers: [{ prompt: 'Deploy target?', selectedLabels: ['Staging'] }]
+    })
+    assert.equal(retryRes604.ok, true)
+    assert.equal(retryRes604.snapshot.items.some((i) => i.uid === 'u-rec-604'), false)
+    assert.equal(item604SendArgs.length, 2)
+    assert.equal(item604SendArgs[1].includes('--retry-request'), false)
+
+    await worker.deactivate()
   })
 })

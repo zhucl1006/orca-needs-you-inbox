@@ -15,9 +15,15 @@ export interface CliRunner {
   exec(args: readonly string[], options: CliExecOptions): Promise<CliExecResult>
 }
 
+export type CliErrorPayload = {
+  code?: string
+  message?: string
+  data?: Record<string, unknown>
+}
+
 export type CliEnvelope<T> =
-  | { ok: true; result: T }
-  | { ok: false; error: { code?: string; message?: string } }
+  | { id?: string; ok: true; result: T }
+  | { id?: string; ok: false; error: CliErrorPayload }
 
 function tryParseErrorEnvelope(stdout: string): boolean {
   const trimmed = stdout.trim()
@@ -121,19 +127,33 @@ export async function runOrcaJson<T>(
     throw new InboxRpcError('action_failed', 'orca CLI 返回了意外的响应结构。')
   }
   const envelope = parsed as {
+    id?: unknown
     ok?: unknown
     result?: T
-    error?: { code?: unknown; message?: unknown }
+    error?: { code?: unknown; message?: unknown; data?: unknown }
   }
+  const id = typeof envelope.id === 'string' && envelope.id.trim() ? envelope.id.trim() : undefined
   if (envelope.ok === true) {
-    return { ok: true, result: envelope.result as T }
+    return id
+      ? { id, ok: true, result: envelope.result as T }
+      : { ok: true, result: envelope.result as T }
   }
   const code = typeof envelope.error?.code === 'string' ? envelope.error.code : 'action_failed'
   const message =
     typeof envelope.error?.message === 'string'
       ? envelope.error.message
       : stderr.trim() || 'orca CLI 返回失败。'
-  return { ok: false, error: { code, message } }
+  const data =
+    typeof envelope.error?.data === 'object' &&
+    envelope.error.data !== null &&
+    !Array.isArray(envelope.error.data)
+      ? (envelope.error.data as Record<string, unknown>)
+      : undefined
+  return {
+    ...(id ? { id } : {}),
+    ok: false,
+    error: data ? { code, message, data } : { code, message }
+  }
 }
 
 export async function mapWithConcurrency<T, R>(

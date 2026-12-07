@@ -1,6 +1,8 @@
-import { assert, describe, hostError, mockHost, mount, test } from 'orca/testing'
+import { assert, describe, hostError, mockHost, mount, mountWorker, test } from 'orca/testing'
+import type { CliRunner } from './cli.ts'
 import * as panel from './panel.tsx'
 import type { InboxItem, InboxSnapshot, SubmitReplyInput } from './protocol.ts'
+import * as workerModule from './worker.ts'
 
 function makeItem(overrides: Partial<InboxItem> = {}): InboxItem {
   return {
@@ -406,5 +408,260 @@ describe('panel UI states & interactions', () => {
     assert.ok(view.find({ type: 'EmptyState' }))
 
     await view.unmount()
+  })
+
+  test('enforces synchronous re-entrancy lock, mints fresh submissionId on retry after not-applied error, and shows reconciled success notice', async () => {
+    const submitted: SubmitReplyInput[] = []
+    let items: InboxItem[] = [
+      makeItem({ uid: 'u-sync-1', number: 110, updatedAt: 2000 }),
+      makeItem({
+        uid: 'u-retry-2',
+        number: 111,
+        title: 'Confirm rollout',
+        updatedAt: 1000,
+        questions: [
+          {
+            prompt: 'Select rollout ring',
+            multi: true,
+            options: [{ label: 'Canary' }, { label: 'Global' }]
+          }
+        ]
+      })
+    ]
+    let failCard2Once = true
+
+    const host = mockHost({
+      requests: {
+        'inbox.getState': () => makeSnapshot({ items }),
+        'inbox.refresh': () => makeSnapshot({ items }),
+        'inbox.submitReply': async (input) => {
+          submitted.push(input)
+          if (input.uid === 'u-sync-1') {
+            await new Promise((r) => setTimeout(r, 25))
+            items = items.filter((i) => i.uid !== input.uid)
+            return { ok: true, snapshot: makeSnapshot({ items }) }
+          }
+          if (failCard2Once) {
+            failCard2Once = false
+            throw hostError(
+              'action_failed',
+              '批复请求凭证失效，已回查确认该事项尚未生效；已重置请求标识并保留所选内容，请重新点击提交。'
+            )
+          }
+          items = items.filter((i) => i.uid !== input.uid)
+          return {
+            ok: true,
+            reconciled: true,
+            notice: '已回查确认事项 #111 状态已更新，批复已生效。',
+            snapshot: makeSnapshot({ items })
+          }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // 1. Synchronous double-trigger (quick-option press + Cmd+Enter in same tick) fires at most 1 RPC
+    const approveBtn = view.find({ text: '★ 推荐 · Approve' })!
+    const firstTextarea = view.findAll({ type: 'Textarea' })[0]
+    const p1 = view.press(approveBtn)
+    const p2 = view.press(approveBtn)
+    const p3 = view.type(firstTextarea, 'Extra', { submit: true })
+    await Promise.all([p1, p2, p3])
+
+    assert.equal(submitted.length, 1)
+    assert.equal(submitted[0].uid, 'u-sync-1')
+
+    // 2. Not-applied reconciliation failure preserves draft & selection, then retry generates a fresh submissionId and shows success Callout on reconciled recovery
+    await view.toggle({ label: 'Canary' })
+    const secondTextarea = view.find({ type: 'Textarea' })!
+    await view.type(secondTextarea, 'Keep note on retry')
+    await view.press({ text: '提交已选' })
+
+    assert.equal(submitted.length, 2)
+    assert.equal(view.valueOf({ label: 'Canary' }), true)
+    assert.equal(view.valueOf(view.find({ type: 'Textarea' })!), 'Keep note on retry')
+    const errCallout = view.find({ type: 'Callout' })
+    assert.ok(errCallout)
+    assert.match(errCallout.text, /尚未生效/)
+
+    // Retry click -> fresh submissionId, reconciled success notice shown above EmptyState
+    await view.press({ text: '提交已选' })
+    assert.equal(submitted.length, 3)
+    assert.notEqual(submitted[2].submissionId, submitted[1].submissionId)
+    assert.ok(view.find({ type: 'EmptyState' }))
+
+    const successCallout = view.find({ type: 'Callout' })
+    assert.ok(successCallout)
+    assert.equal(successCallout.props.tone, 'success')
+    assert.match(successCallout.text, /批复已生效/)
+
+    await view.unmount()
+  })
+
+  test('E2E (Panel <-> Worker): approval flow handles not-applied no-receipt, fresh retry, and reconciled applied state', async () => {
+    let liveStatus = 'needs_you'
+    let sendCount = 0
+    const recordedSendArgs: Array<readonly string[]> = []
+
+    const cliRunner: CliRunner = {
+      async exec(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { bots: [{ id: 'bot-1', name: 'Test Bot', paused: false }] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                items:
+                  liveStatus === 'needs_you'
+                    ? [
+                        {
+                          uid: 'e2e-item-42',
+                          number: 42,
+                          title: 'Approve test deployment #42',
+                          status: 'needs_you',
+                          chat: { id: '00000000-0000-4000-8000-000000000042' },
+                          question: {
+                            eventId: 'ev-42',
+                            text: 'Confirm deployment?',
+                            decisions: [
+                              {
+                                question: 'Proceed with deployment?',
+                                multi: false,
+                                replies: [
+                                  { label: 'Approve', recommended: true },
+                                  { label: 'Cancel', recommended: false }
+                                ]
+                              }
+                            ]
+                          },
+                          version: 1,
+                          lastEventId: 'ev-42',
+                          updatedAt: 1_700_000_000_000
+                        }
+                      ]
+                    : [],
+                nextCursor: null
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                item: {
+                  uid: 'e2e-item-42',
+                  number: 42,
+                  title: 'Approve test deployment #42',
+                  status: liveStatus,
+                  chat: { id: '00000000-0000-4000-8000-000000000042' },
+                  question: { eventId: 'ev-42', text: 'Confirm deployment?', decisions: [] },
+                  version: liveStatus === 'needs_you' ? 1 : 2,
+                  lastEventId: liveStatus === 'needs_you' ? 'ev-42' : 'ev-43'
+                },
+                events: [{ id: 'ev-42', kind: 'commented', at: 1_700_000_000_000, data: { ask: {} } }]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'agent' && args[1] === 'read') {
+          return { stdout: JSON.stringify({ ok: true, result: { entries: [] } }), stderr: '' }
+        }
+        if (args[0] === 'agent' && args[1] === 'send') {
+          sendCount++
+          recordedSendArgs.push(args)
+          if (sendCount === 1) {
+            // Attempt 1: simulate retry_not_replayable when effect has NOT taken effect
+            return {
+              stdout: JSON.stringify({
+                id: 'rpc-1',
+                ok: false,
+                error: {
+                  code: 'retry_not_replayable',
+                  message:
+                    'Mutation request 33333333-3333-4333-8333-333333333333 has no receipt to replay; it may already have taken effect, so it was not run again.'
+                }
+              }),
+              stderr: ''
+            }
+          }
+          // Attempt 2: effect took effect (item transitioned to in_progress), even though CLI returned retry_not_replayable
+          liveStatus = 'in_progress'
+          return {
+            stdout: JSON.stringify({
+              id: 'rpc-2',
+              ok: false,
+              error: {
+                code: 'retry_not_replayable',
+                message:
+                  'Mutation request 44444444-4444-4444-8444-444444444444 has no receipt to replay; it may already have taken effect, so it was not run again.'
+              }
+            }),
+            stderr: ''
+          }
+        }
+        throw new Error(`Unexpected CLI call: ${args.join(' ')}`)
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner, now: () => 1_700_000_900_000 })
+    const workerHost = mockHost()
+    const worker = await mountWorker(workerModule, { host: workerHost })
+
+    try {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 0))
+      }
+
+      const panelHost = mockHost({
+        requests: {
+          'inbox.getState': () => worker.request('inbox.getState'),
+          'inbox.refresh': () => worker.request('inbox.refresh'),
+          'inbox.submitReply': (input) => worker.request('inbox.submitReply', input),
+          'inbox.openChat': (input) => worker.request('inbox.openChat', input)
+        }
+      })
+      const view = await mount(panel, { host: panelHost })
+
+      // Type supplemental note, click quick-option Approve -> Attempt 1 not applied
+      const textarea = view.find({ type: 'Textarea' })!
+      await view.type(textarea, 'Ship after checks')
+      await view.press({ text: '★ 推荐 · Approve' })
+
+      assert.equal(sendCount, 1)
+      assert.equal(recordedSendArgs[0].includes('--retry-request'), false)
+      assert.equal(view.valueOf(view.find({ type: 'Textarea' })!), 'Ship after checks')
+      const errBanner = view.find({ type: 'Callout' })
+      assert.ok(errBanner)
+      assert.match(errBanner.text, /尚未生效/)
+
+      // Click quick-option Approve again -> Attempt 2 reconciles live status=in_progress as applied!
+      await view.press({ text: '★ 推荐 · Approve' })
+      assert.equal(sendCount, 2)
+      assert.equal(recordedSendArgs[1].includes('--retry-request'), false)
+      assert.ok(view.find({ type: 'EmptyState' }))
+
+      const okBanner = view.find({ type: 'Callout' })
+      assert.ok(okBanner)
+      assert.equal(okBanner.props.tone, 'success')
+      assert.match(okBanner.text, /已回查确认事项 #42 状态已更新，批复已生效/)
+
+      await view.unmount()
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
   })
 })
