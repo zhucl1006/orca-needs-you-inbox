@@ -10,6 +10,7 @@ export const STORAGE_KEY_CACHED = 'inbox.cachedSnapshot.v1'
 export const PENDING_ACK_TTL_MS = 120_000
 export const MAX_NOTIFIED_KEYS = 500
 export const MAX_REPLIED_SNAPSHOTS = 100
+export const MAX_COMPLETED_SUBMISSIONS = 100
 export const MAX_CACHED_CONTEXT_CHARS = 4096
 
 export const DEFAULT_POLL_INTERVAL_SECONDS = 15
@@ -81,6 +82,8 @@ export type SubmitReplyInput = {
 export type SubmitReplyResult = {
   ok: true
   snapshot: InboxSnapshot
+  reconciled?: boolean
+  notice?: string
 }
 
 export type OpenChatInput = {
