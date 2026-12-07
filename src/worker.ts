@@ -16,6 +16,7 @@ import {
   type PluginSettingsValues,
   type RawBotItem,
   type RawBotSummary,
+  type RawItemEvent,
   type RawItemShowResult
 } from './domain.ts'
 import {
@@ -24,6 +25,7 @@ import {
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
   InboxRpcError,
+  MAX_COMPLETED_SUBMISSIONS,
   PANEL_ID,
   STORAGE_KEY_CACHED,
   STORAGE_KEY_NOTIFIED,
@@ -32,7 +34,8 @@ import {
   type InboxSnapshot,
   type NotifiedKeysMap,
   type RepliedSnapshotsMap,
-  type SubmitReplyInput
+  type SubmitReplyInput,
+  type SubmitReplyResult
 } from './protocol.ts'
 
 export const POLL_CONCURRENCY = 4
@@ -165,6 +168,42 @@ function toUserErrorMessage(err: unknown): string {
   return '未知错误'
 }
 
+function isNoReceiptReplayError(code?: string, message?: string): boolean {
+  return (
+    code === 'retry_not_replayable' ||
+    /no receipt to replay|may already have taken effect/i.test(message ?? '')
+  )
+}
+
+function extractReplayRequestId(env: {
+  id?: string
+  error: { data?: Record<string, unknown> }
+}): string | null {
+  const fromData = env.error.data?.requestId
+  if (typeof fromData === 'string' && fromData.trim()) {
+    return fromData.trim()
+  }
+  if (typeof env.id === 'string' && env.id.trim() && env.id.trim() !== 'local') {
+    return env.id.trim()
+  }
+  return null
+}
+
+function resolveLiveAskEventId(
+  item: RawBotItem,
+  events: readonly RawItemEvent[] | undefined,
+  version: number
+): string {
+  const qEventId = typeof item.question?.eventId === 'string' ? item.question.eventId.trim() : ''
+  const askEv = findLatestAskEvent(events, qEventId || undefined)
+  return (
+    qEventId ||
+    (typeof askEv?.id === 'string' ? askEv.id.trim() : '') ||
+    (typeof item.lastEventId === 'string' ? item.lastEventId.trim() : '') ||
+    `v${version}`
+  )
+}
+
 export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): () => void {
   const cliRunner = deps.cliRunner ?? createNodeCliRunner()
   const now = deps.now ?? (() => Date.now())
@@ -206,7 +245,34 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   let currentSnapshot: InboxSnapshot = makeDefaultSnapshot(currentSettings)
 
   const showCache = new Map<string, RawItemShowResult>()
+  const inFlightSubmissionsByUid = new Map<
+    string,
+    { submissionId: string; promise: Promise<SubmitReplyResult> }
+  >()
+  const completedSubmissionIds = new Set<string>()
   const disposables: Disposable[] = []
+
+  const rememberCompletedSubmission = (submissionId: string): void => {
+    if (completedSubmissionIds.has(submissionId)) {
+      completedSubmissionIds.delete(submissionId)
+    }
+    completedSubmissionIds.add(submissionId)
+    if (completedSubmissionIds.size > MAX_COMPLETED_SUBMISSIONS) {
+      const oldest = completedSubmissionIds.values().next().value
+      if (oldest !== undefined) {
+        completedSubmissionIds.delete(oldest)
+      }
+    }
+  }
+
+  const invalidateShowCacheForUid = (uid: string): void => {
+    const prefix = `${uid}:`
+    for (const key of Array.from(showCache.keys())) {
+      if (key.startsWith(prefix)) {
+        showCache.delete(key)
+      }
+    }
+  }
 
   const setShowCache = (key: string, value: RawItemShowResult): void => {
     if (showCache.has(key)) {
@@ -773,8 +839,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return inFlightPoll
   }
 
-  const submitReply = async (input: SubmitReplyInput, signal: AbortSignal) => {
-    await initializeState()
+  const submitReply = (input: SubmitReplyInput, signal: AbortSignal): Promise<SubmitReplyResult> => {
     if (
       !input ||
       typeof input.uid !== 'string' ||
@@ -789,148 +854,420 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       !input.submissionId.trim() ||
       !Array.isArray(input.answers)
     ) {
-      throw new InboxRpcError('invalid_params', '批复请求参数不完整。')
+      return Promise.reject(new InboxRpcError('invalid_params', '批复请求参数不完整。'))
     }
 
-    // Validate non-empty answers or customText before touching CLI.
-    const summary = formatReplySummary(input)
+    // Validate non-empty answers or customText synchronously before acquiring per-item lock.
+    let summary: string
+    try {
+      summary = formatReplySummary(input)
+    } catch (err) {
+      return Promise.reject(err)
+    }
 
-    // Step 1: Optimistic lock check via live `orca bot item show`.
-    const showEnv = await runOrcaJson<RawItemShowResult>(
-      cliRunner,
-      ['bot', 'item', 'show', String(input.itemNumber), '--json'],
-      { timeoutMs: pollCliTimeoutMs, signal }
-    )
-    if (!showEnv.ok || !showEnv.result?.item) {
-      const code = showEnv.ok ? 'action_failed' : showEnv.error.code || 'action_failed'
-      if (code === 'not_found') {
-        void pollOnce()
-        throw new InboxRpcError('conflict', '该事项已不存在或已被移除，已刷新收件箱。')
+    const uid = input.uid.trim()
+    const submissionId = input.submissionId.trim()
+
+    if (completedSubmissionIds.has(submissionId)) {
+      return initializeState().then(() => ({
+        ok: true as const,
+        snapshot: currentSnapshot
+      }))
+    }
+
+    const activeSubmission = inFlightSubmissionsByUid.get(uid)
+    if (activeSubmission) {
+      if (activeSubmission.submissionId === submissionId) {
+        return activeSubmission.promise
       }
-      throw new InboxRpcError('unavailable', '无法确认事项最新状态，草稿已保留，请稍后重试。')
-    }
-
-    const liveItem = showEnv.result.item
-    if (liveItem.status !== 'needs_you') {
-      orca.log(`needs-you-inbox: submitReply #${input.itemNumber} status conflict (${String(liveItem.status)})`)
-      void pollOnce()
-      throw new InboxRpcError(
-        'conflict',
-        `该事项已在其他会话中处理或关闭（当前状态：${String(liveItem.status)}），请查看最新状态。`
+      return Promise.reject(
+        new InboxRpcError('conflict', '该事项正在提交批复中，请勿重复提交。')
       )
     }
 
-    const liveVersion = typeof liveItem.version === 'number' ? liveItem.version : 1
-    const liveQEventId =
-      typeof liveItem.question?.eventId === 'string' ? liveItem.question.eventId.trim() : ''
-    const liveAskEv = findLatestAskEvent(showEnv.result.events, liveQEventId || undefined)
-    const liveAskEventId =
-      liveQEventId ||
-      (typeof liveAskEv?.id === 'string' ? liveAskEv.id.trim() : '') ||
-      (typeof liveItem.lastEventId === 'string' ? liveItem.lastEventId.trim() : '') ||
-      `v${liveVersion}`
+    const commitAcceptedReply = async (
+      ackedVersion: number,
+      ackedAskEventId: string
+    ): Promise<InboxSnapshot> => {
+      return withStateLock(async () => {
+        const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
+          await safeStorageGet(STORAGE_KEY_REPLIED)
+        )
+        const nextReplied = capRepliedSnapshots({
+          ...storedReplied,
+          [uid]: {
+            version: ackedVersion,
+            askEventId: ackedAskEventId,
+            repliedAt: now(),
+            summary
+          }
+        })
+        replyEpoch++
+        repliedEpochByUid.set(uid, replyEpoch)
+        latestRepliedSnapshots = nextReplied
+        await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
 
-    if (liveVersion !== input.expectedVersion || liveAskEventId !== input.expectedAskEventId) {
-      orca.log(
-        `needs-you-inbox: submitReply #${input.itemNumber} version conflict (expected v${input.expectedVersion}, live v${liveVersion})`
-      )
-      void pollOnce()
-      throw new InboxRpcError(
-        'conflict',
-        '该事项已更新为新一轮提问，请查看最新问题后再批复。'
-      )
+        const updatedSnapshot: InboxSnapshot = {
+          ...currentSnapshot,
+          items: currentSnapshot.items.filter((item) => item.uid !== uid)
+        }
+        currentSnapshot = updatedSnapshot
+        await safeStorageSet(
+          STORAGE_KEY_CACHED,
+          truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
+        )
+        await safeUpdateStatusBar(updatedSnapshot)
+        if (!disposed) {
+          orca.panels.post('inbox.updated', updatedSnapshot)
+        }
+        return updatedSnapshot
+      })
     }
 
-    // Step 2: Send structured Owner decision message with retry-request idempotency key.
-    const liveTitle =
-      typeof liveItem.title === 'string' && liveItem.title.trim()
-        ? liveItem.title.trim()
-        : `Item #${input.itemNumber}`
-    const message = buildOwnerReplyMessage(
-      { number: input.itemNumber, version: liveVersion, title: liveTitle },
-      input
-    )
-    const normalizedChatId = normalizeChatId(input.chatId)
-    const sessionTarget = `orca_session_id:${normalizedChatId}`
-    const sendArgs = [
-      'agent',
-      'send',
-      sessionTarget,
-      message,
-      '--retry-request',
-      input.submissionId,
-      '--json'
-    ]
+    const executeSubmit = async (): Promise<SubmitReplyResult> => {
+      await initializeState()
 
-    let sendEnv = await runOrcaJson<unknown>(cliRunner, sendArgs, {
-      timeoutMs: SEND_CLI_TIMEOUT_MS,
-      signal
-    })
-
-    if (!sendEnv.ok && sendEnv.error.code === 'agent_unknown') {
-      orca.log(`needs-you-inbox: agent_unknown for #${input.itemNumber}, reopening chat`)
-      const openEnv = await runOrcaJson<unknown>(
+      // Step 1: Optimistic lock check via live `orca bot item show`.
+      const showEnv = await runOrcaJson<RawItemShowResult>(
         cliRunner,
-        ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
+        ['bot', 'item', 'show', String(input.itemNumber), '--json'],
         { timeoutMs: pollCliTimeoutMs, signal }
       )
-      if (!openEnv.ok) {
+      if (!showEnv.ok || !showEnv.result?.item) {
+        const code = showEnv.ok ? 'action_failed' : showEnv.error.code || 'action_failed'
+        if (code === 'not_found') {
+          void pollOnce()
+          throw new InboxRpcError('conflict', '该事项已不存在或已被移除，已刷新收件箱。')
+        }
+        throw new InboxRpcError('unavailable', '无法确认事项最新状态，草稿已保留，请稍后重试。')
+      }
+
+      const liveItem = showEnv.result.item
+      if (liveItem.status !== 'needs_you') {
+        orca.log(
+          `needs-you-inbox: submitReply #${input.itemNumber} status conflict (${String(liveItem.status)})`
+        )
+        void pollOnce()
         throw new InboxRpcError(
-          'unavailable',
-          '原会话未加载且自动唤起失败，草稿已保留，请点击「打开原会话」核查。'
+          'conflict',
+          `该事项已在其他会话中处理或关闭（当前状态：${String(liveItem.status)}），请查看最新状态。`
         )
       }
-      sendEnv = await runOrcaJson<unknown>(cliRunner, sendArgs, {
-        timeoutMs: SEND_CLI_TIMEOUT_MS,
-        signal
-      })
-      if (!sendEnv.ok) {
+
+      const liveVersion = typeof liveItem.version === 'number' ? liveItem.version : 1
+      const liveAskEventId = resolveLiveAskEventId(liveItem, showEnv.result.events, liveVersion)
+
+      if (liveVersion !== input.expectedVersion || liveAskEventId !== input.expectedAskEventId) {
+        orca.log(
+          `needs-you-inbox: submitReply #${input.itemNumber} version conflict (expected v${input.expectedVersion}, live v${liveVersion})`
+        )
+        void pollOnce()
         throw new InboxRpcError(
-          'unavailable',
-          '原会话重连后仍无法投递批复，草稿已保留，请稍后重试。'
+          'conflict',
+          '该事项已更新为新一轮提问，请查看最新问题后再批复。'
         )
       }
-    } else if (!sendEnv.ok) {
-      const code = sendEnv.error.code === 'timeout' ? 'timeout' : 'unavailable'
-      throw new InboxRpcError(code, sendEnv.error.message || '批复投递失败，草稿已保留。')
+
+      const preSendLastEventId =
+        typeof liveItem.lastEventId === 'string' ? liveItem.lastEventId.trim() : ''
+      const preSendEvents = showEnv.result.events ?? []
+      const preSendEventsCount = preSendEvents.length
+      const preSendEventIds = new Set(
+        preSendEvents
+          .map((ev) => (typeof ev?.id === 'string' ? ev.id.trim() : ''))
+          .filter(Boolean)
+      )
+
+      // Step 2: Send structured Owner decision message.
+      // Never pass `--retry-request` on an initial send: Orca reserves `--retry-request`
+      // strictly for replaying a host-issued requestId whose reply was lost/timed out.
+      const liveTitle =
+        typeof liveItem.title === 'string' && liveItem.title.trim()
+          ? liveItem.title.trim()
+          : `Item #${input.itemNumber}`
+      const message = buildOwnerReplyMessage(
+        { number: input.itemNumber, version: liveVersion, title: liveTitle },
+        input
+      )
+      const normalizedChatId = normalizeChatId(input.chatId)
+      const sessionTarget = `orca_session_id:${normalizedChatId}`
+      const freshSendArgs = ['agent', 'send', sessionTarget, message, '--json']
+
+      type SendAttemptOutcome =
+        | { status: 'accepted' }
+        | { status: 'agent_unknown' }
+        | { status: 'uncertain'; reason: 'no_receipt' | 'timeout' }
+        | { status: 'failed'; message: string }
+
+      const attemptSendOnce = async (): Promise<SendAttemptOutcome> => {
+        try {
+          const env = await runOrcaJson<unknown>(cliRunner, freshSendArgs, {
+            timeoutMs: SEND_CLI_TIMEOUT_MS,
+            signal
+          })
+          if (env.ok) {
+            return { status: 'accepted' }
+          }
+          if (env.error.code === 'agent_unknown') {
+            return { status: 'agent_unknown' }
+          }
+          if (env.error.code === 'runtime_timeout' || env.error.code === 'timeout') {
+            const replayId = extractReplayRequestId(env)
+            if (replayId) {
+              try {
+                const replayEnv = await runOrcaJson<unknown>(
+                  cliRunner,
+                  [
+                    'agent',
+                    'send',
+                    sessionTarget,
+                    message,
+                    '--retry-request',
+                    replayId,
+                    '--json'
+                  ],
+                  { timeoutMs: SEND_CLI_TIMEOUT_MS, signal }
+                )
+                if (replayEnv.ok) {
+                  return { status: 'accepted' }
+                }
+                if (isNoReceiptReplayError(replayEnv.error.code, replayEnv.error.message)) {
+                  return { status: 'uncertain', reason: 'no_receipt' }
+                }
+              } catch (replayErr) {
+                if (
+                  !(replayErr instanceof InboxRpcError && replayErr.code === 'timeout') ||
+                  disposed ||
+                  lifecycleController.signal.aborted ||
+                  signal.aborted
+                ) {
+                  throw replayErr
+                }
+              }
+            }
+            return { status: 'uncertain', reason: 'timeout' }
+          }
+          if (isNoReceiptReplayError(env.error.code, env.error.message)) {
+            return { status: 'uncertain', reason: 'no_receipt' }
+          }
+          return {
+            status: 'failed',
+            message: env.error.message || '批复投递失败，草稿已保留。'
+          }
+        } catch (err) {
+          if (
+            err instanceof InboxRpcError &&
+            err.code === 'timeout' &&
+            !disposed &&
+            !lifecycleController.signal.aborted &&
+            !signal.aborted
+          ) {
+            return { status: 'uncertain', reason: 'timeout' }
+          }
+          throw err
+        }
+      }
+
+      let outcome = await attemptSendOnce()
+
+      if (outcome.status === 'agent_unknown') {
+        orca.log(`needs-you-inbox: agent_unknown for #${input.itemNumber}, reopening chat`)
+        const openEnv = await runOrcaJson<unknown>(
+          cliRunner,
+          ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
+          { timeoutMs: pollCliTimeoutMs, signal }
+        )
+        if (!openEnv.ok) {
+          throw new InboxRpcError(
+            'unavailable',
+            '原会话未加载且自动唤起失败，草稿已保留，请点击「打开原会话」核查。'
+          )
+        }
+        outcome = await attemptSendOnce()
+        if (outcome.status === 'agent_unknown' || outcome.status === 'failed') {
+          throw new InboxRpcError(
+            'unavailable',
+            '原会话重连后仍无法投递批复，草稿已保留，请稍后重试。'
+          )
+        }
+      } else if (outcome.status === 'failed') {
+        throw new InboxRpcError('unavailable', outcome.message)
+      }
+
+      // Step 2b: Reconcile uncertain outcomes (`retry_not_replayable` / `no receipt to replay` / CLI timeout).
+      if (outcome.status === 'uncertain') {
+        orca.log(
+          `needs-you-inbox: submitReply #${input.itemNumber} uncertain (${outcome.reason}), reconciling live state`
+        )
+        invalidateShowCacheForUid(uid)
+
+        let recShowEnv: Awaited<ReturnType<typeof runOrcaJson<RawItemShowResult>>>
+        try {
+          recShowEnv = await runOrcaJson<RawItemShowResult>(
+            cliRunner,
+            ['bot', 'item', 'show', String(input.itemNumber), '--json'],
+            { timeoutMs: pollCliTimeoutMs, signal }
+          )
+        } catch {
+          throw new InboxRpcError(
+            'timeout',
+            '批复状态未确认且回查失败；已重置请求标识并保留所选内容，请刷新收件箱或打开原会话核查后重试。'
+          )
+        }
+
+        if (!recShowEnv.ok && recShowEnv.error.code === 'not_found') {
+          const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+          rememberCompletedSubmission(submissionId)
+          void pollOnce()
+          return {
+            ok: true as const,
+            reconciled: true,
+            notice: `已回查确认事项 #${input.itemNumber} 状态已更新，批复已生效。`,
+            snapshot: updatedSnapshot
+          }
+        }
+
+        if (recShowEnv.ok && recShowEnv.result?.item) {
+          const afterItem = recShowEnv.result.item
+          if (afterItem.status !== 'needs_you') {
+            const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+            rememberCompletedSubmission(submissionId)
+            void pollOnce()
+            orca.log(
+              `needs-you-inbox: submitReply #${input.itemNumber} reconciled as applied (status=${String(afterItem.status)})`
+            )
+            return {
+              ok: true as const,
+              reconciled: true,
+              notice: `已回查确认事项 #${input.itemNumber} 状态已更新，批复已生效。`,
+              snapshot: updatedSnapshot
+            }
+          }
+
+          const afterVersion = typeof afterItem.version === 'number' ? afterItem.version : 1
+          const afterAskEventId = resolveLiveAskEventId(
+            afterItem,
+            recShowEnv.result.events,
+            afterVersion
+          )
+          const afterLastEventId =
+            typeof afterItem.lastEventId === 'string' ? afterItem.lastEventId.trim() : ''
+          const afterEvents = recShowEnv.result.events ?? []
+          const hasNewEvent =
+            afterEvents.length > preSendEventsCount ||
+            afterEvents.some(
+              (ev) =>
+                typeof ev?.id === 'string' &&
+                ev.id.trim() !== '' &&
+                !preSendEventIds.has(ev.id.trim())
+            )
+          const itemUpdated =
+            afterVersion !== liveVersion ||
+            Boolean(afterLastEventId && afterLastEventId !== preSendLastEventId) ||
+            hasNewEvent
+
+          if (itemUpdated) {
+            if (afterAskEventId === liveAskEventId) {
+              const updatedSnapshot = await commitAcceptedReply(afterVersion, afterAskEventId)
+              rememberCompletedSubmission(submissionId)
+              void pollOnce()
+              orca.log(
+                `needs-you-inbox: submitReply #${input.itemNumber} reconciled as applied (v${afterVersion})`
+              )
+              return {
+                ok: true as const,
+                reconciled: true,
+                notice: `已回查确认事项 #${input.itemNumber} 已记录更新，批复已生效。`,
+                snapshot: updatedSnapshot
+              }
+            }
+
+            const refreshed = await pollOnce()
+            rememberCompletedSubmission(submissionId)
+            return {
+              ok: true as const,
+              reconciled: true,
+              notice: `已回查确认事项 #${input.itemNumber} 已推进至最新状态，列表已刷新。`,
+              snapshot: refreshed
+            }
+          }
+
+          // Item has not mutated yet (Bot turn may still be running): check chat transcript best-effort.
+          const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
+            await safeStorageGet(STORAGE_KEY_REPLIED)
+          )
+          const priorSameReply =
+            storedReplied[uid]?.version === liveVersion &&
+            storedReplied[uid]?.summary === summary
+          if (!priorSameReply) {
+            try {
+              const readEnv = await runOrcaJson<{
+                entries?: Array<{ kind?: unknown; role?: unknown; text?: unknown }>
+              }>(
+                cliRunner,
+                ['agent', 'read', sessionTarget, '--limit', '20', '--json'],
+                { timeoutMs: pollCliTimeoutMs, signal }
+              )
+              const deliveredToChat =
+                readEnv.ok &&
+                Array.isArray(readEnv.result?.entries) &&
+                readEnv.result.entries.some(
+                  (entry) =>
+                    entry?.kind === 'message' &&
+                    entry?.role === 'user' &&
+                    entry?.text === message
+                )
+              if (deliveredToChat) {
+                const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+                rememberCompletedSubmission(submissionId)
+                orca.log(
+                  `needs-you-inbox: submitReply #${input.itemNumber} reconciled via chat transcript`
+                )
+                return {
+                  ok: true as const,
+                  reconciled: true,
+                  notice: `已回查确认批复消息已投递至会话（事项 #${input.itemNumber}），批复已生效。`,
+                  snapshot: updatedSnapshot
+                }
+              }
+            } catch {
+              // Ignore optional chat transcript check failures and fall through to not-applied diagnostic.
+            }
+          }
+        } else {
+          throw new InboxRpcError(
+            'timeout',
+            '批复状态未确认且回查失败；已重置请求标识并保留所选内容，请刷新收件箱或打开原会话核查后重试。'
+          )
+        }
+
+        // Confirmed NOT applied: do not cache submissionId or Pending-Ack so the user can safely retry with a fresh request.
+        if (outcome.reason === 'no_receipt') {
+          throw new InboxRpcError(
+            'action_failed',
+            '批复请求凭证失效，已回查确认该事项尚未生效；已重置请求标识并保留所选内容，请重新点击提交。'
+          )
+        }
+        throw new InboxRpcError(
+          'timeout',
+          '批复投递超时，已回查确认该事项尚未生效；已重置请求标识并保留所选内容，请重新提交重试。'
+        )
+      }
+
+      // Step 3: Serialized optimistic removal & Pending-Ack snapshot persistence.
+      const nextSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+      rememberCompletedSubmission(submissionId)
+      orca.log(`needs-you-inbox: submitReply #${input.itemNumber} (v${liveVersion}) accepted`)
+      return { ok: true as const, snapshot: nextSnapshot }
     }
 
-    // Step 3: Serialized optimistic removal & Pending-Ack snapshot persistence.
-    const nextSnapshot = await withStateLock(async () => {
-      const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-        await safeStorageGet(STORAGE_KEY_REPLIED)
-      )
-      const nextReplied = capRepliedSnapshots({
-        ...storedReplied,
-        [input.uid]: {
-          version: liveVersion,
-          askEventId: liveAskEventId,
-          repliedAt: now(),
-          summary
-        }
-      })
-      replyEpoch++
-      repliedEpochByUid.set(input.uid, replyEpoch)
-      latestRepliedSnapshots = nextReplied
-      await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
-
-      const updatedSnapshot: InboxSnapshot = {
-        ...currentSnapshot,
-        items: currentSnapshot.items.filter((item) => item.uid !== input.uid)
+    const promise = executeSubmit().finally(() => {
+      if (inFlightSubmissionsByUid.get(uid)?.promise === promise) {
+        inFlightSubmissionsByUid.delete(uid)
       }
-      currentSnapshot = updatedSnapshot
-      await safeStorageSet(
-        STORAGE_KEY_CACHED,
-        truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
-      )
-      await safeUpdateStatusBar(updatedSnapshot)
-      if (!disposed) {
-        orca.panels.post('inbox.updated', updatedSnapshot)
-      }
-      return updatedSnapshot
     })
-    orca.log(`needs-you-inbox: submitReply #${input.itemNumber} (v${liveVersion}) accepted`)
-    return { ok: true as const, snapshot: nextSnapshot }
+    inFlightSubmissionsByUid.set(uid, { submissionId, promise })
+    return promise
   }
 
   const openChat = async (botId: string, chatId: string, signal: AbortSignal) => {

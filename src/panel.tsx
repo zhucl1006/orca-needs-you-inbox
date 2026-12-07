@@ -33,6 +33,11 @@ type PanelError = {
   message: string
 }
 
+type PanelNotice = {
+  tone: 'success' | 'warning'
+  message: string
+}
+
 const snapshot = atom<InboxSnapshot | null>(null)
 const loadError = atom<PanelError | null>(null)
 const isRefreshing = atom<boolean>(false)
@@ -40,9 +45,14 @@ const draftsByUid = atom<Record<string, string>>({})
 const selectionsByUid = atom<Record<string, Record<number, string[]>>>({})
 const submittingByUid = atom<Record<string, boolean>>({})
 const submitErrorsByUid = atom<Record<string, string>>({})
-const actionNotice = atom<string | null>(null)
+const actionNotice = atom<PanelNotice | null>(null)
+
+// Synchronous re-entrancy guard (independent of batched atom updates) so double-clicks
+// or simultaneous button + Cmd+Enter presses in the same tick cannot dispatch two RPCs.
+const inFlightSubmitUids = new Set<string>()
 
 function resetPanelState(): void {
+  inFlightSubmitUids.clear()
   set(snapshot, null)
   set(loadError, null)
   set(isRefreshing, false)
@@ -183,7 +193,9 @@ async function refreshInbox(options: { silent?: boolean } = {}): Promise<void> {
     return
   }
   set(isRefreshing, true)
-  set(actionNotice, null)
+  if (!options.silent) {
+    set(actionNotice, null)
+  }
   try {
     const next = await plugin.request('inbox.refresh')
     set(snapshot, next)
@@ -194,7 +206,7 @@ async function refreshInbox(options: { silent?: boolean } = {}): Promise<void> {
       if (read(snapshot) === null) {
         set(loadError, parsed)
       } else {
-        set(actionNotice, parsed.message)
+        set(actionNotice, { tone: 'warning', message: parsed.message })
       }
     }
   } finally {
@@ -207,7 +219,7 @@ async function submitCard(
   answers: SubmitAnswer[],
   rawCustomText: string
 ): Promise<void> {
-  if (read(submittingByUid)[item.uid]) {
+  if (inFlightSubmitUids.has(item.uid) || read(submittingByUid)[item.uid]) {
     return
   }
   const customText = rawCustomText.trim()
@@ -220,6 +232,8 @@ async function submitCard(
     return
   }
 
+  inFlightSubmitUids.add(item.uid)
+  const submissionId = makeSubmissionId()
   update(submittingByUid, (prev) => ({ ...prev, [item.uid]: true }))
   update(submitErrorsByUid, (prev) => {
     const next = { ...prev }
@@ -235,13 +249,14 @@ async function submitCard(
       chatId: item.chatId,
       expectedVersion: item.version,
       expectedAskEventId: item.askEventId,
-      submissionId: makeSubmissionId(),
+      submissionId,
       answers,
       ...(customText ? { customText } : {})
     })
     clearCardDraftState(item.uid)
     set(snapshot, res.snapshot)
     set(loadError, null)
+    set(actionNotice, res.notice ? { tone: 'success', message: res.notice } : null)
   } catch (err) {
     const parsed = toPanelError(err)
     update(submitErrorsByUid, (prev) => ({
@@ -250,6 +265,7 @@ async function submitCard(
     }))
     void refreshInbox({ silent: true })
   } finally {
+    inFlightSubmitUids.delete(item.uid)
     update(submittingByUid, (prev) => {
       const next = { ...prev }
       delete next[item.uid]
@@ -268,17 +284,23 @@ function submitSelectedOrDraft(item: InboxItem, overrideText?: string): void {
 async function handleOpenExternal(rawUrl: string): Promise<void> {
   const safeUrl = sanitizeExternalUrl(rawUrl)
   if (!safeUrl) {
-    set(actionNotice, '已拦截不安全的外部链接协议，仅允许 http/https 链接。')
+    set(actionNotice, {
+      tone: 'warning',
+      message: '已拦截不安全的外部链接协议，仅允许 http/https 链接。'
+    })
     return
   }
   set(actionNotice, null)
   try {
     const res = await shell.openExternal(safeUrl)
     if (!res.opened && res.reason === 'consent-unavailable') {
-      set(actionNotice, '当前窗口无法确认外链授权，请在桌面窗口激活后重试。')
+      set(actionNotice, {
+        tone: 'warning',
+        message: '当前窗口无法确认外链授权，请在桌面窗口激活后重试。'
+      })
     }
   } catch (err) {
-    set(actionNotice, toPanelError(err).message)
+    set(actionNotice, { tone: 'warning', message: toPanelError(err).message })
   }
 }
 
@@ -697,8 +719,11 @@ export default function Panel() {
       ) : null}
 
       {notice ? (
-        <Callout tone="warning" icon="warning">
-          {notice}
+        <Callout
+          tone={notice.tone}
+          icon={notice.tone === 'success' ? 'check' : 'warning'}
+        >
+          {notice.message}
         </Callout>
       ) : null}
 
