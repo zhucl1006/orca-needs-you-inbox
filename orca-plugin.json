@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "统一聚合所有 Orca Bot 待你审批/决策事项，支持底部状态栏计数、桌面通知与侧边栏一键批复。",
   "author": {
     "name": "zhucl1006",
