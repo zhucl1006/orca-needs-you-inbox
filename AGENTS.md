@@ -8,6 +8,7 @@
 - `src/worker.ts`: 后台轮询调度、乐观锁校验、批复幂等投递、不确定状态回查（Reconciliation）与配置热更新。
 - `src/panel.tsx`: 侧边栏声明式 UI 组件、同步防重入提交锁、草稿保留与状态提示反馈。
 - `src/panel.check.ts`: 供 `orca plugin check` 执行确定性离线渲染校验的场景桩。
+- `.github/workflows/release.yml`: GitHub Actions 门禁校验与 `main` 分支合入幂等自动打标/发版流水线。
 - `docs/README.md`: 仓库架构与开发验证文档索引。
 
 ## 2. Hard Gates
