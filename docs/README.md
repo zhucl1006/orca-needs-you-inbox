@@ -16,3 +16,4 @@
 | `src/worker.ts` | 轮询状态机、乐观锁校验、幂等投递与不确定状态主动回查恢复 |
 | `src/panel.tsx` | 声明式审批面板、同步防重入锁、草稿状态管理与反馈提示 |
 | `src/panel.check.ts` | 离线面板渲染验证快照场景 |
+| `.github/workflows/release.yml` | PR / `main` 门禁校验与 `orca-plugin.json` 版本驱动的幂等 Tag / Release 自动化发版 |

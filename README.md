@@ -69,6 +69,14 @@ orca plugin install zhucl1006.needs-you-inbox
 orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 ```
 
+### 版本升级
+
+已安装插件可通过以下命令同步至最新发布版本：
+
+```sh
+orca plugin update zhucl1006.needs-you-inbox
+```
+
 ## 命令与设置项
 
 ### 命令面板（Command Palette）
@@ -106,6 +114,7 @@ orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 - [src/worker.ts](src/worker.ts)：后台轮询调度、乐观锁校验、批复投递与配置热更新
 - [src/panel.tsx](src/panel.tsx)：右侧栏声明式组件面板（加载态、空状态、待办卡片、降级提示与权限指引）
 - [src/panel.check.ts](src/panel.check.ts)：供 `orca plugin check` 使用的确定性离线渲染场景
+- [.github/workflows/release.yml](.github/workflows/release.yml)：GitHub Actions 门禁校验与自动发版流水线（合入 `main` 且 `orca-plugin.json` 版本号尚未发版时自动创建 `v<version>` Tag 与 GitHub Release）
 
 在仓库根目录执行以下命令完成本地校验与测试：
 

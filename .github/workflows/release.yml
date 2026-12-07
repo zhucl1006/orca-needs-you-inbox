@@ -1,0 +1,190 @@
+name: Verify and Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify Plugin Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Orca CLI from latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DEB_DIR="${RUNNER_TEMP}/orca-deb"
+          PKG_DIR="${RUNNER_TEMP}/orca-pkg"
+          BIN_DIR="${RUNNER_TEMP}/orca-bin"
+          rm -rf "${DEB_DIR}" "${PKG_DIR}" "${BIN_DIR}"
+          mkdir -p "${DEB_DIR}" "${PKG_DIR}" "${BIN_DIR}"
+
+          gh release download -R stablyai/orca --pattern 'orca-ide_*_amd64.deb' --dir "${DEB_DIR}"
+          shopt -s nullglob
+          deb_files=("${DEB_DIR}"/orca-ide_*_amd64.deb)
+          if [ "${#deb_files[@]}" -ne 1 ]; then
+            echo "::error::Expected 1 orca-ide amd64 deb asset, found ${#deb_files[@]}"
+            exit 1
+          fi
+
+          dpkg-deb -x "${deb_files[0]}" "${PKG_DIR}"
+          ORCA_CLI_JS=""
+          for candidate in \
+            "${PKG_DIR}/opt/Orca/resources/app.asar.unpacked/out/cli/index.js" \
+            "${PKG_DIR}/opt/orca-ide/resources/app.asar.unpacked/out/cli/index.js" \
+            "${PKG_DIR}/opt/orca/resources/app.asar.unpacked/out/cli/index.js"; do
+            if [ -f "${candidate}" ]; then
+              ORCA_CLI_JS="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${ORCA_CLI_JS}" ]; then
+            echo "::error::Unable to locate unpacked Orca CLI entrypoint under ${PKG_DIR}/opt"
+            exit 1
+          fi
+
+          printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'set -euo pipefail' \
+            "exec node \"${ORCA_CLI_JS}\" \"\$@\"" > "${BIN_DIR}/orca"
+          chmod +x "${BIN_DIR}/orca"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Validate manifest version format
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+            const raw = JSON.parse(fs.readFileSync("orca-plugin.json", "utf8"));
+            const version = typeof raw.version === "string" ? raw.version.trim() : "";
+            if (!version || !SEMVER_RE.test(version)) {
+              console.error(`Invalid or missing version in orca-plugin.json: ${JSON.stringify(raw.version)}`);
+              process.exit(1);
+            }
+            console.log(`Verified manifest version: ${version}`);
+          '
+
+      - name: Generate Orca plugin typings and run TypeScript check
+        run: |
+          orca plugin types .
+          npx --yes --package=typescript@5.8.3 tsc --noEmit
+
+      - name: Validate plugin manifest and capabilities
+        run: orca plugin validate . --json
+
+      - name: Run unit and integration tests
+        run: orca plugin test . --json
+
+      - name: Run deterministic panel render check
+        run: orca plugin check . --json
+
+  release:
+    name: Tag and Publish GitHub Release
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version from orca-plugin.json
+        id: meta
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+            const raw = JSON.parse(fs.readFileSync("orca-plugin.json", "utf8"));
+            const version = typeof raw.version === "string" ? raw.version.trim() : "";
+            if (!version || !SEMVER_RE.test(version)) {
+              console.error(`Invalid or missing version in orca-plugin.json: ${JSON.stringify(raw.version)}`);
+              process.exit(1);
+            }
+            const tag = `v${version}`;
+            const prerelease = version.includes("-") ? "true" : "false";
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `version=${version}\ntag=${tag}\nprerelease=${prerelease}\n`
+            );
+            console.log(`Resolved release target: ${tag} (prerelease=${prerelease})`);
+          '
+
+      - name: Create tag and GitHub Release idempotently
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git check-ref-format "refs/tags/${RELEASE_TAG}"
+
+          REMOTE_REFS="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")"
+          if [ -n "${REMOTE_REFS}" ]; then
+            DEREF_SHA="$(printf '%s\n' "${REMOTE_REFS}" | awk '$2 ~ /\^\{\}$/ { print $1; exit }')"
+            DIRECT_SHA="$(printf '%s\n' "${REMOTE_REFS}" | awk '$2 !~ /\^\{\}$/ { print $1; exit }')"
+            REMOTE_TAG_SHA="${DEREF_SHA:-${DIRECT_SHA}}"
+
+            if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+              echo "Tag ${RELEASE_TAG} (${REMOTE_TAG_SHA}) and GitHub Release already exist; skipping."
+              exit 0
+            fi
+
+            if [ "${REMOTE_TAG_SHA}" != "${TARGET_SHA}" ]; then
+              echo "Tag ${RELEASE_TAG} already exists on origin at ${REMOTE_TAG_SHA} (current commit is ${TARGET_SHA}); skipping without modifying existing tag."
+              exit 0
+            fi
+
+            echo "Tag ${RELEASE_TAG} already points to ${TARGET_SHA}; reconciling missing GitHub Release..."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${RELEASE_TAG}" "${TARGET_SHA}" -m "Release ${RELEASE_TAG}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+            echo "Created and pushed annotated tag ${RELEASE_TAG} -> ${TARGET_SHA}"
+          fi
+
+          RELEASE_ARGS=(
+            "${RELEASE_TAG}"
+            --repo "${REPO}"
+            --verify-tag
+            --title "${RELEASE_TAG}"
+            --generate-notes
+          )
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"
+          echo "Published GitHub Release ${RELEASE_TAG}"
