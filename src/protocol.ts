@@ -12,6 +12,11 @@ export const MAX_NOTIFIED_KEYS = 500
 export const MAX_REPLIED_SNAPSHOTS = 100
 export const MAX_COMPLETED_SUBMISSIONS = 100
 export const MAX_CACHED_CONTEXT_CHARS = 4096
+export const MAX_CACHED_PIPELINES = 50
+export const MAX_HANDOFF_SUMMARY_CHARS = 160
+export const MAX_WORKER_TASK_SUMMARY_CHARS = 120
+export const MAX_BRANCH_CHARS = 80
+export const MAX_DISPLAY_NAME_CHARS = 32
 
 export const DEFAULT_POLL_INTERVAL_SECONDS = 15
 export const VALID_POLL_INTERVALS = [10, 15, 30, 60] as const
@@ -37,6 +42,57 @@ export type InboxExternalLink = {
   kind: InboxExternalLinkKind
 }
 
+export type RelayNodeRoleKind = 'owner' | 'bot'
+export type RelayNodeVisualState = 'completed' | 'active' | 'waiting_owner'
+
+export type RelayNode = {
+  nodeId: string
+  roleKind: RelayNodeRoleKind
+  botId: string | null
+  displayName: string
+  visualState: RelayNodeVisualState
+  round: number
+  chatId: string | null
+  chatAvailable: boolean
+  handedOffAt: number | null
+  handoffSummary: string | null
+  links: InboxExternalLink[]
+}
+
+export type WorkerPodStatus = 'running' | 'blocked' | 'waiting'
+export type WorkerWorkspaceKind = 'worktree' | 'folder-workspace'
+
+export type WorkerPod = {
+  podId: string
+  status: WorkerPodStatus
+  agentName: string
+  branch: string | null
+  taskSummary: string
+  startedAt: number
+  terminalHandle: string | null
+  worktreeId: string | null
+  workspaceKind: WorkerWorkspaceKind
+  hostId: string
+}
+
+export type ActivePipelineStatus = 'working' | 'worker_running' | 'in_progress' | 'waiting'
+
+export type ActivePipelineItem = {
+  pipelineKey: string
+  taskKey: string | null
+  title: string
+  status: ActivePipelineStatus
+  currentBotId: string
+  currentBotName: string
+  currentChatId: string | null
+  itemNumber: number | null
+  relayChain: RelayNode[]
+  workerPods: WorkerPod[]
+  waitingNote: string | null
+  externalLinks: InboxExternalLink[]
+  updatedAt: number
+}
+
 export type InboxItem = {
   uid: string
   number: number
@@ -52,12 +108,17 @@ export type InboxItem = {
   askedAt: number
   updatedAt: number
   staleReplyWarning?: string | null
+  taskKey?: string | null
+  relayChain?: RelayNode[]
+  workerPods?: WorkerPod[]
 }
 
 export type InboxSnapshot = {
   items: InboxItem[]
+  activePipelines: ActivePipelineItem[]
   lastSyncedAt: number | null
   pollError: string | null
+  partialWarnings: string[]
   pollIntervalSeconds: number
   notificationsEnabled: boolean
 }
@@ -93,6 +154,17 @@ export type OpenChatInput = {
 
 export type OpenChatResult = {
   ok: true
+}
+
+export type FocusWorkerInput = {
+  terminalHandle?: string | null
+  worktreeId?: string | null
+  workspaceKind?: WorkerWorkspaceKind
+}
+
+export type FocusWorkerResult = {
+  ok: true
+  method: 'terminal' | 'worktree'
 }
 
 export type InboxErrorCode =
@@ -136,6 +208,7 @@ declare module 'orca' {
     'inbox.refresh': { output: InboxSnapshot }
     'inbox.submitReply': { input: SubmitReplyInput; output: SubmitReplyResult }
     'inbox.openChat': { input: OpenChatInput; output: OpenChatResult }
+    'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
   }
   interface PluginPanelEvents {
     'inbox.updated': InboxSnapshot
