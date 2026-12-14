@@ -2,7 +2,7 @@
 
 **Plan ID：** `001-dual-zone-chain-tracking`  
 **创建时间：** 2026-12-14  
-**最后更新：** 2026-12-14 17:20  
+**最后更新：** 2026-12-14 17:45  
 **当前状态：** 已完成  
 **目标：** 将 `Needs You Inbox` 升级为单页双区同屏态势面板（上半区待你拍板 + 下半区正在执行），提供全路径流式折行串行接力链、内嵌 Worker 执行舱、每棒交接记录原地展开及精准深跳聚焦能力。  
 **架构摘要：** 保持 Orca Manifest v2 `trusted-worker` 与 `ui: "components"` 最小权限边界不变；在 `src/protocol.ts` 向后兼容扩展双区模型与 `inbox.focusWorker` RPC，在 `src/domain.ts` 实现纯函数式多源串行接力归并及返修轮次推演，在 `src/worker.ts` 实现两阶段受限并发聚合与降级容错，在 `src/panel.tsx` 落地声明式窄边栏双区 UI 与同步防重入交互。  
@@ -39,6 +39,7 @@
 
 | 时间 | 任务ID | 变更 | 操作人 | 备注 |
 |---|---|---|---|---|
+| 2026-12-14 17:45 | T02-T05 | QA-Reject 修复收口与本机真实 CLI 冒烟校验 | Developer | 修复 `bot chats --all` + `botRequest.for` 闭合会话接力归并、`terminal list` 按需终端句柄绑定、`botHome` 过滤与摘要回退、`pipelineKey` 按 `updatedAt` 降序去重及 `AGENTS.md` 防复发护栏，全量门禁与本机实跑冒烟通过 |
 | 2026-12-14 17:18 | T01-T04 | 完成协议、领域层、Worker 与 Panel 实现 | Developer | 全量 28/28 单元测试通过，`tsc --noEmit` 0 错误，`plugin check` 3 场景通过 |
 | 2026-12-14 17:22 | T05 | 完成文档同步、影响核查与脱敏自查 | Developer | 更新 `AGENTS.md` 与 `README.md`，四项插件门禁全部通过 |
 | 2026-12-14 16:58 | INIT | 初始化实施计划 | Developer | 完成基线分支切换、源码及真实 CLI Schema 查验，写入 5 个串行 TDD 子任务 |
@@ -85,13 +86,13 @@
 
 | AC-ID | 可测试条目 | 验证方式（自动/手动） | 对应测试 | 状态 |
 |---|---|---|---|---|
-| AC-01 | 顶部单行态势栏 + 双区同屏渲染，无 Tab 与闲置开关，保留审批闭环 | 自动 | `src/panel.test.tsx`, `orca plugin check` | 待验证 |
-| AC-02 | 全路径流式折行接力链（禁 `+N 站` 与横向滚动），任务号/`thread_id`/标题前缀归并兜底 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 待验证 |
-| AC-03 | 三档视觉、`workerPods` 吸附展示、`dev-bot ➔ qa-bot ➔ dev-bot` 单向追加 `R2` | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 待验证 |
-| AC-04 | 下半区上浮至上半区并通知去重、批复移除并回落下半区、乐观锁与草稿零丢失 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 待验证 |
-| AC-05 | 精准 `openChat` 与失效降级、`focusWorker` 两级聚焦与提示、每棒记录展开与 URL 清洗 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 待验证 |
-| AC-06 | 闲置 Bot 与已结案项 100% 隐藏；仅 `0+0` 展示全员待命空态 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx`, `orca plugin check` | 待验证 |
-| AC-07 | 单源异常局部降级不清空已有卡片、最小 3 项权限、`AGENTS.md` 更新、四项门禁全过 | 自动 | `src/worker.test.ts`, `orca plugin types/validate/test/check` | 待验证 |
+| AC-01 | 顶部单行态势栏 + 双区同屏渲染，无 Tab 与闲置开关，保留审批闭环 | 自动 | `src/panel.test.tsx`, `orca plugin check` | 已验证 |
+| AC-02 | 全路径流式折行接力链（禁 `+N 站` 与横向滚动），任务号/`thread_id`/标题前缀归并兜底 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 已验证 |
+| AC-03 | 三档视觉、`workerPods` 吸附展示、`dev-bot ➔ qa-bot ➔ dev-bot` 单向追加 `R2` | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 已验证 |
+| AC-04 | 下半区上浮至上半区并通知去重、批复移除并回落下半区、乐观锁与草稿零丢失 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 已验证 |
+| AC-05 | 精准 `openChat` 与失效降级、`focusWorker` 两级聚焦与提示、每棒记录展开与 URL 清洗 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx` | 已验证 |
+| AC-06 | 闲置 Bot 与已结案项 100% 隐藏；仅 `0+0` 展示全员待命空态 | 自动 | `src/worker.test.ts`, `src/panel.test.tsx`, `orca plugin check` | 已验证 |
+| AC-07 | 单源异常局部降级不清空已有卡片、最小 3 项权限、`AGENTS.md` 更新、四项门禁全过 | 自动 | `src/worker.test.ts`, `orca plugin types/validate/test/check` | 已验证 |
 
 ### 1.4 Code Review Graph 影响分析
 
@@ -143,7 +144,7 @@
 
 ### T01 扩展 `src/protocol.ts` 双区领域类型与 `inbox.focusWorker` RPC 契约
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 3 分钟  
@@ -166,7 +167,7 @@
 
 ### T02 在 `src/domain.ts` 实现多源接力链归并、返修轮次、Worker 舱绑定与状态栏映射
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -191,7 +192,7 @@
 
 ### T03 在 `src/worker.ts` 实现 Phase 1/2 多源聚合、局部降级及 `openChat`/`focusWorker`
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -200,8 +201,8 @@
 
 **任务目标：**
 - Phase 1 并行调用 `bot list`、`orchestration inbox --limit 100 --full --json`、`worktree ps --since 24h --limit 100 --json`；
-- Phase 2 使用 `--status needs-you,in-progress,waiting` 轮询开放事项，并仅对存在活跃信号/关联接力的 Bot 并发受限拉取 `bot chats --bot <id> --json`；
-- `orchestration inbox`、`worktree ps`、`bot chats` 失败仅记入 `partialWarnings`，绝不清空已有卡片或伪造 `pollError`；
+- Phase 2 使用 `--status needs-you,in-progress,waiting` 轮询开放事项，仅对存在活跃信号/关联接力的 Bot 并发受限拉取 `bot chats --bot <id> --all --json`，并仅当本地存在活跃 `worktree`/`agent` 时按需并发拉取 `terminal list --limit 100 --json` 绑定终端句柄；
+- `orchestration inbox`、`worktree ps`、`terminal list`、`bot chats` 失败仅记入 `partialWarnings`，绝不清空已有卡片或伪造 `pollError`；
 - `parseStoredSnapshot` 向后兼容旧缓存；
 - 强化 `inbox.openChat` 精准深跳校验（严禁降级 Home），新增 `inbox.focusWorker` 两级聚焦（`terminal switch` → `worktree activate` → `folder-workspace`/不可用报错）。
 
@@ -218,7 +219,7 @@
 
 ### T04 在 `src/panel.tsx` 与 `src/panel.check.ts` 实现双区 UI、五态矩阵与离线检查桩
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -246,7 +247,7 @@
 
 ### T05 同步更新 `AGENTS.md`、`README.md`、执行全量门禁、影响核查与脱敏自查
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 4 分钟  

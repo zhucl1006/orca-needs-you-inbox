@@ -34,3 +34,4 @@
 - **禁止拼接 Shell 命令执行 CLI**：所有本机 `orca` 调用必须经 `execFile(..., { shell: false })` 参数数组传递，严防批复文本引发命令注入。
 - **禁止放行非 HTTP(S) 外链**：外部链接渲染与打开前必须经过 `sanitizeExternalUrl` 白名单校验，仅允许 `http:` 与 `https:`。
 - **禁止在日志中打印用户批复正文或问题上下文**：`orca.log` 仅允许记录事项编号、任务号、版本号与错误码，严禁输出 `customText` 或原始业务提示词。
+- **严禁直接信任 Mock CLI Schema 而跳过本机实跑字段比对**：凡新增或修改依赖 `orca` CLI `--json` 的解析逻辑（如 `bot chats` 需传 `--all` 含已关闭会话、`worktree ps` 无 `terminalHandle` 需关联 `terminal list`、`orchestration inbox` 需同时解析 `botRequest.from/for`），必须先以本机真实 CLI 输出校验顶层结构、可选标志与字段存在性后再合入测试桩。

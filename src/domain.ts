@@ -160,12 +160,11 @@ export type RawWorktreeAgent = {
   agentType?: unknown
   prompt?: unknown
   taskTitle?: unknown
+  conversationName?: unknown
   lastAsked?: unknown
   displayName?: unknown
   preview?: unknown
   stateStartedAt?: unknown
-  terminalHandle?: unknown
-  terminalId?: unknown
 }
 
 export type RawWorktreeEntry = {
@@ -173,6 +172,7 @@ export type RawWorktreeEntry = {
   worktreeId?: unknown
   hostId?: unknown
   bot?: unknown
+  botHome?: unknown
   branch?: unknown
   displayName?: unknown
   isArchived?: unknown
@@ -184,6 +184,18 @@ export type RawWorktreeEntry = {
   linkedIssue?: unknown
   linkedPR?: unknown
   agents?: RawWorktreeAgent[]
+}
+
+export type RawTerminalEntry = {
+  handle?: unknown
+  ptyId?: unknown
+  orphaned?: unknown
+  recordedPaneKey?: unknown
+  worktreeId?: unknown
+  branch?: unknown
+  connected?: unknown
+  writable?: unknown
+  executionHostId?: unknown
 }
 
 export type PluginSettingsValues = {
@@ -1094,7 +1106,11 @@ function resolveActor(
 
   if (hintName) {
     const cleanHint = hintName.trim()
-    const hintedBot = botsById.get(cleanHint) ?? botsByNameLower.get(cleanHint.toLowerCase())
+    const lowerHint = cleanHint.toLowerCase()
+    if (lowerHint === 'owner' || lowerHint === 'user' || lowerHint === 'human' || cleanHint === '你') {
+      return { roleKind: 'owner', botId: null, displayName: '你', chatId: null }
+    }
+    const hintedBot = botsById.get(cleanHint) ?? botsByNameLower.get(lowerHint)
     if (hintedBot) {
       return {
         roleKind: 'bot',
@@ -1146,11 +1162,21 @@ export function extractOrchestrationRecords(
         : null
 
     const fromHint =
-      typeof botReq?.from === 'string'
+      typeof botReq?.from === 'string' && botReq.from.trim()
         ? botReq.from
-        : typeof botAns?.from === 'string'
+        : typeof botAns?.from === 'string' && botAns.from.trim()
           ? botAns.from
           : null
+    const toHint =
+      typeof botReq?.for === 'string' && botReq.for.trim()
+        ? botReq.for
+        : typeof botAns?.for === 'string' && botAns.for.trim()
+          ? botAns.for
+          : typeof botReq?.to === 'string' && botReq.to.trim()
+            ? botReq.to
+            : typeof botAns?.to === 'string' && botAns.to.trim()
+              ? botAns.to
+              : null
 
     const rawThread =
       typeof msg.thread_id === 'string' && msg.thread_id.trim()
@@ -1176,7 +1202,7 @@ export function extractOrchestrationRecords(
     )
     const toActor = resolveActor(
       msg.to_handle ?? msg.to,
-      null,
+      toHint,
       explicitChatId,
       botsById,
       botsByNameLower,
@@ -1300,14 +1326,112 @@ function extractLinkedItems(rawEntry: RawWorktreeEntry): { numbers: number[]; ui
   return { numbers, uids }
 }
 
+function extractAgentPromptSummary(rawPrompt: unknown): string {
+  if (typeof rawPrompt !== 'string') {
+    return ''
+  }
+  const trimmed = rawPrompt.trim()
+  if (!trimmed) {
+    return ''
+  }
+  const taskMarker = '=== TASK ==='
+  const markerIdx = trimmed.indexOf(taskMarker)
+  const candidateBlock =
+    markerIdx >= 0 ? trimmed.slice(markerIdx + taskMarker.length).trim() : trimmed
+  if (!candidateBlock) {
+    return ''
+  }
+  const firstMeaningfulLine = candidateBlock
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, '').trim())
+    .find((line) => line.length > 0 && line !== '---')
+  return firstMeaningfulLine ?? candidateBlock.replace(/^#+\s*/, '').trim()
+}
+
+type NormalizedTerminalEntry = {
+  handle: string
+  recordedPaneKey: string | null
+  worktreeId: string | null
+  orphaned: boolean
+}
+
+function normalizeTerminalEntries(rawTerminals: readonly RawTerminalEntry[]): NormalizedTerminalEntry[] {
+  const active: NormalizedTerminalEntry[] = []
+  const orphaned: NormalizedTerminalEntry[] = []
+  for (const raw of rawTerminals) {
+    if (!raw || typeof raw !== 'object') {
+      continue
+    }
+    const handle = typeof raw.handle === 'string' ? raw.handle.trim() : ''
+    if (!handle) {
+      continue
+    }
+    if (raw.connected === false) {
+      continue
+    }
+    const hostId =
+      typeof raw.executionHostId === 'string' && raw.executionHostId.trim()
+        ? raw.executionHostId.trim()
+        : 'local'
+    if (hostId !== 'local') {
+      continue
+    }
+    const recordedPaneKey =
+      typeof raw.recordedPaneKey === 'string' && raw.recordedPaneKey.trim()
+        ? raw.recordedPaneKey.trim()
+        : null
+    const worktreeId =
+      typeof raw.worktreeId === 'string' && raw.worktreeId.trim() ? raw.worktreeId.trim() : null
+    const isOrphaned = raw.orphaned === true
+    const entry: NormalizedTerminalEntry = {
+      handle,
+      recordedPaneKey,
+      worktreeId,
+      orphaned: isOrphaned
+    }
+    if (isOrphaned) {
+      orphaned.push(entry)
+    } else {
+      active.push(entry)
+    }
+  }
+  return [...active, ...orphaned]
+}
+
 export function normalizeLocalWorktrees(
   rawWorktrees: readonly RawWorktreeEntry[],
   bots: readonly RawBotSummary[],
-  nowMs: number
+  nowMs: number,
+  rawTerminals: readonly RawTerminalEntry[] = []
 ): WorktreePodRecord[] {
   const botsById = new Map(bots.map((b) => [b.id, b]))
   const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
-  const records: WorktreePodRecord[] = []
+  const validTerminals = normalizeTerminalEntries(rawTerminals)
+  const claimedTerminalHandles = new Set<string>()
+
+  type PendingPodDraft = {
+    wIdx: number
+    aIdx: number
+    paneKey: string | null
+    terminalHandle: string | null
+    status: WorkerPodStatus
+    agentName: string
+    branch: string | null
+    taskSummary: string
+    startedAt: number
+    worktreeId: string | null
+    workspaceKind: WorkerWorkspaceKind
+    hostId: string
+    botId: string | null
+    botName: string | null
+    taskKey: string | null
+    parentChatId: string | null
+    agentChatId: string | null
+    linkedItemNumbers: number[]
+    linkedItemUids: string[]
+  }
+
+  const drafts: PendingPodDraft[] = []
 
   for (let wIdx = 0; wIdx < rawWorktrees.length; wIdx++) {
     const entry = rawWorktrees[wIdx]
@@ -1319,7 +1443,7 @@ export function normalizeLocalWorktrees(
     if (hostId !== 'local') {
       continue
     }
-    if (entry.isArchived === true) {
+    if (entry.isArchived === true || entry.botHome === true) {
       continue
     }
 
@@ -1356,15 +1480,8 @@ export function normalizeLocalWorktrees(
         continue
       }
 
-      const terminalHandle =
-        typeof agent.terminalHandle === 'string' && agent.terminalHandle.trim()
-          ? agent.terminalHandle.trim()
-          : typeof agent.terminalId === 'string' && agent.terminalId.trim()
-            ? agent.terminalId.trim()
-            : null
       const paneKey =
         typeof agent.paneKey === 'string' && agent.paneKey.trim() ? agent.paneKey.trim() : null
-      const podId = terminalHandle || paneKey || (worktreeId ? `${worktreeId}:${aIdx}` : `pod:${wIdx}:${aIdx}`)
 
       const agentName = truncateSingleLine(
         (typeof agent.agentType === 'string' && agent.agentType.trim()) ||
@@ -1373,10 +1490,15 @@ export function normalizeLocalWorktrees(
         MAX_DISPLAY_NAME_CHARS
       )
 
+      const conversationName =
+        typeof agent.conversationName === 'string' ? agent.conversationName.trim() : ''
+      const promptSummary = extractAgentPromptSummary(agent.prompt)
       const summaryCandidate =
         (typeof agent.taskTitle === 'string' && agent.taskTitle.trim()) ||
+        conversationName ||
         (typeof agent.lastAsked === 'string' && agent.lastAsked.trim()) ||
         (typeof agent.displayName === 'string' && agent.displayName.trim()) ||
+        promptSummary ||
         (typeof agent.preview === 'string' && agent.preview.trim()) ||
         entryPreview ||
         entryDisplayName ||
@@ -1390,6 +1512,7 @@ export function normalizeLocalWorktrees(
 
       const taskKey = extractTaskKey(
         typeof agent.taskTitle === 'string' ? agent.taskTitle : '',
+        conversationName,
         typeof agent.prompt === 'string' ? agent.prompt : '',
         entryDisplayName,
         rawBranch
@@ -1400,19 +1523,19 @@ export function normalizeLocalWorktrees(
           ? normalizeChatId(agent.orcaSessionId)
           : extractChatIdFromPaneKey(agent.paneKey)
 
-      records.push({
-        pod: {
-          podId,
-          status: podStatus,
-          agentName,
-          branch,
-          taskSummary,
-          startedAt,
-          terminalHandle,
-          worktreeId,
-          workspaceKind,
-          hostId
-        },
+      drafts.push({
+        wIdx,
+        aIdx,
+        paneKey,
+        terminalHandle: null,
+        status: podStatus,
+        agentName,
+        branch,
+        taskSummary,
+        startedAt,
+        worktreeId,
+        workspaceKind,
+        hostId,
         botId,
         botName,
         taskKey,
@@ -1424,7 +1547,61 @@ export function normalizeLocalWorktrees(
     }
   }
 
-  return records
+  // Pass 1: Bind terminal handles by exact recordedPaneKey === agent.paneKey
+  for (const draft of drafts) {
+    if (!draft.paneKey) {
+      continue
+    }
+    const exactMatch = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.recordedPaneKey === draft.paneKey
+    )
+    if (exactMatch) {
+      claimedTerminalHandles.add(exactMatch.handle)
+      draft.terminalHandle = exactMatch.handle
+    }
+  }
+
+  // Pass 2: Fallback bind by exact worktreeId (never cross-bind across worktrees)
+  for (const draft of drafts) {
+    if (draft.terminalHandle || !draft.worktreeId) {
+      continue
+    }
+    const wtMatch = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.worktreeId === draft.worktreeId
+    )
+    if (wtMatch) {
+      claimedTerminalHandles.add(wtMatch.handle)
+      draft.terminalHandle = wtMatch.handle
+    }
+  }
+
+  return drafts.map((draft) => {
+    const podId =
+      draft.terminalHandle ||
+      draft.paneKey ||
+      (draft.worktreeId ? `${draft.worktreeId}:${draft.aIdx}` : `pod:${draft.wIdx}:${draft.aIdx}`)
+    return {
+      pod: {
+        podId,
+        status: draft.status,
+        agentName: draft.agentName,
+        branch: draft.branch,
+        taskSummary: draft.taskSummary,
+        startedAt: draft.startedAt,
+        terminalHandle: draft.terminalHandle,
+        worktreeId: draft.worktreeId,
+        workspaceKind: draft.workspaceKind,
+        hostId: draft.hostId
+      },
+      botId: draft.botId,
+      botName: draft.botName,
+      taskKey: draft.taskKey,
+      parentChatId: draft.parentChatId,
+      agentChatId: draft.agentChatId,
+      linkedItemNumbers: draft.linkedItemNumbers,
+      linkedItemUids: draft.linkedItemUids
+    }
+  })
 }
 
 type HopDraft = {
@@ -1757,6 +1934,7 @@ export function aggregateDualZoneState(params: {
   activeItems: readonly { bot: RawBotSummary; rawItem: RawBotItem }[]
   messages: readonly RawOrchestrationMessage[]
   worktrees: readonly RawWorktreeEntry[]
+  terminals?: readonly RawTerminalEntry[]
   chatsByBotId: ReadonlyMap<string, readonly RawBotChat[]>
   nowMs: number
 }): { items: InboxItem[]; activePipelines: ActivePipelineItem[] } {
@@ -1789,7 +1967,12 @@ export function aggregateDualZoneState(params: {
   }
 
   const allEvents = extractOrchestrationRecords(params.messages, params.bots, chatLookup, params.nowMs)
-  const podRecords = normalizeLocalWorktrees(params.worktrees, params.bots, params.nowMs)
+  const podRecords = normalizeLocalWorktrees(
+    params.worktrees,
+    params.bots,
+    params.nowMs,
+    params.terminals ?? []
+  )
   const claimedPodIds = new Set<string>()
 
   const upperItemUids = new Set<string>()
@@ -1863,10 +2046,28 @@ export function aggregateDualZoneState(params: {
   })
 
   // 2. Build Lower Zone (Active Pipelines) from in_progress / waiting items
+  // Sort descending by updatedAt before pipelineKey deduplication so shared multi-bot tasks retain the latest active stage
   const activePipelines: ActivePipelineItem[] = []
   const seenLowerKeys = new Set<string>()
+  const getRawActiveSortTimestamp = (rawItem: RawBotItem): number =>
+    toEpochMs(
+      rawItem.updatedAt,
+      toEpochMs(rawItem.lastActivityAt, toEpochMs(rawItem.createdAt, 0))
+    )
+  const sortedOpenActiveItems = [...openActiveItems].sort((a, b) => {
+    const timeDiff = getRawActiveSortTimestamp(b.rawItem) - getRawActiveSortTimestamp(a.rawItem)
+    if (timeDiff !== 0) {
+      return timeDiff
+    }
+    const uidA = typeof a.rawItem.uid === 'string' ? a.rawItem.uid : ''
+    const uidB = typeof b.rawItem.uid === 'string' ? b.rawItem.uid : ''
+    if (uidA !== uidB) {
+      return uidA.localeCompare(uidB)
+    }
+    return a.bot.id.localeCompare(b.bot.id)
+  })
 
-  for (const { bot, rawItem } of openActiveItems) {
+  for (const { bot, rawItem } of sortedOpenActiveItems) {
     const uid = typeof rawItem.uid === 'string' ? rawItem.uid.trim() : ''
     if (uid && upperItemUids.has(uid)) {
       continue
