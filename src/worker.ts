@@ -1070,10 +1070,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
             const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
             const targetChatKnownKey = evToChatId ? knownChatTaskKeys.get(evToChatId) ?? null : null
+            const sourceChatKnownKey = evFromChatId ? knownChatTaskKeys.get(evFromChatId) ?? null : null
             if (targetChatKnownKey && ev.taskKey && ev.taskKey !== targetChatKnownKey) {
               continue
             }
-            const touchesTrackedChat = Boolean(evToChatId && trackedChatIds.has(evToChatId))
+            if (sourceChatKnownKey && ev.taskKey && ev.taskKey !== sourceChatKnownKey) {
+              continue
+            }
+            if (targetChatKnownKey && sourceChatKnownKey && targetChatKnownKey !== sourceChatKnownKey) {
+              continue
+            }
+            const isDirectDerivation = ev.type === 'handoff' || ev.type === 'question'
+            const touchesTrackedChat = Boolean(
+              (evToChatId && trackedChatIds.has(evToChatId)) ||
+                (isDirectDerivation && evFromChatId && trackedChatIds.has(evFromChatId))
+            )
             const touchesActiveTask = Boolean(ev.taskKey && activeTaskKeys.has(ev.taskKey))
             const touchesUnanchoredBot =
               pass === 0 &&
@@ -1086,14 +1097,22 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             if (!touchesTrackedChat && !touchesActiveTask && !touchesUnanchoredBot) {
               continue
             }
-            if (ev.taskKey && !activeTaskKeys.has(ev.taskKey)) {
-              activeTaskKeys.add(ev.taskKey)
+            const discoveredKey = ev.taskKey ?? targetChatKnownKey ?? sourceChatKnownKey
+            if (discoveredKey && !activeTaskKeys.has(discoveredKey)) {
+              activeTaskKeys.add(discoveredKey)
               grew = true
             }
             if (evFromChatId && !trackedChatIds.has(evFromChatId)) {
               trackedChatIds.add(evFromChatId)
-              if (ev.taskKey && !knownChatTaskKeys.has(evFromChatId)) {
-                knownChatTaskKeys.set(evFromChatId, ev.taskKey)
+              if (discoveredKey && !knownChatTaskKeys.has(evFromChatId)) {
+                knownChatTaskKeys.set(evFromChatId, discoveredKey)
+              }
+              grew = true
+            }
+            if (isDirectDerivation && evToChatId && !trackedChatIds.has(evToChatId)) {
+              trackedChatIds.add(evToChatId)
+              if (discoveredKey && !knownChatTaskKeys.has(evToChatId)) {
+                knownChatTaskKeys.set(evToChatId, discoveredKey)
               }
               grew = true
             }

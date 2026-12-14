@@ -55,6 +55,13 @@ export type RelayNodeVisualState =
   | 'waiting_owner'
   | 'canceled'
 
+export type RelayNodeItemStatus =
+  | 'needs_you'
+  | 'in_progress'
+  | 'waiting'
+  | 'done'
+  | 'canceled'
+
 export type RelayNode = {
   nodeId: string
   roleKind: RelayNodeRoleKind
@@ -71,9 +78,19 @@ export type RelayNode = {
   outputMarkdown?: string | null
   waitingNote?: string | null
   workerPods?: WorkerPod[]
+  itemNumber?: number | null
+  itemStatus?: RelayNodeItemStatus | null
+  delegatedFrom?: string | null
+  delegatedTo?: string | null
 }
 
-export type WorkerPodStatus = 'running' | 'blocked' | 'waiting'
+export type WorkerPodStatus =
+  | 'running'
+  | 'blocked'
+  | 'waiting'
+  | 'completed'
+  | 'failed'
+  | 'stopped'
 export type WorkerWorkspaceKind = 'worktree' | 'folder-workspace'
 
 export type WorkerPod = {
@@ -83,6 +100,8 @@ export type WorkerPod = {
   branch: string | null
   taskSummary: string
   startedAt: number
+  settledAt?: number | null
+  dispatchRef?: string | null
   terminalHandle: string | null
   worktreeId: string | null
   workspaceKind: WorkerWorkspaceKind

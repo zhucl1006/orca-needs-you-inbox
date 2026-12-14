@@ -1078,4 +1078,350 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(sawStickyTelemetry, true, '.telemetry-bar must declare position: sticky; top: 0')
     assert.equal(sawZoneScrollMargin, true, '.zone-section must declare scroll-margin-top clearance')
   })
+
+  test('REQ-15 AC-03 & AC-04: renders 4-state capsule micro-badges (✓, #Item ⏳, ⚙️ N + spinner, self-working spinner without ⚙️), frontline default focus priority, delegation lineage + Waits on, and ├─ / └─ child Worker tree', async () => {
+    const multiLevelPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-15',
+      taskKey: 'PROJ-15',
+      title: '实现多级单据合流与四态微章',
+      status: 'worker_running',
+      currentBotId: 'bot-dev',
+      currentBotName: 'Developer',
+      currentChatId: 'chat-dev-160',
+      itemNumber: 160,
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 300_000,
+          handoffSummary: '发起多级合流升级',
+          assignmentSummary: '发起需求',
+          outputMarkdown: '请统筹落地多级单据合流。',
+          links: [],
+          delegatedFrom: null,
+          delegatedTo: '研发总管'
+        },
+        {
+          nodeId: 'bot-lead:1',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: '研发总管',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-lead-158',
+          chatAvailable: true,
+          handedOffAt: NOW - 240_000,
+          handoffSummary: '已立项派发 PM',
+          assignmentSummary: '升级多智能体收件箱多级合流',
+          outputMarkdown: '已建立督办单并委派项目经理拆解。',
+          waitingNote: '等待项目经理与研发交付 PR',
+          links: [],
+          workerPods: [],
+          itemNumber: 158,
+          itemStatus: 'waiting',
+          delegatedFrom: '你',
+          delegatedTo: '项目经理'
+        },
+        {
+          nodeId: 'bot-pm:2',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: '项目经理',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-pm-159',
+          chatAvailable: true,
+          handedOffAt: NOW - 180_000,
+          handoffSummary: '已产出规格书派发研发',
+          assignmentSummary: '拆解多级合流规格与排期',
+          outputMarkdown: '已完成 AC-01~AC-05 规格拆解。',
+          waitingNote: '等待 Developer 完成编码与单测',
+          links: [],
+          workerPods: [],
+          itemNumber: 159,
+          itemStatus: 'waiting',
+          delegatedFrom: '研发总管',
+          delegatedTo: 'Developer'
+        },
+        {
+          nodeId: 'bot-dev:3',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'Developer',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-dev-160',
+          chatAvailable: true,
+          handedOffAt: NOW - 45_000,
+          handoffSummary: '并行子 Worker 执行中',
+          assignmentSummary: '实现 v0.5.0 多级单据合流',
+          outputMarkdown: '已派发 2 个并行子 Worker 推进前后端任务。',
+          waitingNote: null,
+          links: [],
+          itemNumber: 160,
+          itemStatus: 'in_progress',
+          delegatedFrom: '项目经理',
+          delegatedTo: null,
+          workerPods: [
+            {
+              podId: 'pod-run-1',
+              status: 'running',
+              agentName: 'codex',
+              branch: 'feat/proj-15-domain',
+              taskSummary: '实现连通分量归并与 URL 规范化',
+              startedAt: NOW - 45_000,
+              terminalHandle: 'term_160_a',
+              worktreeId: 'id:repo::/wt/160a',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-run-2',
+              status: 'running',
+              agentName: 'claude',
+              branch: 'feat/proj-15-panel',
+              taskSummary: '实现横向胶囊四态微章与详情树',
+              startedAt: NOW - 35_000,
+              terminalHandle: 'term_160_b',
+              worktreeId: 'id:repo::/wt/160b',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'ctx_done_0',
+              status: 'completed',
+              agentName: 'codex',
+              branch: null,
+              taskSummary: '完成基线核验与协议设计',
+              startedAt: NOW - 150_000,
+              settledAt: NOW - 90_000,
+              dispatchRef: 'ctx_done_0',
+              terminalHandle: null,
+              worktreeId: null,
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        },
+        // Downstream completed historical hop should NOT steal focus from working Developer node!
+        {
+          nodeId: 'bot-audit:4',
+          roleKind: 'bot',
+          botId: 'bot-audit',
+          displayName: '安全扫描',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-audit-161',
+          chatAvailable: false,
+          handedOffAt: NOW - 100_000,
+          handoffSummary: '预检通过',
+          assignmentSummary: '依赖安全预检',
+          outputMarkdown: '0 漏洞。',
+          links: [],
+          itemNumber: 161,
+          itemStatus: 'done',
+          delegatedFrom: 'Developer',
+          delegatedTo: null
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 10_000
+    }
+
+    // Bot self-working pipeline (State 4: blue working spinner WITHOUT ⚙️ badge)
+    const selfWorkingPipe: ActivePipelineItem = {
+      pipelineKey: 'chat:bot-arch:chat-arch-1',
+      taskKey: null,
+      title: '架构评审直接对话',
+      status: 'working',
+      currentBotId: 'bot-arch',
+      currentBotName: 'Architect',
+      currentChatId: 'chat-arch-1',
+      itemNumber: null,
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: '询问方案',
+          links: []
+        },
+        {
+          nodeId: 'bot-arch:1',
+          roleKind: 'bot',
+          botId: 'bot-arch',
+          displayName: 'Architect',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-arch-1',
+          chatAvailable: true,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: '思考中',
+          outputMarkdown: '正在推导连通分量边界安全性。',
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 15_000
+    }
+
+    // Waiting-only pipeline where downstream waiting node (#159) must win default focus over upstream waiting (#158) and trailing completed node
+    const waitingPriorityPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-16',
+      taskKey: 'PROJ-16',
+      title: '等待下游排期确认',
+      status: 'waiting',
+      currentBotId: 'bot-pm',
+      currentBotName: '项目经理',
+      currentChatId: 'chat-pm-259',
+      itemNumber: 259,
+      relayChain: [
+        {
+          nodeId: 'bot-lead:0',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: '研发总管',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-lead-258',
+          chatAvailable: true,
+          handedOffAt: NOW - 5_000,
+          handoffSummary: '补充督办备注',
+          waitingNote: '等待项目经理排期',
+          links: [],
+          itemNumber: 258,
+          itemStatus: 'waiting',
+          delegatedFrom: '你',
+          delegatedTo: '项目经理'
+        },
+        {
+          nodeId: 'bot-pm:1',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: '项目经理',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-pm-259',
+          chatAvailable: true,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: '等待外部接口就绪',
+          waitingNote: '等待第三方沙箱环境开通',
+          links: [],
+          itemNumber: 259,
+          itemStatus: 'waiting',
+          delegatedFrom: '研发总管',
+          delegatedTo: null
+        },
+        {
+          nodeId: 'bot-ci:2',
+          roleKind: 'bot',
+          botId: 'bot-ci',
+          displayName: 'CI预检',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '预检完毕',
+          links: [],
+          itemNumber: 260,
+          itemStatus: 'done'
+        }
+      ],
+      workerPods: [],
+      waitingNote: '等待第三方沙箱环境开通',
+      externalLinks: [],
+      updatedAt: NOW - 20_000
+    }
+
+    let html = ''
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            activePipelines: [multiLevelPipe, selfWorkingPipe, waitingPriorityPipe],
+            completedPipelines: []
+          })
+      }
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Horizontal capsule 4-state micro-badges:
+    // - `#158` & `#159` on waiting capsules
+    // - `#160` + `⚙️ 2` on Developer capsule (2 running out of 3 total pods!)
+    // - Architect (`bot-arch:1`) has working spinner WITHOUT any `⚙️` badge!
+    assert.ok(html.includes('#158'), 'upstream supervisor capsule must display #158 item badge')
+    assert.ok(html.includes('#159'), 'midstream PM capsule must display #159 item badge')
+    assert.ok(html.includes('#160'), 'frontline Developer capsule must display #160 item badge')
+    assert.ok(html.includes('⚙️ 2'), 'Developer capsule with 2 running + 1 completed pods must show ⚙️ 2 badge')
+    assert.equal(html.includes('⚙️ 3'), false, 'settled completed WorkerPod must not inflate active ⚙️ count')
+
+    const archCapsuleMatch = /data-node-id="bot-arch:1"[\s\S]*?<\/button>/.exec(html)
+    assert.ok(archCapsuleMatch, 'Architect self-working capsule must render')
+    assert.ok(archCapsuleMatch[0].includes('spin-ring'), 'self-working Bot capsule must show blue spin-ring')
+    assert.equal(archCapsuleMatch[0].includes('⚙️'), false, 'self-working Bot without child Workers must NOT show ⚙️')
+
+    // 2. AC-04 Frontline default focus priority:
+    // - On PROJ-15: `Developer` (`bot-dev:3`, working with active Workers) is selected by default (not trailing completed `bot-audit:4`)
+    // - On PROJ-16: most downstream `waiting` node `项目经理` (`bot-pm:1`, #259) is selected by default (not trailing completed `bot-ci:2` and not upstream `bot-lead:0`)
+    assert.ok(
+      html.includes('等待旗下 Worker 回报（2 运行中 / 1 已完成）'),
+      'default selected Developer Node Inspector must clearly state 等待旗下 Worker 回报（2 运行中 / 1 已完成）'
+    )
+    assert.ok(html.includes('├─'), 'multi-worker tree must render ├─ prefix for non-last child workers')
+    assert.ok(html.includes('└─'), 'multi-worker tree must render └─ prefix for last child worker')
+    assert.ok(html.includes('实现连通分量归并与 URL 规范化'))
+    assert.ok(html.includes('实现横向胶囊四态微章与详情树'))
+    assert.ok(html.includes('完成基线核验与协议设计'), 'completed dispatch child worker summary must render in tree')
+
+    assert.ok(
+      html.includes('等待第三方沙箱环境开通'),
+      'PROJ-16 default focus must select most downstream waiting node (#259), not trailing completed hop or upstream #258'
+    )
+
+    // 3. AC-03 Clicking upstream waiting supervisor node (`bot-lead:1`, #158) reveals delegation lineage & Waits on condition
+    ctrl.selectNode('active:task:PROJ-15', 'bot-lead:1')
+    assert.ok(
+      html.includes('承接自 你 ➔ 已委派给下游 项目经理'),
+      'selecting upstream waiting supervisor node must display 承接自 X ➔ 已委派给下游 Y'
+    )
+    assert.ok(
+      html.includes('Waits on') && html.includes('等待项目经理与研发交付 PR'),
+      'selecting upstream waiting supervisor node must display Waits on waiting condition'
+    )
+
+    // Clicking midstream waiting node (`bot-pm:2`, #159) shows its own delegation lineage & Waits on
+    ctrl.selectNode('active:task:PROJ-15', 'bot-pm:2')
+    assert.ok(html.includes('承接自 研发总管 ➔ 已委派给下游 Developer'))
+    assert.ok(html.includes('等待 Developer 完成编码与单测'))
+
+    ctrl.dispose()
+  })
 })

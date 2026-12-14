@@ -539,6 +539,17 @@ html.light .telemetry-bar {
   background: var(--ny-blue-bg);
 }
 
+.relay-node.is-waiting {
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.34);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+html.light .relay-node.is-waiting {
+  border-color: rgba(217, 119, 6, 0.34);
+  background: rgba(217, 119, 6, 0.06);
+}
+
 .relay-node.is-waiting-owner {
   border-color: var(--ny-amber-border);
   background: var(--ny-amber-bg);
@@ -552,6 +563,10 @@ html.light .telemetry-bar {
   box-shadow: 0 0 0 1.5px var(--ny-blue);
 }
 
+.relay-node.is-waiting.is-selected {
+  box-shadow: 0 0 0 1.5px var(--ny-amber);
+}
+
 .relay-node.is-waiting-owner.is-selected {
   box-shadow: 0 0 0 1.5px var(--ny-amber);
 }
@@ -561,7 +576,38 @@ html.light .telemetry-bar {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 120px;
+  max-width: 112px;
+}
+
+.node-item-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ny-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.node-worker-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--ny-blue);
+  background: rgba(59, 130, 246, 0.18);
+  border: 1px solid rgba(59, 130, 246, 0.38);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+html.light .node-worker-badge {
+  background: rgba(37, 99, 235, 0.13);
+  border-color: rgba(37, 99, 235, 0.34);
 }
 
 .node-round {
@@ -686,10 +732,24 @@ html.light .telemetry-bar {
 }
 
 .inspector-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
   font-size: 12px;
   font-weight: 650;
   color: var(--ny-fg);
   overflow-wrap: anywhere;
+}
+
+.inspector-item-num {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 650;
+  background: var(--ny-pill-bg);
+  color: var(--ny-muted);
 }
 
 .inspector-sub {
@@ -697,7 +757,8 @@ html.light .telemetry-bar {
   color: var(--ny-muted);
 }
 
-.inspector-assignment {
+.inspector-assignment,
+.inspector-delegation {
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -716,18 +777,32 @@ html.light .telemetry-bar {
   color: var(--ny-muted);
 }
 
-.inspector-assignment-text {
+.inspector-assignment-text,
+.inspector-delegation-text {
   color: var(--ny-fg);
   font-weight: 500;
 }
 
 .inspector-waiting {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-wrap: wrap;
   padding: 5px 8px;
   border-radius: 6px;
   font-size: 11.5px;
   background: var(--ny-pill-bg);
-  color: var(--ny-muted);
+  border: 1px dashed rgba(245, 158, 11, 0.3);
+  color: var(--ny-fg);
   overflow-wrap: anywhere;
+}
+
+.inspector-wait-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ny-amber);
+  flex-shrink: 0;
 }
 
 .inspector-empty-output {
@@ -812,7 +887,26 @@ html.light .telemetry-bar {
   gap: 6px;
 }
 
+.worker-pod-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.worker-tree-branch {
+  flex-shrink: 0;
+  padding-top: 7px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ny-subtle);
+  user-select: none;
+}
+
 .worker-pod {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -824,6 +918,49 @@ html.light .telemetry-bar {
 
 .worker-pod.is-running {
   border-color: var(--ny-blue-border);
+}
+
+.worker-pod.is-settled {
+  opacity: 0.86;
+}
+
+.pod-status-mark {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.pod-status-mark.is-done {
+  color: var(--ny-green);
+}
+
+.pod-status-mark.is-failed {
+  color: var(--ny-danger);
+}
+
+.pod-status-mark.is-stopped {
+  color: var(--ny-muted);
+}
+
+.pod-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  background: var(--ny-pill-bg);
+  color: var(--ny-muted);
+}
+
+.pod-state-pill.is-done {
+  color: var(--ny-green);
+  background: var(--ny-green-bg);
+}
+
+.pod-state-pill.is-failed {
+  color: var(--ny-danger);
+  background: var(--ny-danger-bg);
 }
 
 .worker-pod-top {
