@@ -6,6 +6,7 @@ import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } 
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
+  buildItemContext,
   buildRelayChain,
   classifyLinkKind,
   computeStatusBarState,
@@ -17,6 +18,7 @@ import {
   mapRawItemToInboxItem,
   mergeQuestionDetails,
   normalizeLocalWorktrees,
+  parseSettings,
   parseTitleBotPrefix,
   pruneNotifiedKeys,
   sanitizeExternalUrl,
@@ -3541,6 +3543,179 @@ describe('worker & domain behavior', () => {
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('REQ-14 AC-04: deduplicates askContext prefix inside question.text across exact, newline, punctuation, and token boundaries', () => {
+    // 1. Exact duplicate (with outer/CRLF differences)
+    assert.equal(
+      buildItemContext({
+        askContext: '### 预检结论\n- CI 全部通过',
+        questionText: '  ### 预检结论\r\n- CI 全部通过  ',
+        firstPrompt: '是否立即发布？'
+      }),
+      '### 预检结论\n- CI 全部通过'
+    )
+
+    // 2. Prefix + newline + extra paragraph -> prefix kept once, suffix preserved
+    assert.equal(
+      buildItemContext({
+        askContext: '### 预检结论  \n- CI 全部通过',
+        questionText: '### 预检结论\n- CI 全部通过\n\n注意：预发集群当前有 2 个灰度实例。',
+        firstPrompt: '是否立即发布？'
+      }),
+      '### 预检结论\n- CI 全部通过\n\n注意：预发集群当前有 2 个灰度实例。'
+    )
+
+    // 3. Prefix + newline + firstPrompt -> neither askContext nor firstPrompt duplicated
+    assert.equal(
+      buildItemContext({
+        askContext: '### 预检结论\n- CI 全部通过',
+        questionText: '### 预检结论\n- CI 全部通过\n\n是否立即发布？',
+        firstPrompt: '是否立即发布？'
+      }),
+      '### 预检结论\n- CI 全部通过'
+    )
+
+    // 4. Chinese sentence-ending punctuation boundary without whitespace
+    assert.equal(
+      buildItemContext({
+        askContext: '数据库迁移脚本已通过干跑验证。',
+        questionText: '数据库迁移脚本已通过干跑验证。请确认执行窗口。',
+        firstPrompt: '选择窗口'
+      }),
+      '数据库迁移脚本已通过干跑验证。\n\n请确认执行窗口。'
+    )
+
+    // 5. Mid-token overlap ("v1" vs "v10") -> MUST NOT strip or corrupt questionText
+    assert.equal(
+      buildItemContext({
+        askContext: 'Release v1',
+        questionText: 'Release v10 migration checklist',
+        firstPrompt: 'Approve?'
+      }),
+      'Release v1\n\nRelease v10 migration checklist'
+    )
+
+    // 6. Disjoint askContext and questionText -> both preserved
+    assert.equal(
+      buildItemContext({
+        askContext: '网关压测 P99 稳定在 42ms',
+        questionText: '需要确认是否开启全量流量切换',
+        firstPrompt: '请选择切流比例'
+      }),
+      '网关压测 P99 稳定在 42ms\n\n需要确认是否开启全量流量切换'
+    )
+  })
+
+  test('REQ-14 AC-02 & AC-04: supports 5s pollIntervalSeconds, syncs inbox.setPollInterval to host settings, and normalizes legacy cached visualState=active', async () => {
+    assert.equal(parseSettings({ pollIntervalSeconds: 5 }).pollIntervalSeconds, 5)
+    assert.equal(parseSettings({ pollIntervalSeconds: 10 }).pollIntervalSeconds, 10)
+    assert.equal(parseSettings({ pollIntervalSeconds: 15 }).pollIntervalSeconds, 15)
+    assert.equal(parseSettings({ pollIntervalSeconds: 30 }).pollIntervalSeconds, 30)
+    assert.equal(parseSettings({ pollIntervalSeconds: 60 }).pollIntervalSeconds, 60)
+    assert.equal(parseSettings({ pollIntervalSeconds: 7 }).pollIntervalSeconds, 15)
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => 1_700_500_000_000,
+      isCheckMode: true
+    })
+
+    const host = mockHost({
+      settings: { pollIntervalSeconds: 15, notificationsEnabled: true },
+      storage: {
+        [STORAGE_KEY_CACHED]: {
+          items: [],
+          activePipelines: [
+            {
+              pipelineKey: 'task:WEB-REQ-18',
+              taskKey: 'WEB-REQ-18',
+              title: '旧版缓存链路',
+              status: 'working',
+              currentBotId: 'bot-dev',
+              currentBotName: 'Developer',
+              currentChatId: 'chat-dev-18',
+              itemNumber: 18,
+              relayChain: [
+                {
+                  nodeId: 'bot-dev:0',
+                  roleKind: 'bot',
+                  botId: 'bot-dev',
+                  displayName: 'Developer',
+                  visualState: 'active',
+                  round: 1,
+                  chatId: 'chat-dev-18',
+                  chatAvailable: true,
+                  handedOffAt: 1_700_499_000_000,
+                  handoffSummary: '执行中',
+                  links: []
+                }
+              ],
+              workerPods: [],
+              waitingNote: null,
+              externalLinks: [],
+              updatedAt: 1_700_499_000_000
+            }
+          ],
+          completedPipelines: [],
+          lastSyncedAt: 1_700_499_000_000,
+          pollError: null,
+          partialWarnings: [],
+          pollIntervalSeconds: 15,
+          notificationsEnabled: true
+        }
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await flushAsync()
+
+      const hydrated = await worker.request('inbox.getState')
+      assert.equal(
+        hydrated.activePipelines[0].relayChain[0].visualState,
+        'working',
+        'legacy cached visualState="active" must normalize to "working"'
+      )
+
+      // Update poll interval from panel via inbox.setPollInterval -> persists to settings and broadcasts
+      const updated = await (worker as unknown as {
+        request: (name: string, input: unknown) => Promise<{ ok: boolean; pollIntervalSeconds: number; snapshot: { pollIntervalSeconds: number } }>
+      }).request('inbox.setPollInterval', { pollIntervalSeconds: 5 })
+
+      assert.equal(updated.ok, true)
+      assert.equal(updated.pollIntervalSeconds, 5)
+      assert.equal(updated.snapshot.pollIntervalSeconds, 5)
+      assert.equal(host.data().settings.pollIntervalSeconds, 5)
+
+      const latestState = await worker.request('inbox.getState')
+      assert.equal(latestState.pollIntervalSeconds, 5)
+
+      // Reject unsupported interval
+      await assert.rejects(
+        () =>
+          (worker as unknown as {
+            request: (name: string, input: unknown) => Promise<unknown>
+          }).request('inbox.setPollInterval', { pollIntervalSeconds: 7 }),
+        /invalid_params|不支持的刷新间隔/
+      )
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
     }
   })
 })

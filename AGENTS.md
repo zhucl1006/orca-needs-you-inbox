@@ -2,11 +2,11 @@
 
 ## 1. Context Router
 - `orca-plugin.json`: Orca Plugin Manifest v2（`trusted-worker` 模型、`panel/index.html` 沙盒 HTML 面板、状态栏/命令/配置与 3 项最小权限声明）。
-- `src/protocol.ts`: Worker 与 Panel 之间的类型化 RPC 契约（含 `inbox.focusWorker`、`inbox.getBotAvatars`）、三区快照结构与持久化存储键。
+- `src/protocol.ts`: Worker 与 Panel 之间的类型化 RPC 契约（含 `inbox.focusWorker`、`inbox.getBotAvatars`、`inbox.setPollInterval`）、三区快照结构与持久化存储键。
 - `src/domain.ts`: 纯函数领域层（配置解析、URL 协议清洗、结构化标题/分支单号提取、跨团队防串台、多源串行接力链归并、`botHome` 活跃会话信号、孤儿 `waiting` 归拢与状态栏映射）。
 - `src/cli.ts`: 基于 `node:child_process.execFile`（`shell: false`）的本机 `orca` CLI JSON 信封调用与并发限制器。
 - `src/worker.ts`: 后台两阶段轮询调度、三区聚合、按需 `mtimeMs` 内存缓存的 Bot 头像缩略图 RPC、乐观锁校验、批复幂等投递与不确定状态回查。
-- `panel/index.html`, `panel/styles.css`, `panel/app.mjs`, `panel/controller.mjs`, `panel/markdown.mjs`: 零构建沙盒 HTML 三区态势面板、按需单次头像拉取、Node Inspector 联动检视器、XSS 安全 Markdown 渲染、同步防重入提交锁与草稿保留。
+- `panel/index.html`, `panel/styles.css`, `panel/app.mjs`, `panel/controller.mjs`, `panel/markdown.mjs`: 零构建沙盒 HTML 三区态势面板、粘性顶栏胶囊导航与秒级调频、分区独立持久化折叠、按需单次头像拉取、Node Inspector 联动检视器、XSS 安全 Markdown 渲染、同步防重入提交锁与草稿保留。
 - `src/worker.test.ts`, `src/panel.test.ts`: 覆盖领域层、后台 Worker 与沙盒 HTML 面板控制器的单元及端到端集成测试套件。
 - `.github/workflows/release.yml`: GitHub Actions 门禁校验与 `main` 分支合入幂等自动打标/发版流水线。
 - `docs/README.md`: 仓库架构、实施计划与开发验证文档索引。
@@ -35,3 +35,4 @@
 - **严禁对闲置 Bot 全量轮询 `bot chats`**：`bot chats --all` 仅对活跃、活跃 `botHome` 或近 7 天前 20 条已完成链路关联 Bot 按需受限并发拉取。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile(..., { shell: false })`；沙盒 HTML 面板所有动态文本必须经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验；`orca.log` 严禁打印批复正文或本机隐私路径。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI JSON 解析（如 `rawItem.wait` 为 `{ text, at }` 对象、`bot chats --all`、`worktree ps` 关联 `terminal list`）前必须以本机实跑输出核对；声明无参/可选参 RPC 必须写 `{ input: T | undefined; output: R }` 以满足 `orca` 严格类型推导。
+- [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下 html/body 同时设 overflow-x: hidden 会触发 body overflow-y: auto 滚动容器劫持，导致 position: sticky 吸顶失效）。

@@ -6,6 +6,7 @@ export const COMMAND_REFRESH_INBOX = 'needsYouInbox.refresh'
 export const STORAGE_KEY_NOTIFIED = 'inbox.notifiedKeys.v1'
 export const STORAGE_KEY_REPLIED = 'inbox.repliedSnapshots.v1'
 export const STORAGE_KEY_CACHED = 'inbox.cachedSnapshot.v1'
+export const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 
 export const PENDING_ACK_TTL_MS = 120_000
 export const MAX_NOTIFIED_KEYS = 500
@@ -22,7 +23,8 @@ export const MAX_BRANCH_CHARS = 80
 export const MAX_DISPLAY_NAME_CHARS = 32
 
 export const DEFAULT_POLL_INTERVAL_SECONDS = 15
-export const VALID_POLL_INTERVALS = [10, 15, 30, 60] as const
+export const VALID_POLL_INTERVALS = [5, 10, 15, 30, 60] as const
+export type PollIntervalSeconds = (typeof VALID_POLL_INTERVALS)[number]
 export const DEFAULT_NOTIFICATIONS_ENABLED = true
 
 export type InboxOption = {
@@ -206,6 +208,16 @@ export type GetBotAvatarsResult = {
   avatars: Record<string, string>
 }
 
+export type SetPollIntervalInput = {
+  pollIntervalSeconds: number
+}
+
+export type SetPollIntervalResult = {
+  ok: true
+  pollIntervalSeconds: number
+  snapshot: InboxSnapshot
+}
+
 export type InboxErrorCode =
   | 'conflict'
   | 'invalid_params'
@@ -249,6 +261,7 @@ declare module 'orca' {
     'inbox.openChat': { input: OpenChatInput; output: OpenChatResult }
     'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
     'inbox.getBotAvatars': { input: GetBotAvatarsInput | undefined; output: GetBotAvatarsResult }
+    'inbox.setPollInterval': { input: SetPollIntervalInput; output: SetPollIntervalResult }
   }
   interface PluginPanelEvents {
     'inbox.updated': InboxSnapshot

@@ -132,11 +132,13 @@ function makeSnapshot(overrides: Partial<InboxSnapshot> = {}): InboxSnapshot {
 
 function createFakeFrameBridge(options: {
   requests?: Record<string, (input?: unknown) => unknown | Promise<unknown>>
+  initialStorage?: Record<string, unknown>
   onOpenExternal?: (url: string) => { opened: boolean; reason?: 'cancelled' | 'consent-unavailable' } | Promise<{ opened: boolean; reason?: 'cancelled' | 'consent-unavailable' }>
 }) {
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
   const requestCalls: Array<{ name: string; input: unknown }> = []
   const externalUrls: string[] = []
+  const storageData: Record<string, unknown> = { ...(options.initialStorage ?? {}) }
 
   const orcaApi = {
     plugin: {
@@ -162,6 +164,14 @@ function createFakeFrameBridge(options: {
         }
       }
     },
+    storage: {
+      async get(key: string) {
+        return key in storageData ? storageData[key] : null
+      },
+      async set(key: string, value: unknown) {
+        storageData[key] = value
+      }
+    },
     shell: {
       async openExternal(url: string) {
         externalUrls.push(url)
@@ -177,6 +187,7 @@ function createFakeFrameBridge(options: {
     orcaApi,
     requestCalls,
     externalUrls,
+    storageData,
     emit(event: string, payload: unknown) {
       for (const cb of listeners.get(event) ?? []) {
         cb(payload)
@@ -806,5 +817,265 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await deniedCtrl.init()
     assert.match(permHtml, /权限未就绪或环境受限/)
     deniedCtrl.dispose()
+  })
+
+  test('REQ-14 AC-01, AC-02, AC-03 & AC-04: collapsible zones persist across polls/reloads without resetting selected nodes, top-bar interval selector syncs bi-directionally, status capsules auto-expand & scroll, and legacy visualState=active renders spinner', async () => {
+    const legacyActivePipe: ActivePipelineItem = {
+      pipelineKey: 'task:WEB-REQ-18',
+      taskKey: 'WEB-REQ-18',
+      title: '网关超时重试与幂等保护',
+      status: 'in_progress',
+      currentBotId: 'bot-dev',
+      currentBotName: 'Developer',
+      currentChatId: 'chat-dev-18',
+      itemNumber: 18,
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '发起需求',
+          outputMarkdown: '请补齐幂等保护',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'Developer',
+          // Simulate legacy cached visualState: 'active' from v0.2.0
+          visualState: 'active' as unknown as ActivePipelineItem['relayChain'][number]['visualState'],
+          round: 1,
+          chatId: 'chat-dev-18',
+          chatAvailable: true,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: '编码实现中',
+          assignmentSummary: '实现重试拦截器',
+          outputMarkdown: '正在编写指数退避单测。',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 30_000
+    }
+
+    const completedPipe: CompletedPipelineItem = {
+      pipelineKey: 'task:DOCS-REQ-09',
+      taskKey: 'DOCS-REQ-09',
+      title: '生成 OpenAPI v3 接口文档',
+      status: 'done',
+      currentBotId: 'bot-qa',
+      currentBotName: 'QA',
+      currentChatId: 'chat-qa-09',
+      itemNumber: 9,
+      relayChain: [
+        {
+          nodeId: 'bot-qa:0',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'QA',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-qa-09',
+          chatAvailable: false,
+          handedOffAt: NOW - 200_000,
+          handoffSummary: '验收通过',
+          assignmentSummary: '校验 OpenAPI 契约',
+          outputMarkdown: '契约校验 0 差异。',
+          links: []
+        }
+      ],
+      closeNote: '契约校验 0 差异。',
+      externalLinks: [],
+      completedAt: NOW - 200_000,
+      updatedAt: NOW - 200_000
+    }
+
+    let currentSnap = makeSnapshot({
+      items: [], // 0 Needs You items to test empty capsule jump!
+      activePipelines: [legacyActivePipe],
+      completedPipelines: [completedPipe],
+      pollIntervalSeconds: 15
+    })
+
+    let html = ''
+    const scrollCalls: Array<{ zone: string; empty: boolean }> = []
+    const intervalUpdates: number[] = []
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => currentSnap,
+        'inbox.refresh': () => currentSnap,
+        'inbox.setPollInterval': (input) => {
+          const sec = (input as { pollIntervalSeconds: number }).pollIntervalSeconds
+          intervalUpdates.push(sec)
+          currentSnap = { ...currentSnap, pollIntervalSeconds: sec }
+          return { ok: true, pollIntervalSeconds: sec, snapshot: currentSnap }
+        }
+      }
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      },
+      onScrollToZone: (zone, info) => {
+        scrollCalls.push({ zone, empty: info.empty })
+      }
+    } as Parameters<typeof createPanelController>[0])
+
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // AC-04: Legacy `visualState: "active"` maps cleanly to running spinner & "正在执行"
+    assert.ok(html.includes('is-working'), 'legacy visualState=active must map to is-working class')
+    assert.ok(html.includes('spin-ring'), 'legacy visualState=active must render spin-ring')
+
+    // AC-03: Three interactive `<button>` capsules in sticky telemetry bar
+    assert.ok(html.includes('data-action="jump-zone"'), 'status capsules must be interactive jump-zone buttons')
+    assert.ok(html.includes('⏱ 15s'), 'top bar must display current 15s poll interval')
+
+    // Select upstream node `origin:0` on active card, then collapse `completed` zone
+    ctrl.selectNode('active:task:WEB-REQ-18', 'origin:0')
+    assert.ok(html.includes('请补齐幂等保护'), 'upstream owner node selected in Node Inspector')
+
+    const extCtrl = ctrl as unknown as {
+      toggleZone: (zone: 'active' | 'completed') => void
+      jumpToZone: (zone: 'needs' | 'active' | 'completed') => void
+      toggleIntervalMenu: (open?: boolean) => void
+      setPollInterval: (sec: number) => Promise<void>
+      getState: () => {
+        collapsedZones: { active: boolean; completed: boolean }
+        isIntervalMenuOpen: boolean
+        selectedNodeByCardKey: Record<string, string | null | undefined>
+      }
+    }
+
+    extCtrl.toggleZone('completed')
+    await flushMicrotasks()
+    assert.equal(extCtrl.getState().collapsedZones.completed, true)
+    assert.ok(html.includes('🟢 已完成 (1)'), 'collapsed zone must keep heading row and count')
+    assert.ok(html.includes('aria-expanded="false"'), 'collapsed zone toggle button must set aria-expanded="false"')
+    assert.equal(html.includes('契约校验 0 差异'), false, 'collapsed zone must hide its card list')
+    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], { active: false, completed: true })
+
+    // AC-01 Key Invariant: background `inbox.updated` AND manual `refresh()` MUST NOT reset collapsed state or selected node!
+    bridge.emit('inbox.updated', { ...currentSnap, lastSyncedAt: NOW + 15_000 })
+    await ctrl.refresh()
+    await flushMicrotasks()
+    assert.equal(extCtrl.getState().collapsedZones.completed, true, 'polling/refresh must never reset collapsedZones')
+    assert.equal(
+      extCtrl.getState().selectedNodeByCardKey['active:task:WEB-REQ-18'],
+      'origin:0',
+      'polling/refresh must never reset selectedNodeByCardKey'
+    )
+    assert.ok(html.includes('请补齐幂等保护'), 'selected node content still shown after poll & refresh')
+    assert.equal(html.includes('契约校验 0 差异'), false, 'completed zone stays collapsed after poll & refresh')
+
+    // Verify persistence across panel re-mount using stored `inbox.collapsedZones.v1`
+    let remountHtml = ''
+    const ctrl2 = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (h) => {
+        remountHtml = h
+      }
+    })
+    await ctrl2.init()
+    await flushMicrotasks()
+    assert.equal(remountHtml.includes('契约校验 0 差异'), false, 're-mounted panel restores collapsed state from storage')
+    ctrl2.dispose()
+
+    // AC-03: Clicking `🟢 1 已完成` capsule automatically expands collapsed `completed` zone, updates persistence, and scrolls!
+    extCtrl.jumpToZone('completed')
+    await flushMicrotasks()
+    assert.equal(extCtrl.getState().collapsedZones.completed, false, 'jumpToZone must auto-expand collapsed target zone')
+    assert.ok(html.includes('契约校验 0 差异'), 'expanded completed zone now renders cards')
+    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], { active: false, completed: false })
+    assert.deepEqual(scrollCalls[scrollCalls.length - 1], { zone: 'completed', empty: false })
+
+    // AC-03: Clicking `🟠 0 待拍板` (0 items) never throws, gives lightweight non-blocking hint, and triggers empty scroll callback
+    extCtrl.jumpToZone('needs')
+    assert.deepEqual(scrollCalls[scrollCalls.length - 1], { zone: 'needs', empty: true })
+    assert.match(html, /暂无.*待你拍板/)
+
+    // AC-02: Open interval menu -> shows 5s, 10s, 15s, 30s, 60s -> switch to 5s -> persists via RPC; external settings push 60s -> syncs top bar!
+    extCtrl.toggleIntervalMenu()
+    assert.equal(extCtrl.getState().isIntervalMenuOpen, true)
+    for (const label of ['5s', '10s', '15s', '30s', '60s']) {
+      assert.ok(html.includes(label), `interval menu must offer ${label}`)
+    }
+    await extCtrl.setPollInterval(5)
+    assert.deepEqual(intervalUpdates, [5])
+    assert.equal(extCtrl.getState().isIntervalMenuOpen, false)
+    assert.ok(html.includes('⏱ 5s'), 'top bar updates to 5s immediately')
+
+    // External change from Orca Settings -> Worker posts inbox.updated with 60s -> top bar updates to 60s
+    bridge.emit('inbox.updated', { ...currentSnap, pollIntervalSeconds: 60 })
+    assert.ok(html.includes('⏱ 60s'), 'top bar syncs when settings change externally')
+
+    ctrl.dispose()
+  })
+
+  test('REQ-14 AC-03 sticky guardrail: styles.css uses overflow-x: clip on html/body and keeps .telemetry-bar ancestors free of scroll-container overflow', async () => {
+    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const cssText = await fs.readFile(cssPath, 'utf8')
+    const strippedCss = cssText.replace(/\/\*[\s\S]*?\*\//g, '')
+
+    // Extract rules by selector block to verify html, body, #app, and .panel-container never hijack position: sticky
+    const ruleRe = /([^{}]+)\{([^{}]*)\}/g
+    let match: RegExpExecArray | null
+    let sawRootClip = false
+    let sawStickyTelemetry = false
+    let sawZoneScrollMargin = false
+
+    while ((match = ruleRe.exec(strippedCss)) !== null) {
+      const rawSelectors = match[1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const body = match[2]
+
+      const touchesStickyAncestor = rawSelectors.some(
+        (sel) =>
+          sel === 'html' ||
+          sel === 'body' ||
+          sel === '#app' ||
+          sel === '.panel-container'
+      )
+      if (touchesStickyAncestor) {
+        assert.equal(
+          /overflow(?:-[xy])?\s*:\s*(?:hidden|auto|scroll)\b/i.test(body),
+          false,
+          `sticky ancestor (${rawSelectors.join(', ')}) must never set overflow hidden/auto/scroll`
+        )
+        if (/overflow-x\s*:\s*clip\b/i.test(body)) {
+          sawRootClip = true
+        }
+      }
+
+      if (rawSelectors.includes('.telemetry-bar') && /position\s*:\s*sticky\b/i.test(body)) {
+        sawStickyTelemetry = true
+        assert.match(body, /top\s*:\s*0\b/)
+      }
+
+      if (rawSelectors.includes('.zone-section') && /scroll-margin-top\s*:/i.test(body)) {
+        sawZoneScrollMargin = true
+      }
+    }
+
+    assert.equal(sawRootClip, true, 'html/body must explicitly declare overflow-x: clip')
+    assert.equal(sawStickyTelemetry, true, '.telemetry-bar must declare position: sticky; top: 0')
+    assert.equal(sawZoneScrollMargin, true, '.zone-section must declare scroll-margin-top clearance')
   })
 })
