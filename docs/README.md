@@ -9,15 +9,16 @@
   - [001 — 双区同屏态势与全链路串行派单溯源](./plans/001-dual-zone-chain-tracking.md)
   - [002 — v0.3.0 三区同屏、真实 Bot 头像按需渲染与底层数据准确性升级](./plans/002-orca-needs-you-inbox-req-13.md)
   - [003 — v0.4.0 分区独立折叠、顶栏秒级调频、状态胶囊直达导航与社区视觉资产焕新](./plans/003-orca-needs-you-inbox-req-14.md)
+  - [004 — v0.5.0 跨 Bot 多级单据合流、节点级 Item/Worker 挂载、胶囊四态微章与前线焦点锁定](./plans/004-orca-needs-you-inbox-req-15.md)
 
 ## 模块职责速查
 | 模块路径 | 职责边界 |
 | --- | --- |
-| `orca-plugin.json` | 插件元数据（`v0.4.0`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
-| `src/protocol.ts` | Worker ↔ Panel 类型化请求/事件协议（含 `inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）、三区快照结构与存储键常量 |
-| `src/domain.ts` | 无副作用纯函数：标题/分支单号提取、跨团队防串台、接力链与 `botHome` 实时会话归并、孤儿单收拢、提问前缀去重、Pending-Ack 对账 |
+| `orca-plugin.json` | 插件元数据（`v0.5.0`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
+| `src/protocol.ts` | Worker ↔ Panel 类型化请求/事件协议（含节点级 Item/委派元数据、运行与已结案 `WorkerPod` 状态、`inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）、三区快照结构与存储键常量 |
+| `src/domain.ts` | 无副作用纯函数：规范化业务单 URL 提取、跨 Bot 冲突安全连通分量合流、节点级 Item 与 `dispatch` 子 Worker 1:1 去重挂载、前线焦点选举、防假 `R2` 拓扑归并、孤儿单收拢、提问前缀去重与 Pending-Ack 对账 |
 | `src/cli.ts` | `orca` CLI 子进程执行器（`shell: false`）、JSON 信封解析与并发控制 |
-| `src/worker.ts` | 三区轮询状态机、双向轮询间隔热更新、按需 `mtimeMs` 内存缓存头像缩略图 RPC、乐观锁校验、幂等投递与回查恢复 |
-| `panel/*` | 沙盒 HTML 三区态势面板、粘性吸顶胶囊直达导航与调频、独立持久化折叠、头像单次拉取、Node Inspector 点击联动、XSS 安全 Markdown 渲染与草稿管理 |
+| `src/worker.ts` | 三区轮询状态机、双向会话派生拉取、双向轮询间隔热更新、按需 `mtimeMs` 内存缓存头像缩略图 RPC、乐观锁校验、幂等投递与回查恢复 |
+| `panel/*` | 沙盒 HTML 三区态势面板、四态微章胶囊（`✓` / `#Item ⏳` / `⚙️ N` / 本尊运行）、上下级委派关系与 `├─ / └─` 子 Worker 树检视、粘性吸顶胶囊直达导航与调频、独立持久化折叠、XSS 安全 Markdown 渲染与草稿管理 |
 | `src/worker.test.ts`, `src/panel.test.ts` | 覆盖领域层、后台 Worker 与沙盒 HTML 面板的自动化单元与端到端测试套件 |
 | `.github/workflows/release.yml` | PR / `main` 门禁校验与 `orca-plugin.json` 版本驱动的幂等 Tag / Release 自动化发版 |

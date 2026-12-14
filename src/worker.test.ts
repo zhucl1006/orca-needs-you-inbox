@@ -10,6 +10,8 @@ import {
   buildRelayChain,
   classifyLinkKind,
   computeStatusBarState,
+  extractCanonicalBusinessUrlKey,
+  extractCanonicalBusinessUrlKeys,
   extractExternalLinks,
   extractOrchestrationRecords,
   extractTaskKey,
@@ -3717,5 +3719,900 @@ describe('worker & domain behavior', () => {
     } finally {
       await worker.deactivate()
     }
+  })
+
+  test('REQ-15 AC-01 & AC-02 & AC-04: normalizes canonical business URLs safely, merges multi-level items (#158/#159/#160) via URL or handoff, binds per-node items & deduplicated live+settled WorkerPods, locks frontline focus, and blocks fake R2 on upstream supplements', () => {
+    const nowMs = 1_700_600_000_000
+
+    // 1. Canonical business URL classification & normalization boundaries
+    assert.equal(
+      classifyLinkKind('https://app.notion.com/p/fedcba9876543210fedcba9876543210'),
+      'notion',
+      'app.notion.com links must classify as notion'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://app.notion.com/p/fedcba9876543210fedcba9876543210'),
+      'url:notion:fedcba9876543210fedcba9876543210'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey(
+        'https://www.notion.so/team/Upgrade-Inbox-fedcba9876543210fedcba9876543210?pvs=4'
+      ),
+      'url:notion:fedcba9876543210fedcba9876543210'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey(
+        'https://notion.so/fedcba98-7654-3210-fedc-ba9876543210'
+      ),
+      'url:notion:fedcba9876543210fedcba9876543210'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey(
+        'https://www.notion.so/team/11111111222233334444555566667777?v=aaaabbbbccccddddeeeeffff00001111&p=fedcba9876543210fedcba9876543210'
+      ),
+      'url:notion:fedcba9876543210fedcba9876543210',
+      'Notion DB modal URL with ?v= & ?p= must extract the page ID p, not DB ID'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://github.com/Example/Repo/pull/88/files'),
+      'url:pr:github.com/example/repo#88'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://gitlab.example.com/group/sub/proj/-/merge_requests/19'),
+      'url:pr:gitlab.example.com/group/sub/proj#19'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://github.com/Example/Repo/issues/42'),
+      'url:issue:github.com/example/repo#42'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://jira.example.com/browse/proj-15'),
+      'url:issue:jira.example.com/PROJ-15'
+    )
+    assert.equal(
+      extractCanonicalBusinessUrlKey('https://linear.app/team/issue/PROJ-15/multi-level-inbox'),
+      'url:issue:linear.app/PROJ-15'
+    )
+    // Negative boundaries: generic roots, repo files, Notion DB views without ?p=, non-http URLs MUST return null
+    assert.deepEqual(
+      extractCanonicalBusinessUrlKeys([
+        { url: '' },
+        { url: 'javascript:alert(1)' },
+        { url: 'https://example.com/' },
+        { url: 'https://www.notion.so/team' },
+        { url: 'https://www.notion.so/team/11111111222233334444555566667777?v=aaaabbbbccccddddeeeeffff00001111' },
+        { url: 'https://github.com/example/repo' },
+        { url: 'https://github.com/example/repo/blob/main/AGENTS.md' },
+        { url: 'https://github.com/example/repo/releases/tag/v0.4.0' }
+      ]),
+      []
+    )
+
+    const bots = [
+      { id: 'bot-lead', name: '研发总管', paused: false },
+      { id: 'bot-pm', name: '项目经理', paused: false },
+      { id: 'bot-dev', name: 'Developer', paused: false },
+      { id: 'bot-qa', name: 'QA', paused: false },
+      { id: 'bot-other', name: '独立团队', paused: false }
+    ]
+
+    const chatsByBotId = new Map([
+      [
+        'bot-lead',
+        [
+          {
+            id: 'chat-lead-158',
+            title: '升级多智能体收件箱多级合流',
+            home: false,
+            closed: false,
+            lastSaid: '已立项并补充 sticky 门禁要求。'
+          }
+        ]
+      ],
+      [
+        'bot-pm',
+        [
+          {
+            id: 'chat-pm-159',
+            title: '[PROJ-15] 拆解多级合流规格与排期',
+            home: false,
+            closed: false,
+            lastSaid: '已产出可执行规格书并委派 Developer。'
+          }
+        ]
+      ],
+      [
+        'bot-dev',
+        [
+          {
+            id: 'chat-dev-160',
+            title: '[PROJ-15] 实现 v0.5.0 多级单据合流',
+            home: false,
+            closed: false,
+            lastSaid: '已启动子 Worker 执行 TDD 开发。'
+          }
+        ]
+      ],
+      [
+        'bot-qa',
+        [
+          {
+            id: 'chat-qa-161',
+            title: '[PROJ-15] 验收 v0.5.0',
+            home: false,
+            closed: false,
+            lastSaid: '发现一处边界需返修。'
+          }
+        ]
+      ],
+      [
+        'bot-other',
+        [
+          {
+            id: 'chat-other-199',
+            title: '[PROJ-99] 修复文档拼写',
+            home: false,
+            closed: false
+          }
+        ]
+      ]
+    ])
+
+    const notionAppUrl = 'https://app.notion.com/p/fedcba9876543210fedcba9876543210'
+    const notionSlugUrl =
+      'https://www.notion.so/team/Upgrade-Needs-You-Inbox-fedcba9876543210fedcba9876543210?pvs=4'
+    const sharedGenericRepoBlobUrl = 'https://github.com/example/repo/blob/main/AGENTS.md'
+    const sharedNotionDbViewUrl =
+      'https://www.notion.so/team/11111111222233334444555566667777?v=aaaabbbbccccddddeeeeffff00001111'
+
+    const item158Lead = {
+      bot: bots[0],
+      rawItem: makeRawItem({
+        uid: 'uid-158',
+        number: 158,
+        status: 'waiting',
+        // Upstream item created BEFORE TaskID existed -> NO [PROJ-15] in title!
+        title: '升级多智能体收件箱多级合流',
+        description: '立项督办单，跟进下游研发与测试闭环。',
+        wait: { text: '等待项目经理与研发完成 PR 交付', at: nowMs - 5_000 },
+        chat: { id: 'chat-lead-158', kind: 'chat', title: '升级多智能体收件箱多级合流' },
+        links: [
+          { kind: 'url', ref: notionAppUrl },
+          { kind: 'url', ref: sharedGenericRepoBlobUrl },
+          { kind: 'url', ref: sharedNotionDbViewUrl }
+        ],
+        // Newer updatedAt than #160 (because lead-bot sent a supplementary note!)
+        updatedAt: nowMs - 5_000
+      })
+    }
+
+    const item159Pm = {
+      bot: bots[1],
+      rawItem: makeRawItem({
+        uid: 'uid-159',
+        number: 159,
+        status: 'waiting',
+        title: '[PROJ-15] 拆解多级合流规格与排期',
+        description: `需求规格详见 ${notionSlugUrl}`,
+        wait: { text: '等待 Developer 完成编码与自测', at: nowMs - 20_000 },
+        chat: { id: 'chat-pm-159', kind: 'chat', title: '[PROJ-15] 拆解多级合流规格与排期' },
+        links: [],
+        updatedAt: nowMs - 20_000
+      })
+    }
+
+    const item160Dev = {
+      bot: bots[2],
+      rawItem: makeRawItem({
+        uid: 'uid-160',
+        number: 160,
+        status: 'in_progress',
+        title: '[PROJ-15] 实现 v0.5.0 多级单据合流',
+        description: `Backlog: ${notionAppUrl}`,
+        wait: null,
+        chat: { id: 'chat-dev-160', kind: 'chat', title: '[PROJ-15] 实现 v0.5.0 多级单据合流' },
+        links: [
+          {
+            kind: 'dispatch',
+            ref: 'ctx_done_1',
+            state: 'completed',
+            agent: 'codex',
+            title: '完成协议预检与基线核验',
+            startedAt: nowMs - 90_000,
+            settledAt: nowMs - 50_000,
+            latest: null,
+            reason: null,
+            report: { subject: '基线核验通过', body: '全部类型契约已确认' }
+          } as unknown as Record<string, never>,
+          {
+            kind: 'dispatch',
+            ref: 'ctx_run_1',
+            state: 'working',
+            agent: 'antigravity',
+            title: '实现连通分量归并与面板四态微章',
+            startedAt: nowMs - 40_000,
+            settledAt: null,
+            latest: null,
+            reason: null,
+            report: null
+          } as unknown as Record<string, never>
+        ],
+        // Older updatedAt than #158 and #159!
+        updatedAt: nowMs - 40_000
+      })
+    }
+
+    const item199Unrelated = {
+      bot: bots[4],
+      rawItem: makeRawItem({
+        uid: 'uid-199',
+        number: 199,
+        status: 'in_progress',
+        title: '[PROJ-99] 修复文档拼写',
+        description: `参考规范 ${sharedGenericRepoBlobUrl} 与看板 ${sharedNotionDbViewUrl}`,
+        chat: { id: 'chat-other-199', kind: 'chat', title: '[PROJ-99] 修复文档拼写' },
+        links: [
+          { kind: 'url', ref: sharedGenericRepoBlobUrl },
+          { kind: 'url', ref: sharedNotionDbViewUrl }
+        ],
+        updatedAt: nowMs - 10_000
+      })
+    }
+
+    const worktrees = [
+      {
+        workspaceKind: 'git',
+        worktreeId: 'id:repo::/wt/proj-15',
+        hostId: 'local',
+        bot: 'Developer',
+        botHome: false,
+        branch: 'refs/heads/feat/proj-15',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-160:pane',
+            parentPaneKey: 'structured-agent-session-chat-dev-160:pane',
+            state: 'working',
+            agentType: 'antigravity',
+            conversationName: '[PROJ-15] 实现连通分量归并与面板四态微章',
+            stateStartedAt: nowMs - 40_000
+          }
+        ]
+      }
+    ]
+
+    const terminals = [
+      {
+        handle: 'term_160',
+        recordedPaneKey: 'structured-agent-session-worker-160:pane',
+        worktreeId: 'id:repo::/wt/proj-15',
+        connected: true,
+        orphaned: false,
+        executionHostId: 'local'
+      }
+    ]
+
+    const baseMessages = [
+      {
+        id: 'm-158-init',
+        type: 'handoff',
+        from_handle: 'owner',
+        to_handle: 'orca_session_id:chat-lead-158',
+        subject: '发起多级合流升级',
+        body: '请统筹推进 v0.5.0 多级单据合流',
+        sequence: 1,
+        created_at: new Date(nowMs - 120_000).toISOString()
+      },
+      {
+        id: 'm-158-to-159',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-lead-158',
+        to_handle: 'orca_session_id:chat-pm-159',
+        // Notice: NO [PROJ-15] in initial handoff subject!
+        subject: '请立项并拆解研发任务',
+        body: '完成规格书后派发 Developer',
+        sequence: 2,
+        created_at: new Date(nowMs - 100_000).toISOString()
+      },
+      {
+        id: 'm-159-to-160',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-pm-159',
+        to_handle: 'orca_session_id:chat-dev-160',
+        subject: '[PROJ-15] 派发开发实施',
+        body: '请按 AC-01~AC-05 实现',
+        sequence: 3,
+        created_at: new Date(nowMs - 80_000).toISOString()
+      },
+      // AC-04: Upstream lead-bot sends a supplementary gate note to ALREADY-EXISTING downstream pm-bot session!
+      {
+        id: 'm-158-supplement',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-lead-158',
+        to_handle: 'orca_session_id:chat-pm-159',
+        subject: '补充门禁说明：确保 sticky 顶栏零回归',
+        body: '补充说明：请提醒研发严守 overflow-x: clip 护栏。',
+        sequence: 4,
+        created_at: new Date(nowMs - 5_000).toISOString()
+      },
+      // AC-04: Downstream dev-bot sends a passive `status` update back to pm-bot -> must NOT trigger PM R2!
+      {
+        id: 'm-160-status',
+        type: 'status',
+        from_handle: 'orca_session_id:chat-dev-160',
+        to_handle: 'orca_session_id:chat-pm-159',
+        subject: '[PROJ-15] 进度同步：单测编写中',
+        body: '已完成连通分量设计，正在跑 TDD',
+        sequence: 5,
+        created_at: new Date(nowMs - 4_000).toISOString()
+      }
+    ]
+
+    // Case A: Full pipeline (both handoff edge AND shared Notion page URL present)
+    const mergedA = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [item158Lead, item159Pm, item160Dev, item199Unrelated],
+      messages: baseMessages,
+      worktrees,
+      terminals,
+      chatsByBotId,
+      nowMs
+    })
+
+    // #158 + #159 + #160 converged into 1 PROJ-15 card; #199 (sharing generic AGENTS.md & Notion DB view URL) stayed separate!
+    assert.equal(mergedA.activePipelines.length, 2, 'must merge #158/#159/#160 into 1 card while keeping unrelated #199 separate')
+    const proj15 = mergedA.activePipelines.find((p) => p.taskKey === 'PROJ-15')!
+    assert.ok(proj15, 'merged pipeline must inherit downstream taskKey PROJ-15')
+
+    // AC-04 Frontline Focus Lock: frontline is Developer (#160, worker_running), NOT upstream #158 despite #158 having newer updatedAt!
+    assert.equal(proj15.currentBotId, 'bot-dev')
+    assert.equal(proj15.itemNumber, 160)
+    assert.equal(proj15.status, 'worker_running')
+    assert.equal(proj15.updatedAt, nowMs - 5_000, 'card updatedAt reflects freshest activity across merged cluster')
+
+    // AC-04 Anti-Fake-R2: NO fake `研发总管 R2 ➔ 项目经理 R2 ➔ Developer R2` appended!
+    // AC-02 & AC-03: Upstream waiting items #158 and #159 stay `waiting` (NOT falsely marked `completed`)!
+    assert.deepEqual(
+      proj15.relayChain.map((n) => `${n.displayName}:R${n.round}:${n.visualState}`),
+      [
+        '你:R1:completed',
+        '研发总管:R1:waiting',
+        '项目经理:R1:waiting',
+        'Developer:R1:working'
+      ]
+    )
+
+    // AC-02 Per-node independent Item metadata, delegation links, and WorkerPods[] (1 running + 1 completed, zero duplicate of running worker!)
+    const nodeLead = proj15.relayChain[1] as unknown as Record<string, unknown>
+    assert.equal(nodeLead.itemNumber, 158)
+    assert.equal(nodeLead.itemStatus, 'waiting')
+    assert.equal(nodeLead.waitingNote, '等待项目经理与研发完成 PR 交付')
+    assert.equal(nodeLead.delegatedFrom, '你')
+    assert.equal(nodeLead.delegatedTo, '项目经理')
+    assert.deepEqual(nodeLead.workerPods, [])
+
+    const nodePm = proj15.relayChain[2] as unknown as Record<string, unknown>
+    assert.equal(nodePm.itemNumber, 159)
+    assert.equal(nodePm.itemStatus, 'waiting')
+    assert.equal(nodePm.waitingNote, '等待 Developer 完成编码与自测')
+    assert.equal(nodePm.delegatedFrom, '研发总管')
+    assert.equal(nodePm.delegatedTo, 'Developer')
+    assert.deepEqual(nodePm.workerPods, [])
+
+    const nodeDev = proj15.relayChain[3]
+    assert.equal((nodeDev as unknown as Record<string, unknown>).itemNumber, 160)
+    assert.equal((nodeDev as unknown as Record<string, unknown>).itemStatus, 'in_progress')
+    assert.equal(
+      nodeDev.workerPods?.length,
+      2,
+      'live worktree ps pod and working dispatch link must deduplicate 1:1 (1 running + 1 completed = 2 pods total)'
+    )
+    const runningPods = (nodeDev.workerPods ?? []).filter((p) => p.status === 'running')
+    const completedPods = (nodeDev.workerPods ?? []).filter((p) => (p.status as string) === 'completed')
+    assert.equal(runningPods.length, 1)
+    assert.equal(runningPods[0].terminalHandle, 'term_160')
+    assert.equal(runningPods[0].branch, 'feat/proj-15')
+    assert.equal(completedPods.length, 1)
+    assert.equal(completedPods[0].agentName, 'codex')
+    assert.match(completedPods[0].taskSummary, /基线核验通过|完成协议预检与基线核验/)
+
+    // Case B: Pure shared Notion Backlog URL convergence even when handoff messages aged out (`messages: []`)!
+    const mergedByUrlOnly = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [item158Lead, item159Pm, item160Dev, item199Unrelated],
+      messages: [],
+      worktrees,
+      terminals,
+      chatsByBotId,
+      nowMs
+    })
+    assert.equal(
+      mergedByUrlOnly.activePipelines.length,
+      2,
+      'shared canonical Notion page ID alone must merge #158/#159/#160 into 1 card even when orchestration messages aged out'
+    )
+    const urlOnlyProj15 = mergedByUrlOnly.activePipelines.find((p) => p.taskKey === 'PROJ-15')!
+    assert.ok(urlOnlyProj15)
+    assert.equal(urlOnlyProj15.itemNumber, 160)
+    assert.deepEqual(
+      urlOnlyProj15.relayChain
+        .filter((n) => n.roleKind === 'bot')
+        .map((n) => `${n.displayName}:#${(n as unknown as { itemNumber?: number }).itemNumber}:${n.visualState}`),
+      ['研发总管:#158:waiting', '项目经理:#159:waiting', 'Developer:#160:working']
+    )
+
+    // Case C: Pure `fromChatId -> toChatId` handoff derivation even when #158 has NO shared URL and NO [TaskID]!
+    const item158NoUrl = {
+      bot: bots[0],
+      rawItem: makeRawItem({
+        ...item158Lead.rawItem,
+        links: [],
+        description: '纯会话派生立项单（无外链、无单号）'
+      })
+    }
+    const mergedByHandoffOnly = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [item158NoUrl, item159Pm, item160Dev],
+      messages: baseMessages.slice(0, 3),
+      worktrees,
+      terminals,
+      chatsByBotId,
+      nowMs
+    })
+    assert.equal(
+      mergedByHandoffOnly.activePipelines.length,
+      1,
+      'direct fromChatId -> toChatId handoff chain must merge taskless upstream #158 with downstream #159/#160'
+    )
+    assert.equal(mergedByHandoffOnly.activePipelines[0].taskKey, 'PROJ-15')
+
+    // Case D: Real downstream QA rejection (`QA -> Developer`) MUST still increment round to `Developer R2`!
+    const withQaReject = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [item158Lead, item159Pm, item160Dev],
+      messages: [
+        ...baseMessages,
+        {
+          id: 'm-160-to-161',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-dev-160',
+          to_handle: 'orca_session_id:chat-qa-161',
+          subject: '[PROJ-15] 提请 QA 验收',
+          body: 'Draft PR 已就绪',
+          sequence: 6,
+          created_at: new Date(nowMs - 3_000).toISOString()
+        },
+        {
+          id: 'm-161-reject-160',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-qa-161',
+          to_handle: 'orca_session_id:chat-dev-160',
+          subject: '[PROJ-15] QA Reject: 修复边界情况',
+          body: '请补充空链接单测',
+          sequence: 7,
+          created_at: new Date(nowMs - 2_000).toISOString()
+        }
+      ],
+      worktrees,
+      terminals,
+      chatsByBotId,
+      nowMs
+    })
+    const reworked = withQaReject.activePipelines[0]
+    assert.deepEqual(
+      reworked.relayChain.map((n) => `${n.displayName}:R${n.round}:${n.visualState}`),
+      [
+        '你:R1:completed',
+        '研发总管:R1:waiting',
+        '项目经理:R1:waiting',
+        'Developer:R1:completed',
+        'QA:R1:completed',
+        'Developer:R2:working'
+      ]
+    )
+
+    // Case E: Upper Zone (`needs_you`) downstream item #159 absorbs taskless upstream waiting item #158 (no duplicate card in activePipelines!)
+    const mappedNeeds159 = mapRawItemToInboxItem(
+      makeRawItem({
+        uid: 'uid-159-needs',
+        number: 159,
+        status: 'needs_you',
+        title: '[PROJ-15] 请确认架构方案选项',
+        description: `Backlog: ${notionSlugUrl}`,
+        chat: { id: 'chat-pm-159', kind: 'chat', title: '[PROJ-15] 请确认架构方案选项' },
+        links: [],
+        updatedAt: nowMs - 10_000
+      }),
+      bots[1],
+      null,
+      nowMs
+    )!
+    const upperMerged = aggregateDualZoneState({
+      bots,
+      needsYouItems: [mappedNeeds159],
+      activeItems: [item158Lead],
+      messages: [],
+      worktrees: [],
+      terminals: [],
+      chatsByBotId,
+      nowMs
+    })
+    assert.equal(upperMerged.items.length, 1)
+    assert.equal(
+      upperMerged.activePipelines.length,
+      0,
+      'taskless upstream #158 must be absorbed into Upper Zone #159 card without duplicating in activePipelines'
+    )
+    assert.deepEqual(
+      (upperMerged.items[0].relayChain ?? [])
+        .filter((n) => n.roleKind === 'bot')
+        .map((n) => `${n.displayName}:#${n.itemNumber}:${n.visualState}`),
+      ['研发总管:#158:waiting', '项目经理:#159:waiting_owner']
+    )
+  })
+
+  test('REQ-15 QA-Round-1 Regression (BLOCKER-02 & BLOCKER-04): Tier 3 URL union syncs merged Bot sets order-independently, isolates taskless multi-TaskID umbrella parents without contaminating siblings, and never rolls up downstream waiting items when upstream closes first', () => {
+    const nowMs = 1_700_650_000_000
+    const bots = [
+      { id: 'bot-lead', name: '研发总管', paused: false },
+      { id: 'bot-pm', name: '项目经理', paused: false },
+      { id: 'bot-dev', name: 'Developer', paused: false },
+      { id: 'bot-qa', name: 'QA', paused: false }
+    ]
+
+    // BLOCKER-02 Case 1: Transitive multi-URL chain where the non-colliding URL sorts BEFORE
+    // the same-Bot colliding URL (`url:issue:...#1` < `url:pr:...#42`), forcing tryUnion first
+    // and verifying live merged rootBotIds blocks the subsequent same-Bot collision in both input orders.
+    const bridgeIssueUrl = 'https://github.com/example/repo/issues/1'
+    const collidingPrUrl = 'https://github.com/example/repo/pull/42'
+    const syntheticNotionUrl = 'https://app.notion.com/p/fedcba9876543210fedcba9876543210'
+
+    const makeCollisionCase = (linkA: string, linkB: string) => {
+      const lead158 = {
+        bot: bots[0],
+        rawItem: makeRawItem({
+          uid: 'u-b2-158',
+          number: 158,
+          status: 'waiting',
+          title: '无单号立项督办单',
+          chat: { id: 'chat-b2-lead-158', kind: 'chat', title: '无单号立项督办单' },
+          links: [{ kind: 'url', ref: linkA }],
+          updatedAt: nowMs - 10_000
+        })
+      }
+      const dev160 = {
+        bot: bots[2],
+        rawItem: makeRawItem({
+          uid: 'u-b2-160',
+          number: 160,
+          status: 'in_progress',
+          title: '[PROJ-15] 核心功能实现',
+          chat: { id: 'chat-b2-dev-160', kind: 'chat', title: '[PROJ-15] 核心功能实现' },
+          links: [
+            { kind: 'url', ref: linkA },
+            { kind: 'url', ref: linkB }
+          ],
+          updatedAt: nowMs - 20_000
+        })
+      }
+      const dev200Solo = {
+        bot: bots[2],
+        rawItem: makeRawItem({
+          uid: 'u-b2-200',
+          number: 200,
+          status: 'in_progress',
+          title: 'Developer 另一独立会话排查',
+          chat: { id: 'chat-b2-dev-200', kind: 'chat', title: 'Developer 另一独立会话排查' },
+          links: [{ kind: 'url', ref: linkB }],
+          updatedAt: nowMs - 15_000
+        })
+      }
+      const forward = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [lead158, dev160, dev200Solo],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId: new Map(),
+        nowMs
+      })
+      const reverse = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [dev200Solo, dev160, lead158],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId: new Map(),
+        nowMs
+      })
+      const summarize = (res: ReturnType<typeof aggregateDualZoneState>) =>
+        res.activePipelines.map((p) => ({
+          key: p.pipelineKey,
+          num: p.itemNumber,
+          bots: p.relayChain
+            .filter((n) => n.roleKind === 'bot')
+            .map((n) => `${n.displayName}#${n.itemNumber}`)
+        }))
+      assert.deepEqual(
+        summarize(forward),
+        summarize(reverse),
+        'forward and reverse input orders MUST produce identical clustering'
+      )
+      assert.equal(forward.activePipelines.length, 2, 'independent same-Bot item #200 must NOT be swallowed')
+      assert.deepEqual(summarize(forward), [
+        { key: 'task:PROJ-15', num: 160, bots: ['研发总管#158', 'Developer#160'] },
+        { key: 'chat:bot-dev:chat-b2-dev-200', num: 200, bots: ['Developer#200'] }
+      ])
+    }
+
+    // Both URL lexicographical orders: bridge < colliding AND colliding < bridge
+    makeCollisionCase(bridgeIssueUrl, collidingPrUrl)
+    makeCollisionCase(syntheticNotionUrl, bridgeIssueUrl)
+
+    // BLOCKER-02 Case 2: Taskless umbrella parent linking to PROJ-1 PR#1 and PROJ-2 PR#2
+    // stays isolated in all input orders, while innocent single-TaskID taskless sibling #103 still joins PROJ-1.
+    const pr1 = 'https://github.com/example/repo/pull/1'
+    const pr2 = 'https://github.com/example/repo/pull/2'
+    const umbrella100 = {
+      bot: bots[0],
+      rawItem: makeRawItem({
+        uid: 'u-umb-100',
+        number: 100,
+        status: 'waiting',
+        title: '双线迭代总览督办',
+        chat: { id: 'chat-umb-100', kind: 'chat', title: '双线迭代总览督办' },
+        links: [
+          { kind: 'url', ref: pr1 },
+          { kind: 'url', ref: pr2 }
+        ],
+        updatedAt: nowMs - 5_000
+      })
+    }
+    const proj1Item101 = {
+      bot: bots[1],
+      rawItem: makeRawItem({
+        uid: 'u-umb-101',
+        number: 101,
+        status: 'in_progress',
+        title: '[PROJ-1] 子任务一',
+        chat: { id: 'chat-umb-101', kind: 'chat', title: '[PROJ-1] 子任务一' },
+        links: [{ kind: 'url', ref: pr1 }],
+        updatedAt: nowMs - 10_000
+      })
+    }
+    const proj2Item102 = {
+      bot: bots[2],
+      rawItem: makeRawItem({
+        uid: 'u-umb-102',
+        number: 102,
+        status: 'in_progress',
+        title: '[PROJ-2] 子任务二',
+        chat: { id: 'chat-umb-102', kind: 'chat', title: '[PROJ-2] 子任务二' },
+        links: [{ kind: 'url', ref: pr2 }],
+        updatedAt: nowMs - 15_000
+      })
+    }
+    const innocentSibling103 = {
+      bot: bots[3],
+      rawItem: makeRawItem({
+        uid: 'u-umb-103',
+        number: 103,
+        status: 'waiting',
+        title: '无单号子任务一跟进',
+        chat: { id: 'chat-umb-103', kind: 'chat', title: '无单号子任务一跟进' },
+        links: [{ kind: 'url', ref: pr1 }],
+        updatedAt: nowMs - 12_000
+      })
+    }
+
+    const umbForward = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [proj1Item101, proj2Item102, umbrella100, innocentSibling103],
+      messages: [],
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    const umbReverse = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [proj2Item102, innocentSibling103, umbrella100, proj1Item101],
+      messages: [],
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    const summarizeUmb = (res: ReturnType<typeof aggregateDualZoneState>) =>
+      res.activePipelines.map((p) => ({
+        key: p.pipelineKey,
+        bots: p.relayChain
+          .filter((n) => n.roleKind === 'bot')
+          .map((n) => `${n.displayName}#${n.itemNumber}`)
+      }))
+    assert.deepEqual(
+      summarizeUmb(umbForward),
+      summarizeUmb(umbReverse),
+      'umbrella parent isolation must be strictly independent of input order'
+    )
+    assert.deepEqual(summarizeUmb(umbForward), [
+      { key: 'chat:bot-lead:chat-umb-100', bots: ['研发总管#100'] },
+      { key: 'task:PROJ-1', bots: ['QA#103', '项目经理#101'] },
+      { key: 'task:PROJ-2', bots: ['Developer#102'] }
+    ])
+
+    // BLOCKER-04 Case A: Upstream PM #159 closes (`done`) at t-10s AFTER handing off to
+    // downstream Developer #160 who entered `waiting` (e.g. waiting on CI) at t-20s.
+    // Downstream #160 MUST remain in activePipelines and MUST NOT be rolled up into completedPipelines!
+    const pmClosed159 = {
+      bot: bots[1],
+      rawItem: makeRawItem({
+        uid: 'u-b4-159',
+        number: 159,
+        status: 'done',
+        title: '[PROJ-15] 拆解需求规格',
+        closeNote: '规格已移交研发，PM 单结案。',
+        chat: { id: 'chat-b4-pm-159', kind: 'chat', title: '[PROJ-15] 拆解需求规格' },
+        closedAt: nowMs - 10_000,
+        updatedAt: nowMs - 10_000
+      })
+    }
+    const devWaiting160 = {
+      bot: bots[2],
+      rawItem: makeRawItem({
+        uid: 'u-b4-160',
+        number: 160,
+        status: 'waiting',
+        title: '[PROJ-15] 实现代码并等待 CI',
+        wait: { text: '等待 CI 流水线检查完成', at: nowMs - 20_000 },
+        chat: { id: 'chat-b4-dev-160', kind: 'chat', title: '[PROJ-15] 实现代码并等待 CI' },
+        updatedAt: nowMs - 20_000
+      })
+    }
+    const pmToDevMessages = [
+      {
+        id: 'm-b4-1',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-b4-pm-159',
+        to_handle: 'orca_session_id:chat-b4-dev-160',
+        subject: '[PROJ-15] 派发开发',
+        body: '请按规格实现',
+        sequence: 1,
+        created_at: new Date(nowMs - 60_000).toISOString()
+      }
+    ]
+
+    const downstreamWaitingWithEdge = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [devWaiting160],
+      closedItems: [pmClosed159],
+      messages: pmToDevMessages,
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    assert.equal(downstreamWaitingWithEdge.activePipelines.length, 1, 'downstream waiting #160 must stay active')
+    assert.equal(downstreamWaitingWithEdge.completedPipelines.length, 0, 'must NOT fake-complete downstream waiting #160')
+    assert.equal(downstreamWaitingWithEdge.activePipelines[0].itemNumber, 160)
+    assert.equal(downstreamWaitingWithEdge.activePipelines[0].status, 'waiting')
+
+    // BLOCKER-04 Case B: Same scenario WITHOUT handoff messages (merged via [PROJ-15]):
+    // newer downstream number #160 > #159 must STILL stay active!
+    const downstreamWaitingNoEdge = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [devWaiting160],
+      closedItems: [pmClosed159],
+      messages: [],
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    assert.equal(downstreamWaitingNoEdge.activePipelines.length, 1)
+    assert.equal(downstreamWaitingNoEdge.completedPipelines.length, 0)
+
+    // BLOCKER-04 Case C: Rework rejection back to Dev #160 (`QA #161 done -> Dev #160 waiting`)
+    // where Dev has NOT handed off downstream again MUST stay active!
+    const qaClosed161 = {
+      bot: bots[3],
+      rawItem: makeRawItem({
+        uid: 'u-b4-161',
+        number: 161,
+        status: 'done',
+        title: '[PROJ-15] QA 轮次结束打回修复',
+        closeNote: 'QA Reject 已打回研发修复',
+        chat: { id: 'chat-b4-qa-161', kind: 'chat', title: '[PROJ-15] QA 轮次结束打回修复' },
+        closedAt: nowMs - 10_000,
+        updatedAt: nowMs - 10_000
+      })
+    }
+    const reworkBackToWaiting = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [devWaiting160],
+      closedItems: [pmClosed159, qaClosed161],
+      messages: [
+        ...pmToDevMessages,
+        {
+          id: 'm-b4-2',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-b4-dev-160',
+          to_handle: 'orca_session_id:chat-b4-qa-161',
+          subject: '[PROJ-15] 提测',
+          body: '请验收',
+          sequence: 2,
+          created_at: new Date(nowMs - 40_000).toISOString()
+        },
+        {
+          id: 'm-b4-3',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-b4-qa-161',
+          to_handle: 'orca_session_id:chat-b4-dev-160',
+          subject: '[PROJ-15] QA Reject 打回修复',
+          body: '请修复边界缺陷',
+          sequence: 3,
+          created_at: new Date(nowMs - 25_000).toISOString()
+        }
+      ],
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    assert.equal(reworkBackToWaiting.activePipelines.length, 1, 'rework-rejected waiting Dev must stay active')
+    assert.equal(reworkBackToWaiting.completedPipelines.length, 0)
+
+    // BLOCKER-04 Case D (Control): Upstream PM #159 orphan waiting + downstream Dev #160 done
+    // MUST still roll up into completedPipelines!
+    const pmOrphanWaiting159 = {
+      bot: bots[1],
+      rawItem: makeRawItem({
+        uid: 'u-b4-pm-wait',
+        number: 159,
+        status: 'waiting',
+        title: '[PROJ-15] 等待研发交付',
+        wait: { text: '等待研发结案', at: nowMs - 50_000 },
+        chat: { id: 'chat-b4-pm-159', kind: 'chat', title: '[PROJ-15] 等待研发交付' },
+        updatedAt: nowMs - 50_000
+      })
+    }
+    const devClosed160 = {
+      bot: bots[2],
+      rawItem: makeRawItem({
+        uid: 'u-b4-dev-done',
+        number: 160,
+        status: 'done',
+        title: '[PROJ-15] 交付结案',
+        closeNote: '全部交付完成',
+        chat: { id: 'chat-b4-dev-160', kind: 'chat', title: '[PROJ-15] 交付结案' },
+        closedAt: nowMs - 10_000,
+        updatedAt: nowMs - 10_000
+      })
+    }
+    const upstreamOrphanRollup = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [pmOrphanWaiting159],
+      closedItems: [devClosed160],
+      messages: pmToDevMessages,
+      worktrees: [],
+      terminals: [],
+      chatsByBotId: new Map(),
+      nowMs
+    })
+    assert.equal(upstreamOrphanRollup.activePipelines.length, 0)
+    assert.equal(upstreamOrphanRollup.completedPipelines.length, 1)
+    assert.equal(upstreamOrphanRollup.completedPipelines[0].itemNumber, 160)
   })
 })

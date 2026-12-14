@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
-  "version": "0.4.0",
-  "description": "跨 Bot 协同指挥塔与统一审批收件箱：同屏掌控「待拍板 · 正在执行 · 已完成」三区态势，带 Bot 头图的完整串行派单接力链、点击节点就地查看交付详情与 Worker 现场，支持分区折叠、顶栏秒级调频与一键安全批复。",
+  "version": "0.5.0",
+  "description": "跨 Bot 协同指挥塔与统一审批收件箱：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势，四态微章胶囊一眼识别 #Item ⏳ 上游督办与 ⚙️ N 并行子 Worker，点击节点就地查看委派关系、交付详情与 ├─/└─ 子 Worker 树，支持分区折叠、顶栏秒级调频与一键安全批复。",
   "author": {
     "name": "zhucl1006",
     "url": "https://github.com/zhucl1006"
@@ -14,23 +14,23 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Needs You Inbox 插件封面：跨 Bot 协同指挥塔与统一审批收件箱，同屏展示三区全生命周期态势、带头图串行接力链、节点详情检视与顶栏秒级调频"
+    "alt": "Needs You Inbox 插件封面：跨 Bot 协同指挥塔与统一审批收件箱，同屏展示三区态势、多级父子单合流接力链、#Item ⏳ 上游督办与 ⚙️ N 子 Worker 微章及一键推荐批复"
   },
   "screenshots": [
     {
       "path": "assets/screenshot-inbox-overview.png",
-      "alt": "Needs You Inbox 同屏展示待拍板、正在执行与已完成三区态势，顶栏带三态胶囊导航与 15s 刷新间隔选择器，卡片呈现带头图串行接力链、Worker 执行舱与一键推荐批复",
-      "caption": "三区全生命周期同屏指挥塔：带专属头图的串行派单接力链、顶栏胶囊直达定位、内嵌 Worker 执行舱与 ★ 推荐一键批复"
+      "alt": "Needs You Inbox 同屏展示待拍板、正在执行与已完成三区态势，多级父子单自动合流为单条接力链，胶囊直观呈现 #Item ⏳ 上游督办与 ⚙️ 2 并行子 Worker 微章及 ★ 推荐一键批复",
+      "caption": "三区同屏与跨级单据合流：四态微章胶囊免点击识别 #Item ⏳ 上游挂起督办与 ⚙️ N 旗下并行子 Worker，支持 ★ 推荐一键批复"
     },
     {
       "path": "assets/screenshot-multi-reply.png",
-      "alt": "点击横向接力链中间节点原地联动展开该棒承接事项与 Markdown 交付摘要，并支持多选检查门禁与补充批复合并提交",
-      "caption": "点击任一接力节点原地检视该棒交付详情与子会话入口，免切屏回溯上下文，支持多选决策、补充说明与去重桌面通知"
+      "alt": "点击横向接力链 #Item ⏳ 上游督办节点原地查看上下级委派关系与 Waits on 等待条件，并支持多选检查门禁与补充批复合并提交",
+      "caption": "点击任一接力节点原地检视上下级委派关系、Waits on 等待条件与 Markdown 交付摘要，支持多选门禁与补充说明合并提交"
     },
     {
       "path": "assets/screenshot-zero-inbox-settings.png",
-      "alt": "分区独立折叠收起态、顶栏 5s 至 60s 刷新秒数快捷下拉选择器与 Settings 插件热更新配置双向同步",
-      "caption": "已完成与正在执行分区支持独立持久化折叠，顶栏 5s/10s/15s/30s/60s 秒级热调频与插件设置页免重启双向同步"
+      "alt": "检视挂载并行子 Worker 的前线节点（等待旗下 Worker 回报与 ├─/└─ 父子缩进树）、分区独立折叠以及顶栏 5s~60s 秒级热调频双向同步",
+      "caption": "前线节点以 ├─ / └─ 父子缩进树并列展示运行中与已完成子 Worker，支持分区持久化折叠与顶栏 5s~60s 秒级免重启热调频"
     }
   ],
   "engines": {

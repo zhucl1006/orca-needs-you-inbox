@@ -318,60 +318,147 @@ function normalizeVisualState(visualState) {
 }
 
 /**
+ * Counts running vs settled child workers on a RelayNode.
+ * @param {readonly WorkerPod[] | undefined} pods
+ * @returns {{ runningCount: number; settledCount: number }}
+ */
+function countWorkerPods(pods) {
+  let runningCount = 0
+  let settledCount = 0
+  for (const pod of pods ?? []) {
+    if (pod.status === 'running') {
+      runningCount++
+    } else if (
+      pod.status === 'completed' ||
+      pod.status === 'failed' ||
+      pod.status === 'stopped'
+    ) {
+      settledCount++
+    }
+  }
+  return { runningCount, settledCount }
+}
+
+/**
+ * Checks whether a RelayNode represents the card's own Needs You approvalItem.
+ * Prefers exact `itemNumber` matching; falls back to `botId` + `chatId` for legacy v0.4.0 caches.
+ * @param {RelayNode | null | undefined} node
+ * @param {InboxItem | null | undefined} approvalItem
+ * @returns {boolean}
+ */
+function doesNodeMatchApprovalItem(node, approvalItem) {
+  if (!node || !approvalItem || node.roleKind !== 'bot') {
+    return false
+  }
+  if (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)) {
+    return node.itemNumber === approvalItem.number
+  }
+  if (node.botId !== approvalItem.botId) {
+    return false
+  }
+  if (node.chatId && approvalItem.chatId && node.chatId !== approvalItem.chatId) {
+    return false
+  }
+  return true
+}
+
+/**
+ * AC-04 Frontline Focus Priority:
+ * For `needs` cards: card's own approvalItem node first; otherwise
+ * waiting_owner (needs_you) > working / active child Worker > in_progress > most downstream waiting > tail
  * @param {'needs' | 'active' | 'completed'} zone
  * @param {readonly RelayNode[]} chain
+ * @param {InboxItem | null} [approvalItem]
  * @returns {string | null}
  */
-function pickDefaultNodeId(zone, chain) {
+function pickDefaultNodeId(zone, chain, approvalItem) {
   if (!chain || chain.length === 0) {
     return null
   }
-  if (zone === 'needs') {
+  if (zone === 'completed') {
+    return chain[chain.length - 1].nodeId
+  }
+
+  if (zone === 'needs' && approvalItem) {
     for (let i = chain.length - 1; i >= 0; i--) {
-      if (normalizeVisualState(chain[i].visualState) === 'waiting_owner') {
+      const n = chain[i]
+      if (
+        (normalizeVisualState(n.visualState) === 'waiting_owner' || n.itemStatus === 'needs_you') &&
+        doesNodeMatchApprovalItem(n, approvalItem)
+      ) {
+        return n.nodeId
+      }
+    }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      if (doesNodeMatchApprovalItem(chain[i], approvalItem)) {
         return chain[i].nodeId
       }
     }
-    return chain[chain.length - 1].nodeId
   }
-  if (zone === 'active') {
+
+  /** @type {Array<(n: RelayNode) => boolean>} */
+  const priorityTiers = [
+    (n) => normalizeVisualState(n.visualState) === 'waiting_owner' || n.itemStatus === 'needs_you',
+    (n) =>
+      normalizeVisualState(n.visualState) === 'working' ||
+      (n.workerPods ?? []).some((p) => p.status === 'running'),
+    (n) => n.itemStatus === 'in_progress',
+    (n) => normalizeVisualState(n.visualState) === 'waiting' || n.itemStatus === 'waiting'
+  ]
+
+  for (const matchesTier of priorityTiers) {
     for (let i = chain.length - 1; i >= 0; i--) {
-      if (normalizeVisualState(chain[i].visualState) === 'working') {
+      if (matchesTier(chain[i])) {
         return chain[i].nodeId
       }
     }
-    return chain[chain.length - 1].nodeId
   }
+
   return chain[chain.length - 1].nodeId
 }
 
 /**
- * @param {RelayNode['visualState'] | 'active'} visualState
- * @returns {{ badgeHtml: string; stateLabel: string; nodeClass: string }}
+ * @param {RelayNode} node
+ * @param {{ hasDownstreamDelegation?: boolean; fallbackPods?: readonly WorkerPod[] }} [ctx]
+ * @returns {{ badgeHtml: string; workerBadgeHtml: string; stateLabel: string; nodeClass: string }}
  */
-function describeNodeState(visualState) {
-  switch (normalizeVisualState(visualState)) {
+function describeNodeState(node, ctx) {
+  const pods = node.workerPods !== undefined ? node.workerPods : (ctx?.fallbackPods ?? [])
+  const { runningCount, settledCount } = countWorkerPods(pods)
+  switch (normalizeVisualState(node.visualState)) {
     case 'working':
+      if (runningCount > 0) {
+        return {
+          badgeHtml: '<span class="node-status-icon spin-ring" aria-label="等待旗下 Worker 执行"></span>',
+          workerBadgeHtml: `<span class="node-worker-badge" aria-label="${runningCount} 个子 Worker 运行中">⚙️ ${runningCount}</span>`,
+          stateLabel: `等待旗下 Worker 回报（${runningCount} 运行中 / ${settledCount} 已完成）`,
+          nodeClass: 'is-working has-workers'
+        }
+      }
       return {
         badgeHtml: '<span class="node-status-icon spin-ring" aria-label="运行中"></span>',
+        workerBadgeHtml: '',
         stateLabel: '正在执行',
         nodeClass: 'is-working'
       }
     case 'waiting_owner':
       return {
         badgeHtml: '<span class="node-status-text is-amber" aria-label="待你拍板">●</span>',
+        workerBadgeHtml: '',
         stateLabel: '待你拍板',
         nodeClass: 'is-waiting-owner'
       }
     case 'waiting':
       return {
         badgeHtml: '<span class="node-status-text is-static-wait" aria-label="等待中">⏳</span>',
-        stateLabel: '静态等待',
+        workerBadgeHtml: '',
+        stateLabel: ctx?.hasDownstreamDelegation ? '挂起督办 (Waiting)' : '静态等待',
         nodeClass: 'is-waiting'
       }
     case 'canceled':
       return {
         badgeHtml: '<span class="node-status-text is-canceled" aria-label="已取消">✕</span>',
+        workerBadgeHtml: '',
         stateLabel: '已取消',
         nodeClass: 'is-canceled'
       }
@@ -379,6 +466,7 @@ function describeNodeState(visualState) {
     default:
       return {
         badgeHtml: '<span class="node-status-text is-done" aria-label="已完成">✓</span>',
+        workerBadgeHtml: '',
         stateLabel: '已完成',
         nodeClass: 'is-completed'
       }
@@ -580,9 +668,10 @@ export function createPanelController(options) {
    * @param {'needs' | 'active' | 'completed'} zone
    * @param {string} cardKey
    * @param {readonly RelayNode[]} chain
+   * @param {InboxItem | null} [approvalItem]
    * @returns {{ selectedNode: RelayNode | null; selectedIdx: number }}
    */
-  function resolveSelectedNode(zone, cardKey, chain) {
+  function resolveSelectedNode(zone, cardKey, chain, approvalItem) {
     const recorded = selectedNodeByCardKey[cardKey]
     if (recorded === null) {
       return { selectedNode: null, selectedIdx: -1 }
@@ -593,7 +682,7 @@ export function createPanelController(options) {
         return { selectedNode: chain[idx], selectedIdx: idx }
       }
     }
-    const defaultId = pickDefaultNodeId(zone, chain)
+    const defaultId = pickDefaultNodeId(zone, chain, approvalItem)
     if (!defaultId) {
       return { selectedNode: null, selectedIdx: -1 }
     }
@@ -738,8 +827,15 @@ export function createPanelController(options) {
     }
     const parts = chain.map((node, idx) => {
       const arrow = idx > 0 ? '<span class="relay-arrow" aria-hidden="true">➔</span>' : ''
-      const { badgeHtml, nodeClass } = describeNodeState(node.visualState)
+      const hasDownstream = Boolean(node.delegatedTo || idx < chain.length - 1)
+      const { badgeHtml, workerBadgeHtml, nodeClass } = describeNodeState(node, {
+        hasDownstreamDelegation: hasDownstream
+      })
       const isSelected = selectedNodeId === node.nodeId
+      const itemNumBadge =
+        node.roleKind === 'bot' && typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+          ? `<span class="node-item-num">#${node.itemNumber}</span>`
+          : ''
       const roundBadge =
         node.round > 1 ? `<span class="node-round">R${node.round}</span>` : ''
       const avatarHtml = renderAvatarHtml(node, avatarsByBotId, 'sm')
@@ -751,8 +847,8 @@ export function createPanelController(options) {
         data-card-key="${escapeHtml(cardKey)}"
         data-node-id="${escapeHtml(node.nodeId)}"
         aria-pressed="${isSelected ? 'true' : 'false'}"
-        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}）详情"
-      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${roundBadge}${badgeHtml}</button>`
+        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}${typeof node.itemNumber === 'number' ? ` #${node.itemNumber}` : ''}）详情"
+      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${itemNumBadge}${roundBadge}${workerBadgeHtml}${badgeHtml}</button>`
     })
     return `<div class="relay-chain" role="list">${parts.join('')}</div>`
   }
@@ -766,39 +862,73 @@ export function createPanelController(options) {
     if (!pods || pods.length === 0) {
       return ''
     }
-    const items = pods.map((pod) => {
+    const items = pods.map((pod, idx) => {
+      const treeBranch = idx === pods.length - 1 ? '└─' : '├─'
       const isRunning = pod.status === 'running'
-      const statusDot = isRunning
-        ? '<span class="pod-spinner spin-ring" aria-label="运行中"></span>'
-        : '<span class="pod-static-icon" aria-label="等待中">⏳</span>'
+      const isPaused = pod.status === 'blocked' || pod.status === 'waiting'
+      const isSettled = !isRunning && !isPaused
+
+      let statusDot = ''
+      let statePillHtml = ''
+      let podStateClass = ''
+      if (isRunning) {
+        statusDot = '<span class="pod-spinner spin-ring" aria-label="运行中"></span>'
+        podStateClass = 'is-running'
+      } else if (isPaused) {
+        statusDot = '<span class="pod-static-icon" aria-label="等待中">⏳</span>'
+        podStateClass = 'is-paused'
+      } else if (pod.status === 'failed') {
+        statusDot = '<span class="pod-status-mark is-failed" aria-label="执行失败">✕</span>'
+        statePillHtml = '<span class="pod-state-pill is-failed">失败</span>'
+        podStateClass = 'is-settled'
+      } else if (pod.status === 'stopped') {
+        statusDot = '<span class="pod-status-mark is-stopped" aria-label="已停止">■</span>'
+        statePillHtml = '<span class="pod-state-pill is-stopped">已停止</span>'
+        podStateClass = 'is-settled'
+      } else {
+        statusDot = '<span class="pod-status-mark is-done" aria-label="已完成">✓</span>'
+        statePillHtml = '<span class="pod-state-pill is-done">已完成</span>'
+        podStateClass = 'is-settled'
+      }
+
       const branchHtml = pod.branch
         ? `<span class="mono-badge">${escapeHtml(pod.branch)}</span>`
         : ''
-      return `
-        <div class="worker-pod ${isRunning ? 'is-running' : ''}">
-          <div class="worker-pod-top">
-            <div class="worker-pod-title">
-              ${statusDot}
-              <span class="pod-agent">Worker · ${escapeHtml(pod.agentName)}</span>
-              ${branchHtml}
-            </div>
-            <div class="worker-pod-actions">
-              <span class="meta-time">${escapeHtml(formatRelativeTime(pod.startedAt, nowMs))}</span>
-              <button
+      const timeStampMs = isSettled && pod.settledAt ? pod.settledAt : pod.startedAt
+      const canFocus = !isSettled || Boolean(pod.terminalHandle || pod.worktreeId)
+      const focusBtnHtml = canFocus
+        ? `<button
                 type="button"
                 class="btn btn-xs btn-outline"
                 data-action="focus-worker"
                 data-terminal-handle="${escapeHtml(pod.terminalHandle ?? '')}"
                 data-worktree-id="${escapeHtml(pod.worktreeId ?? '')}"
                 data-workspace-kind="${escapeHtml(pod.workspaceKind)}"
-              >聚焦</button>
+              >聚焦</button>`
+        : ''
+
+      return `
+        <div class="worker-pod-row">
+          <span class="worker-tree-branch" aria-hidden="true">${treeBranch}</span>
+          <div class="worker-pod ${podStateClass}">
+            <div class="worker-pod-top">
+              <div class="worker-pod-title">
+                ${statusDot}
+                <span class="pod-agent">Worker · ${escapeHtml(pod.agentName)}</span>
+                ${statePillHtml}
+                ${branchHtml}
+              </div>
+              <div class="worker-pod-actions">
+                <span class="meta-time">${escapeHtml(formatRelativeTime(timeStampMs, nowMs))}</span>
+                ${focusBtnHtml}
+              </div>
             </div>
+            <div class="worker-pod-summary">${escapeHtml(pod.taskSummary)}</div>
           </div>
-          <div class="worker-pod-summary">${escapeHtml(pod.taskSummary)}</div>
         </div>
       `
     })
-    return `<div class="inspector-pods">${items.join('')}</div>`
+    return `<div class="inspector-pods" role="list" aria-label="旗下子 Worker 列表">${items.join('')}</div>`
   }
 
   /**
@@ -995,6 +1125,7 @@ export function createPanelController(options) {
   /**
    * @param {{
    *   node: RelayNode
+   *   chain: readonly RelayNode[]
    *   hopIndex: number
    *   totalHops: number
    *   nowMs: number
@@ -1005,10 +1136,35 @@ export function createPanelController(options) {
    * @returns {string}
    */
   function renderNodeInspectorHtml(params) {
-    const { node, hopIndex, nowMs, approvalItem } = params
-    const { stateLabel } = describeNodeState(node.visualState)
+    const { node, chain, hopIndex, nowMs, approvalItem } = params
+    const isApprovalNode = Boolean(
+      approvalItem &&
+      normalizeVisualState(node.visualState) === 'waiting_owner' &&
+      doesNodeMatchApprovalItem(node, approvalItem)
+    )
+    const fromName =
+      node.delegatedFrom !== undefined
+        ? node.delegatedFrom
+        : hopIndex > 0
+          ? (chain[hopIndex - 1]?.displayName ?? null)
+          : null
+    const toName =
+      node.delegatedTo !== undefined
+        ? node.delegatedTo
+        : hopIndex >= 0 && hopIndex < chain.length - 1
+          ? (chain[hopIndex + 1]?.displayName ?? null)
+          : null
+
+    const { stateLabel } = describeNodeState(node, {
+      hasDownstreamDelegation: Boolean(toName),
+      fallbackPods: isApprovalNode ? params.fallbackPods : undefined
+    })
     const avatarHtml = renderAvatarHtml(node, avatarsByBotId, 'md')
     const roundText = node.round > 1 ? ` · R${node.round}` : ''
+    const itemNumHtml =
+      node.roleKind === 'bot' && typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+        ? ` <span class="inspector-item-num">#${node.itemNumber}</span>`
+        : ''
     const timeText = formatRelativeTime(node.handedOffAt, nowMs)
 
     let openChatBtnHtml = ''
@@ -1032,13 +1188,20 @@ export function createPanelController(options) {
       ? `<div class="inspector-assignment"><span class="inspector-label">承接事项</span><span class="inspector-assignment-text">${escapeHtml(node.assignmentSummary)}</span></div>`
       : ''
 
+    let delegationHtml = ''
+    if (node.roleKind === 'bot' && toName) {
+      const lineageText = fromName
+        ? `承接自 ${escapeHtml(fromName)} ➔ 已委派给下游 ${escapeHtml(toName)}`
+        : `已委派给下游 ${escapeHtml(toName)}`
+      delegationHtml = `<div class="inspector-delegation"><span class="inspector-label">上下级委派关系</span><span class="inspector-delegation-text">${lineageText}</span></div>`
+    }
+
     const waitingHtml = node.waitingNote
-      ? `<div class="inspector-waiting">⏳ ${escapeHtml(node.waitingNote)}</div>`
+      ? `<div class="inspector-waiting"><span class="inspector-wait-label">⏳ Waits on:</span> <span>${escapeHtml(node.waitingNote)}</span></div>`
       : ''
 
     const markdownSource = node.outputMarkdown ?? ''
     const renderedMd = renderSafeMarkdown(markdownSource)
-    const isApprovalNode = Boolean(approvalItem && node.visualState === 'waiting_owner')
     const outputHtml = renderedMd
       ? `<div class="inspector-output md-body">${renderedMd}</div>`
       : !isApprovalNode
@@ -1070,13 +1233,14 @@ export function createPanelController(options) {
           <div class="inspector-identity">
             ${avatarHtml}
             <div class="inspector-meta">
-              <div class="inspector-name">${escapeHtml(node.displayName)}${escapeHtml(roundText)}</div>
+              <div class="inspector-name">${escapeHtml(node.displayName)}${escapeHtml(roundText)}${itemNumHtml}</div>
               <div class="inspector-sub">第 ${hopIndex + 1} 棒 · ${escapeHtml(stateLabel)} · ${escapeHtml(timeText)}</div>
             </div>
           </div>
           ${openChatBtnHtml}
         </div>
         ${assignmentHtml}
+        ${delegationHtml}
         ${waitingHtml}
         ${outputHtml}
         ${approvalHtml}
@@ -1094,7 +1258,7 @@ export function createPanelController(options) {
   function renderNeedsYouCardHtml(item, nowMs) {
     const cardKey = `needs:${item.uid}`
     const chain = ensureNeedsYouChain(item)
-    const { selectedNode, selectedIdx } = resolveSelectedNode('needs', cardKey, chain)
+    const { selectedNode, selectedIdx } = resolveSelectedNode('needs', cardKey, chain, item)
     const cleanTitle = cleanDisplayTitle(item.title, item.taskKey)
     const taskBadge = item.taskKey
       ? `<span class="task-badge tone-amber">${escapeHtml(item.taskKey)}</span>`
@@ -1117,6 +1281,7 @@ export function createPanelController(options) {
           selectedNode
             ? renderNodeInspectorHtml({
                 node: selectedNode,
+                chain,
                 hopIndex: selectedIdx,
                 totalHops: chain.length,
                 nowMs,
@@ -1170,6 +1335,7 @@ export function createPanelController(options) {
           selectedNode
             ? renderNodeInspectorHtml({
                 node: selectedNode,
+                chain,
                 hopIndex: selectedIdx,
                 totalHops: chain.length,
                 nowMs
@@ -1215,6 +1381,7 @@ export function createPanelController(options) {
           selectedNode
             ? renderNodeInspectorHtml({
                 node: selectedNode,
+                chain,
                 hopIndex: selectedIdx,
                 totalHops: chain.length,
                 nowMs
@@ -1688,10 +1855,13 @@ export function createPanelController(options) {
       let zone = 'active'
       /** @type {readonly RelayNode[]} */
       let chain = []
+      /** @type {InboxItem | null} */
+      let approvalItem = null
       if (cardKey.startsWith('needs:')) {
         zone = 'needs'
         const uid = cardKey.slice('needs:'.length)
-        const item = snapshot.items.find((it) => it.uid === uid)
+        const item = snapshot.items.find((it) => it.uid === uid) ?? null
+        approvalItem = item
         chain = item ? ensureNeedsYouChain(item) : []
       } else if (cardKey.startsWith('active:')) {
         zone = 'active'
@@ -1703,7 +1873,7 @@ export function createPanelController(options) {
         chain = (snapshot.completedPipelines ?? []).find((p) => p.pipelineKey === pKey)?.relayChain ?? []
       }
 
-      const { selectedNode } = resolveSelectedNode(zone, cardKey, chain)
+      const { selectedNode } = resolveSelectedNode(zone, cardKey, chain, approvalItem)
       if (selectedNode && selectedNode.nodeId === nodeId) {
         selectedNodeByCardKey[cardKey] = null
       } else {

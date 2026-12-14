@@ -36,3 +36,5 @@
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile(..., { shell: false })`；沙盒 HTML 面板所有动态文本必须经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验；`orca.log` 严禁打印批复正文或本机隐私路径。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI JSON 解析（如 `rawItem.wait` 为 `{ text, at }` 对象、`bot chats --all`、`worktree ps` 关联 `terminal list`）前必须以本机实跑输出核对；声明无参/可选参 RPC 必须写 `{ input: T | undefined; output: R }` 以满足 `orca` 严格类型推导。
 - [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下 html/body 同时设 overflow-x: hidden 会触发 body overflow-y: auto 滚动容器劫持，导致 position: sticky 吸顶失效）。
+- [防复发] 严禁把派单上下文中的真实 Notion 页面 32-hex ID、会话或仓库 UUID 复制进公开仓测试与文档 → 统一使用明显虚构的合成占位串。
+- [防复发] 并查集合并根时必须同步归并组件级附加索引（已占用 Bot 集合、TaskKey 集合）并按确定性键序遍历 → 严禁在多轮 tryUnion 期间读取合并前的静态快照导致防碰撞失效或输入顺序依赖。
