@@ -13,6 +13,9 @@ export const MAX_REPLIED_SNAPSHOTS = 100
 export const MAX_COMPLETED_SUBMISSIONS = 100
 export const MAX_CACHED_CONTEXT_CHARS = 4096
 export const MAX_CACHED_PIPELINES = 50
+export const MAX_COMPLETED_PIPELINES = 20
+export const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const MAX_NODE_MARKDOWN_CHARS = 3000
 export const MAX_HANDOFF_SUMMARY_CHARS = 160
 export const MAX_WORKER_TASK_SUMMARY_CHARS = 120
 export const MAX_BRANCH_CHARS = 80
@@ -43,7 +46,12 @@ export type InboxExternalLink = {
 }
 
 export type RelayNodeRoleKind = 'owner' | 'bot'
-export type RelayNodeVisualState = 'completed' | 'active' | 'waiting_owner'
+export type RelayNodeVisualState =
+  | 'completed'
+  | 'working'
+  | 'waiting'
+  | 'waiting_owner'
+  | 'canceled'
 
 export type RelayNode = {
   nodeId: string
@@ -57,6 +65,10 @@ export type RelayNode = {
   handedOffAt: number | null
   handoffSummary: string | null
   links: InboxExternalLink[]
+  assignmentSummary?: string | null
+  outputMarkdown?: string | null
+  waitingNote?: string | null
+  workerPods?: WorkerPod[]
 }
 
 export type WorkerPodStatus = 'running' | 'blocked' | 'waiting'
@@ -93,6 +105,24 @@ export type ActivePipelineItem = {
   updatedAt: number
 }
 
+export type CompletedPipelineStatus = 'done' | 'canceled'
+
+export type CompletedPipelineItem = {
+  pipelineKey: string
+  taskKey: string | null
+  title: string
+  status: CompletedPipelineStatus
+  currentBotId: string
+  currentBotName: string
+  currentChatId: string | null
+  itemNumber: number | null
+  relayChain: RelayNode[]
+  closeNote: string | null
+  externalLinks: InboxExternalLink[]
+  completedAt: number
+  updatedAt: number
+}
+
 export type InboxItem = {
   uid: string
   number: number
@@ -116,6 +146,7 @@ export type InboxItem = {
 export type InboxSnapshot = {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
+  completedPipelines?: CompletedPipelineItem[]
   lastSyncedAt: number | null
   pollError: string | null
   partialWarnings: string[]
@@ -167,6 +198,14 @@ export type FocusWorkerResult = {
   method: 'terminal' | 'worktree'
 }
 
+export type GetBotAvatarsInput = {
+  botIds?: string[]
+}
+
+export type GetBotAvatarsResult = {
+  avatars: Record<string, string>
+}
+
 export type InboxErrorCode =
   | 'conflict'
   | 'invalid_params'
@@ -209,6 +248,7 @@ declare module 'orca' {
     'inbox.submitReply': { input: SubmitReplyInput; output: SubmitReplyResult }
     'inbox.openChat': { input: OpenChatInput; output: OpenChatResult }
     'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
+    'inbox.getBotAvatars': { input: GetBotAvatarsInput | undefined; output: GetBotAvatarsResult }
   }
   interface PluginPanelEvents {
     'inbox.updated': InboxSnapshot

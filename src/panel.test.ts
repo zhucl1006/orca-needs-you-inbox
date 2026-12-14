@@ -1,0 +1,810 @@
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
+import { createPanelController } from '../panel/controller.mjs'
+import type { CliRunner } from './cli.ts'
+import type {
+  ActivePipelineItem,
+  CompletedPipelineItem,
+  InboxItem,
+  InboxSnapshot,
+  SubmitReplyInput
+} from './protocol.ts'
+import * as workerModule from './worker.ts'
+
+const NOW = 1_700_300_000_000
+const SAMPLE_PNG_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+function makeItem(overrides: Partial<InboxItem> = {}): InboxItem {
+  const botId = overrides.botId ?? 'bot-release'
+  const botName = overrides.botName ?? 'release-bot'
+  const chatId = overrides.chatId ?? '00000000-0000-4000-8000-000000000101'
+  return {
+    uid: 'item-1',
+    number: 101,
+    botId,
+    botName,
+    chatId,
+    taskKey: 'ORCA-REQ-13',
+    title: '[ORCA-REQ-13] 确认发布 Staging 构建包',
+    context: '### 预检结论\n- CI **全部通过**\n- 等待 Owner 拍板',
+    questions: [
+      {
+        prompt: '请选择发布动作',
+        recommended: 0,
+        multi: false,
+        options: [
+          { label: '立即发布', detail: '部署至预发集群并跑冒烟测试' },
+          { label: '暂缓发布', detail: '保留当前版本' }
+        ]
+      }
+    ],
+    externalLinks: [
+      { label: 'PR #12', url: 'https://github.com/example/repo/pull/12', kind: 'pr' },
+      { label: 'Unsafe', url: 'javascript:alert(1)', kind: 'url' }
+    ],
+    relayChain: [
+      {
+        nodeId: 'origin:0',
+        roleKind: 'owner',
+        botId: null,
+        displayName: '你',
+        visualState: 'completed',
+        round: 1,
+        chatId: null,
+        chatAvailable: false,
+        handedOffAt: NOW - 600_000,
+        handoffSummary: '发起发布申请',
+        assignmentSummary: '发起需求',
+        outputMarkdown: '请推进 Staging 验证并汇报。',
+        links: []
+      },
+      {
+        nodeId: 'bot-dev:1',
+        roleKind: 'bot',
+        botId: 'bot-dev',
+        displayName: 'dev-bot',
+        visualState: 'completed',
+        round: 1,
+        chatId: 'chat-dev-101',
+        chatAvailable: true,
+        handedOffAt: NOW - 300_000,
+        handoffSummary: '完成构建与单测',
+        assignmentSummary: '构建与回归校验',
+        outputMarkdown: '已合并构建脚本并通过 `npm test`，详见 [PR #12](https://github.com/example/repo/pull/12)。',
+        links: [{ label: 'PR #12', url: 'https://github.com/example/repo/pull/12', kind: 'pr' }],
+        workerPods: [
+          {
+            podId: 'pod-dev-1',
+            status: 'waiting',
+            agentName: 'codex',
+            branch: 'feat/ORCA-REQ-13',
+            taskSummary: '构建产物校验完毕',
+            startedAt: NOW - 350_000,
+            terminalHandle: 'term_dev_1',
+            worktreeId: 'id:repo::/wt/101',
+            workspaceKind: 'worktree',
+            hostId: 'local'
+          }
+        ]
+      },
+      {
+        nodeId: `${botId}:2`,
+        roleKind: 'bot',
+        botId,
+        displayName: botName,
+        visualState: 'waiting_owner',
+        round: 1,
+        chatId,
+        chatAvailable: true,
+        handedOffAt: NOW - 60_000,
+        handoffSummary: '等待发布拍板',
+        assignmentSummary: '确认发布 Staging 构建包',
+        outputMarkdown: '### 预检结论\n- CI **全部通过**\n- 等待 Owner 拍板',
+        links: []
+      }
+    ],
+    version: 2,
+    askEventId: 'ev-10',
+    askedAt: NOW - 60_000,
+    updatedAt: NOW - 60_000,
+    staleReplyWarning: null,
+    ...overrides
+  }
+}
+
+function makeSnapshot(overrides: Partial<InboxSnapshot> = {}): InboxSnapshot {
+  return {
+    items: [],
+    activePipelines: [],
+    completedPipelines: [],
+    lastSyncedAt: NOW,
+    pollError: null,
+    partialWarnings: [],
+    pollIntervalSeconds: 15,
+    notificationsEnabled: true,
+    ...overrides
+  }
+}
+
+function createFakeFrameBridge(options: {
+  requests?: Record<string, (input?: unknown) => unknown | Promise<unknown>>
+  onOpenExternal?: (url: string) => { opened: boolean; reason?: 'cancelled' | 'consent-unavailable' } | Promise<{ opened: boolean; reason?: 'cancelled' | 'consent-unavailable' }>
+}) {
+  const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  const requestCalls: Array<{ name: string; input: unknown }> = []
+  const externalUrls: string[] = []
+
+  const orcaApi = {
+    plugin: {
+      async request(name: string, input?: unknown) {
+        requestCalls.push({ name, input })
+        const handler = options.requests?.[name]
+        if (!handler) {
+          if (name === 'inbox.getBotAvatars') {
+            return { avatars: {} }
+          }
+          throw hostError('unknown_method', `Unhandled request: ${name}`)
+        }
+        return await handler(input)
+      },
+      on(event: string, cb: (payload: unknown) => void) {
+        const set = listeners.get(event) ?? new Set()
+        set.add(cb)
+        listeners.set(event, set)
+        return {
+          dispose() {
+            set.delete(cb)
+          }
+        }
+      }
+    },
+    shell: {
+      async openExternal(url: string) {
+        externalUrls.push(url)
+        if (options.onOpenExternal) {
+          return await options.onOpenExternal(url)
+        }
+        return { opened: true }
+      }
+    }
+  }
+
+  return {
+    orcaApi,
+    requestCalls,
+    externalUrls,
+    emit(event: string, payload: unknown) {
+      for (const cb of listeners.get(event) ?? []) {
+        cb(payload)
+      }
+    }
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+}
+
+describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspector', () => {
+  test('renderSafeMarkdown strictly escapes XSS vectors, formats Markdown cleanly, and blocks unsafe protocols', () => {
+    assert.equal(escapeHtml('<img src=x onerror="alert(1)">'), '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;')
+
+    const md = [
+      '### 验收摘要 <script>alert("xss")</script>',
+      '',
+      '- **通过项**：`orca plugin check` 与 `<Image>` 替换',
+      '- 详情见 [PR #42](https://github.com/example/repo/pull/42) 与 [[PROJ-12] 内部单据](item:12) 与 [恶意链接](javascript:alert(1))',
+      '- 截断行内代码修复 `82d4',
+      '',
+      '```ts',
+      'const unsafe = "<svg onload=alert(1)>"',
+      '```'
+    ].join('\n')
+
+    const html = renderSafeMarkdown(md)
+    assert.equal(html.includes('<script>'), false, 'raw <script> tag must never survive')
+    assert.equal(html.includes('<svg onload'), false, 'code block HTML must be escaped')
+    assert.equal(html.includes('javascript:alert'), false, 'javascript: href must be neutralized')
+    assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'))
+    assert.ok(html.includes('<strong>通过项</strong>'))
+    assert.ok(html.includes('<code class="md-code">orca plugin check</code>'))
+    assert.ok(html.includes('data-url="https://github.com/example/repo/pull/42"'))
+    assert.ok(html.includes('[PROJ-12] 内部单据'), 'nested bracketed link label must render cleanly')
+    assert.equal(html.includes('](item:12)'), false, 'non-http internal scheme must unwrap to clean label')
+    assert.ok(html.includes('<code class="md-code">82d4</code>'))
+    assert.ok(html.includes('<pre class="md-pre" data-lang="ts"><code>'))
+
+    assert.equal(sanitizeAvatarDataUri(SAMPLE_PNG_DATA_URI), SAMPLE_PNG_DATA_URI)
+    assert.equal(sanitizeAvatarDataUri('javascript:alert(1)'), null)
+    assert.equal(sanitizeAvatarDataUri('data:image/svg+xml;base64,PHN2Zz4='), null)
+  })
+
+  test('AC-01 & AC-02 & AC-03 & AC-05: renders three zones, fetches unknown bot avatars once, drives Node Inspector without premature openChat, and isolates spinners to true working nodes', async () => {
+    const openedChats: Array<{ botId: string; chatId: string }> = []
+    const focusedPods: Array<unknown> = []
+    const avatarRequests: Array<string[] | undefined> = []
+
+    const activeWorking: ActivePipelineItem = {
+      pipelineKey: 'task:ORCA-REQ-14',
+      taskKey: 'ORCA-REQ-14',
+      title: '实现实时会话信号捕获',
+      status: 'working',
+      currentBotId: 'bot-lead',
+      currentBotName: 'lead-bot',
+      currentChatId: 'chat-lead-14',
+      itemNumber: null,
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '发起会话',
+          assignmentSummary: '发起对话提问',
+          outputMarkdown: '请确认实时信号设计',
+          links: []
+        },
+        {
+          nodeId: 'bot-lead:1',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-lead-14',
+          chatAvailable: true,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: '正在分析会话流',
+          assignmentSummary: '实时信号方案分析',
+          outputMarkdown: '正在整理 **botHome** 活跃态映射。',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 20_000
+    }
+
+    const activeStaticWaiting: ActivePipelineItem = {
+      pipelineKey: 'task:ORCA-REQ-15',
+      taskKey: 'ORCA-REQ-15',
+      title: '等待预发环境冒烟回调',
+      status: 'waiting',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-15',
+      itemNumber: 15,
+      relayChain: [
+        {
+          nodeId: 'bot-qa:0',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-qa-15',
+          chatAvailable: true,
+          handedOffAt: NOW - 90_000,
+          handoffSummary: '等待回调',
+          assignmentSummary: '预发冒烟测试监控',
+          outputMarkdown: '已触发远端流水线。',
+          waitingNote: '等待 CI 冒烟套件返回结果',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: '等待 CI 冒烟套件返回结果',
+      externalLinks: [],
+      updatedAt: NOW - 90_000
+    }
+
+    const completedDone: CompletedPipelineItem = {
+      pipelineKey: 'task:ORCA-REQ-12',
+      taskKey: 'ORCA-REQ-12',
+      title: '完成双区接力链追踪发布',
+      status: 'done',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-12',
+      itemNumber: 12,
+      relayChain: [
+        {
+          nodeId: 'bot-dev:0',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-dev-12',
+          chatAvailable: false,
+          handedOffAt: NOW - 900_000,
+          handoffSummary: '提交 PR',
+          assignmentSummary: '实现双区链路',
+          outputMarkdown: '已完成全部单元测试。',
+          links: []
+        },
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-qa-12',
+          chatAvailable: false,
+          handedOffAt: NOW - 400_000,
+          handoffSummary: '验收通过',
+          assignmentSummary: 'QA 终审验收',
+          outputMarkdown: '### 结案报告\n所有门禁均已通过。',
+          links: []
+        }
+      ],
+      closeNote: '所有门禁均已通过。',
+      externalLinks: [],
+      completedAt: NOW - 400_000,
+      updatedAt: NOW - 400_000
+    }
+
+    const initialSnap = makeSnapshot({
+      items: [makeItem()],
+      activePipelines: [activeWorking, activeStaticWaiting],
+      completedPipelines: [completedDone]
+    })
+
+    let renderedHtml = ''
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => initialSnap,
+        'inbox.getBotAvatars': (input) => {
+          const ids = (input as { botIds?: string[] } | undefined)?.botIds
+          avatarRequests.push(ids)
+          // Return avatar for bot-dev and bot-release; omit bot-qa & bot-lead to verify fallback badge AND no infinite re-fetch!
+          const map: Record<string, string> = {}
+          if (!ids || ids.includes('bot-dev')) map['bot-dev'] = SAMPLE_PNG_DATA_URI
+          if (!ids || ids.includes('bot-release')) map['bot-release'] = SAMPLE_PNG_DATA_URI
+          return { avatars: map }
+        },
+        'inbox.openChat': (input) => {
+          openedChats.push(input as { botId: string; chatId: string })
+          return { ok: true }
+        },
+        'inbox.focusWorker': (input) => {
+          focusedPods.push(input)
+          return { ok: true, method: 'terminal' }
+        }
+      }
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (html) => {
+        renderedHtml = html
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // AC-01: Single-line 3-zone telemetry counters & all 3 zone sections rendered on one page (no Tabs, no "展开每棒记录")
+    assert.match(renderedHtml, /1 待拍板/)
+    assert.match(renderedHtml, /2 正在执行/)
+    assert.match(renderedHtml, /1 已完成/)
+    assert.match(renderedHtml, /🟠 待你拍板/)
+    assert.match(renderedHtml, /🔵 正在执行/)
+    assert.match(renderedHtml, /🟢 已完成/)
+    assert.equal(renderedHtml.includes('展开每棒记录'), false, 'AC-03: legacy 展开每棒记录 collapsible must be deleted')
+
+    // AC-02: Avatars fetched once on mount; repeated `inbox.updated` with same bots (even ones without avatar.png) triggers 0 extra avatar RPCs!
+    assert.equal(avatarRequests.length, 1)
+    assert.ok(renderedHtml.includes(SAMPLE_PNG_DATA_URI), 'real Bot avatar data URI must render in <img>')
+    assert.ok(renderedHtml.includes('avatar-fallback'), 'missing avatar / owner node must render crisp fallback badge')
+    bridge.emit('inbox.updated', initialSnap)
+    await flushMicrotasks()
+    assert.equal(avatarRequests.length, 1, 'bots without avatar.png must not trigger repeated getBotAvatars on every poll')
+
+    // AC-05: `lead-bot` (`working`) renders spinner class, while `qa-bot` (`waiting`) renders static `⏳` without spinner!
+    assert.ok(renderedHtml.includes('等待 CI 冒烟套件返回结果'))
+    assert.ok(renderedHtml.includes('is-working'), 'working node must carry is-working state')
+    assert.ok(renderedHtml.includes('is-waiting'), 'static waiting node must carry static is-waiting state')
+
+    // AC-03: Default selected node on Needs You card (`item-1`) is `bot-release:2` (`waiting_owner`) showing approval options;
+    // clicking upstream `bot-dev:1` switches Node Inspector to `dev-bot`'s output & WorkerPod WITHOUT calling `inbox.openChat`!
+    assert.ok(renderedHtml.includes('立即发布'), 'default selected waiting_owner node shows quick approval options')
+    assert.equal(renderedHtml.includes('构建产物校验完毕'), false, 'upstream dev-bot WorkerPod hidden while release-bot is selected')
+
+    ctrl.setDraft('item-1', '保留我的审批备注草稿')
+    ctrl.selectNode('needs:item-1', 'bot-dev:1')
+    assert.equal(openedChats.length, 0, 'AC-03: clicking horizontal relay node must NOT jump to chat')
+    assert.ok(renderedHtml.includes('构建产物校验完毕'), 'selecting dev-bot reveals dev-bot WorkerPod in Node Inspector')
+    assert.ok(renderedHtml.includes('已合并构建脚本并通过'), 'selecting dev-bot renders dev-bot Markdown output')
+    assert.equal(renderedHtml.includes('立即发布'), false, 'approval form hidden while inspecting upstream hop')
+
+    // Clicking `[聚焦]` inside dev-bot's Node Inspector calls `inbox.focusWorker`
+    await ctrl.focusWorker({
+      terminalHandle: 'term_dev_1',
+      worktreeId: 'id:repo::/wt/101',
+      workspaceKind: 'worktree'
+    })
+    assert.equal(focusedPods.length, 1)
+
+    // Clicking `[↗ 打开该会话]` button inside Node Inspector explicitly calls `inbox.openChat` for `dev-bot`
+    await ctrl.openChat('bot-dev', 'chat-dev-101')
+    assert.deepEqual(openedChats, [{ botId: 'bot-dev', chatId: 'chat-dev-101' }])
+
+    // Clicking `bot-dev:1` a second time collapses Node Inspector; clicking `bot-release:2` restores approval form + draft!
+    ctrl.selectNode('needs:item-1', 'bot-dev:1')
+    assert.equal(renderedHtml.includes('构建产物校验完毕'), false, 'second click on same node collapses Node Inspector')
+
+    ctrl.selectNode('needs:item-1', 'bot-release:2')
+    assert.ok(renderedHtml.includes('立即发布'), 'clicking back on end node restores approval form')
+    assert.ok(renderedHtml.includes('保留我的审批备注草稿'), 'draft preserved 100% across node switches')
+
+    ctrl.dispose()
+  })
+
+  test('enforces synchronous submit re-entrancy lock, preserves drafts on conflict/error, and passes Panel <-> Worker E2E', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-panel-e2e-'))
+    let liveStatus = 'needs_you'
+    let sendCount = 0
+
+    try {
+      const cliRunner: CliRunner = {
+        async exec(args) {
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: { bots: [{ id: 'bot-1', name: 'release-bot', paused: false }] }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  items:
+                    liveStatus === 'needs_you'
+                      ? [
+                          {
+                            uid: 'e2e-42',
+                            number: 42,
+                            title: '[ORCA-REQ-42] 审批线上变更',
+                            status: 'needs_you',
+                            chat: { id: 'chat-release-42', kind: 'chat', title: '[ORCA-REQ-42] 审批线上变更' },
+                            question: {
+                              eventId: 'ev-42',
+                              text: '是否继续？',
+                              decisions: [
+                                {
+                                  question: '请选择操作',
+                                  multi: true,
+                                  replies: [
+                                    { label: '执行迁移', recommended: true },
+                                    { label: '发送通知', recommended: false }
+                                  ]
+                                }
+                              ]
+                            },
+                            version: 1,
+                            lastEventId: 'ev-42',
+                            updatedAt: NOW
+                          }
+                        ]
+                      : [
+                          {
+                            uid: 'e2e-42',
+                            number: 42,
+                            title: '[ORCA-REQ-42] 审批线上变更',
+                            status: 'done',
+                            closeNote: '变更已顺利执行完毕',
+                            chat: { id: 'chat-release-42', kind: 'chat', title: '[ORCA-REQ-42] 审批线上变更' },
+                            version: 2,
+                            lastEventId: 'ev-43',
+                            updatedAt: NOW + 1000,
+                            closedAt: NOW + 1000
+                          }
+                        ],
+                  nextCursor: null
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  item: {
+                    uid: 'e2e-42',
+                    number: 42,
+                    title: '[ORCA-REQ-42] 审批线上变更',
+                    status: liveStatus,
+                    chat: { id: 'chat-release-42' },
+                    question: { eventId: 'ev-42', text: '是否继续？', decisions: [] },
+                    version: liveStatus === 'needs_you' ? 1 : 2,
+                    lastEventId: liveStatus === 'needs_you' ? 'ev-42' : 'ev-43'
+                  },
+                  events: [{ id: 'ev-42', kind: 'commented', at: NOW, data: { ask: {} } }]
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'agent' && args[1] === 'read') {
+            return { stdout: JSON.stringify({ ok: true, result: { entries: [] } }), stderr: '' }
+          }
+          if (args[0] === 'agent' && args[1] === 'send') {
+            sendCount++
+            if (sendCount === 1) {
+              await new Promise((r) => setTimeout(r, 20))
+              return {
+                stdout: JSON.stringify({
+                  ok: false,
+                  error: { code: 'runtime_error', message: '模拟首次投递失败以验证草稿保留' }
+                }),
+                stderr: ''
+              }
+            }
+            liveStatus = 'done'
+            return { stdout: JSON.stringify({ ok: true, result: { accepted: true } }), stderr: '' }
+          }
+          if (args[0] === 'orchestration' && args[1] === 'inbox') {
+            return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }), stderr: '' }
+          }
+          if (args[0] === 'worktree' && args[1] === 'ps') {
+            return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }), stderr: '' }
+          }
+          if (args[0] === 'bot' && args[1] === 'chats') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  chats: [{ id: 'chat-release-42', title: '[ORCA-REQ-42] 审批线上变更', closed: false }]
+                }
+              }),
+              stderr: ''
+            }
+          }
+          throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+        }
+      }
+
+      workerModule.setWorkerTestDeps({
+        cliRunner,
+        now: () => NOW + 2000,
+        botsRootDir: tmpDir
+      })
+      const worker = await mountWorker(workerModule, { host: mockHost() })
+      try {
+        await flushMicrotasks()
+
+        let html = ''
+        const bridge = createFakeFrameBridge({
+          requests: {
+            'inbox.getState': () => worker.request('inbox.getState'),
+            'inbox.refresh': () => worker.request('inbox.refresh'),
+            'inbox.submitReply': (input) => worker.request('inbox.submitReply', input as SubmitReplyInput),
+            'inbox.openChat': (input) => worker.request('inbox.openChat', input as { botId: string; chatId: string }),
+            'inbox.focusWorker': (input) => worker.request('inbox.focusWorker', input as Record<string, unknown>),
+            'inbox.getBotAvatars': (input) => worker.request('inbox.getBotAvatars', input as { botIds?: string[] })
+          }
+        })
+
+        const ctrl = createPanelController({
+          orcaApi: bridge.orcaApi,
+          now: () => NOW + 2000,
+          onRender: (nextHtml) => {
+            html = nextHtml
+          }
+        })
+        await ctrl.init()
+        await flushMicrotasks()
+
+        ctrl.toggleMultiOption('e2e-42', 0, '执行迁移', true)
+        ctrl.setDraft('e2e-42', '请同步归档变更日志')
+
+        // Fire two concurrent submitSelectedOrDraft calls in the same tick -> synchronous lock ensures only 1 RPC fires!
+        const p1 = ctrl.submitSelectedOrDraft('e2e-42')
+        const p2 = ctrl.submitSelectedOrDraft('e2e-42')
+        await Promise.all([p1, p2])
+        await flushMicrotasks()
+
+        assert.equal(sendCount, 1, 'synchronous re-entrancy lock must block duplicate concurrent submit')
+        assert.match(html, /模拟首次投递失败/, 'error banner shown on failure')
+        assert.equal(ctrl.getState().draftsByUid['e2e-42'], '请同步归档变更日志', 'draft preserved 100% on failure')
+        assert.deepEqual(ctrl.getState().selectionsByUid['e2e-42']?.[0], ['执行迁移'], 'checkbox selection preserved 100% on failure')
+
+        // Retry -> succeeds, card leaves Needs You, and next refresh shows it in `🟢 已完成`!
+        await ctrl.submitSelectedOrDraft('e2e-42')
+        await ctrl.refresh()
+        await flushMicrotasks()
+
+        assert.equal(sendCount, 2)
+        assert.equal(ctrl.getState().draftsByUid['e2e-42'], undefined)
+        assert.match(html, /🟢 已完成/)
+        assert.match(html, /变更已顺利执行完毕/)
+
+        ctrl.dispose()
+      } finally {
+        await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('covers loading skeleton, permission & pollError callouts, 0+0+0 empty state vs completed-only view, quick-reply + draft merge, composite questions, and external link guards', async () => {
+    // 1. Fresh install loading skeleton (`lastSyncedAt === null`) -> transitions to EmptyState when `0+0+0` syncs
+    let html = ''
+    const submitted: SubmitReplyInput[] = []
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            activePipelines: [],
+            completedPipelines: [],
+            lastSyncedAt: null,
+            pollError: null
+          }),
+        'inbox.submitReply': (input) => {
+          submitted.push(input as SubmitReplyInput)
+          return { ok: true, snapshot: makeSnapshot({ items: [] }) }
+        },
+        'inbox.openChat': () => {
+          throw hostError('unavailable', '原具体子会话已失效或不可用')
+        }
+      },
+      onOpenExternal: () => ({ opened: false, reason: 'consent-unavailable' })
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (h) => {
+        html = h
+      }
+    })
+    await ctrl.init()
+    assert.ok(html.includes('skeleton-card'), 'fresh install with lastSyncedAt===null shows skeleton')
+    assert.equal(html.includes('全员待命'), false)
+
+    // Broadcast 0+0+0 synced snapshot -> EmptyState
+    bridge.emit('inbox.updated', makeSnapshot({ pollIntervalSeconds: 30 }))
+    assert.ok(html.includes('全员待命'))
+    assert.ok(html.includes('30 秒'))
+
+    // Broadcast 0+0+1 (only completedPipelines > 0) -> EmptyState hidden, Completed zone shown
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        completedPipelines: [
+          {
+            pipelineKey: 'task:PROJ-9',
+            taskKey: 'PROJ-9',
+            title: '近期归档任务',
+            status: 'canceled',
+            currentBotId: 'bot-qa',
+            currentBotName: 'qa-bot',
+            currentChatId: 'chat-qa-9',
+            itemNumber: 9,
+            relayChain: [
+              {
+                nodeId: 'bot-qa:0',
+                roleKind: 'bot',
+                botId: 'bot-qa',
+                displayName: 'qa-bot',
+                visualState: 'canceled',
+                round: 1,
+                chatId: 'chat-qa-9',
+                chatAvailable: false,
+                handedOffAt: NOW - 30_000,
+                handoffSummary: '已取消',
+                assignmentSummary: '近期归档任务',
+                outputMarkdown: '需求合并取消。',
+                links: []
+              }
+            ],
+            closeNote: '需求合并取消。',
+            externalLinks: [],
+            completedAt: NOW - 30_000,
+            updatedAt: NOW - 30_000
+          }
+        ]
+      })
+    )
+    assert.equal(html.includes('全员待命'), false, 'EmptyState must not render when completedPipelines is non-empty')
+    assert.ok(html.includes('🟢 已完成 (1)'))
+    assert.ok(html.includes('已取消'))
+
+    // Single-select quick reply merges typed custom draft
+    const single = makeItem({ uid: 'single-merge', number: 201 })
+    const composite = makeItem({
+      uid: 'comp-merge',
+      number: 202,
+      updatedAt: NOW - 120_000,
+      questions: [
+        { prompt: '部署区域', multi: false, options: [{ label: 'CN' }, { label: 'US' }] },
+        { prompt: '校验门禁', multi: true, options: [{ label: 'Typecheck' }, { label: 'Smoke' }] }
+      ]
+    })
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [single, composite],
+        pollError: '部分 Bot 轮询失败：ext-bot: timeout',
+        partialWarnings: ['terminal list 超时，终端直达已降级']
+      })
+    )
+    assert.ok(html.includes('轮询异常'))
+    assert.ok(html.includes('局部数据源降级'))
+
+    ctrl.setDraft('single-merge', '附带灰度观察说明')
+    await ctrl.quickReplyByIndex('single-merge', 0)
+    assert.equal(submitted.length, 1)
+    assert.deepEqual(submitted[0].answers, [{ prompt: '请选择发布动作', selectedLabels: ['立即发布'] }])
+    assert.equal(submitted[0].customText, '附带灰度观察说明')
+
+    // Re-emit composite card and submit Q1 + Q2
+    bridge.emit('inbox.updated', makeSnapshot({ items: [composite] }))
+    ctrl.selectSingleOptionByIndex('comp-merge', 0, 1) // US
+    ctrl.toggleMultiOptionByIndex('comp-merge', 1, 0, true) // Typecheck
+    await ctrl.submitSelectedOrDraft('comp-merge', '组合确认')
+    assert.equal(submitted.length, 2)
+    assert.deepEqual(submitted[1].answers, [
+      { prompt: '部署区域', selectedLabels: ['US'] },
+      { prompt: '校验门禁', selectedLabels: ['Typecheck'] }
+    ])
+    assert.equal(submitted[1].customText, '组合确认')
+
+    // External link protocol block + consent-unavailable warning + openChat failure notice
+    await ctrl.openExternal('javascript:alert(1)')
+    assert.equal(bridge.externalUrls.length, 0)
+    assert.match(html, /拦截不安全的外部链接协议/)
+
+    await ctrl.openExternal('https://github.com/example/repo/pull/12')
+    assert.deepEqual(bridge.externalUrls, ['https://github.com/example/repo/pull/12'])
+    assert.match(html, /无法确认外链授权/)
+
+    await ctrl.openChat('bot-qa', 'chat-qa-9')
+    assert.match(html, /原具体子会话已失效/)
+
+    ctrl.dispose()
+
+    // Permission denied initial load state
+    let permHtml = ''
+    const deniedBridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => {
+          throw hostError('capability_denied', 'Missing required capability')
+        }
+      }
+    })
+    const deniedCtrl = createPanelController({
+      orcaApi: deniedBridge.orcaApi,
+      now: () => NOW,
+      onRender: (h) => {
+        permHtml = h
+      }
+    })
+    await deniedCtrl.init()
+    assert.match(permHtml, /权限未就绪或环境受限/)
+    deniedCtrl.dispose()
+  })
+})

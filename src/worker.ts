@@ -1,3 +1,7 @@
+import { execFile } from 'node:child_process'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
 import {
@@ -5,6 +9,7 @@ import {
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
+  extractBotHomeWorkingSignals,
   extractOrchestrationRecords,
   extractTaskKey,
   findLatestAskEvent,
@@ -17,6 +22,7 @@ import {
   reconcileRepliedSnapshots,
   selectItemsToNotify,
   sortInboxItems,
+  toEpochMs,
   truncateSnapshotForCache,
   type PluginSettingsValues,
   type RawBotChat,
@@ -31,17 +37,22 @@ import {
 import {
   COMMAND_OPEN_INBOX,
   COMMAND_REFRESH_INBOX,
+  COMPLETED_RETENTION_MS,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
   InboxRpcError,
+  MAX_COMPLETED_PIPELINES,
   MAX_COMPLETED_SUBMISSIONS,
   PANEL_ID,
   STORAGE_KEY_CACHED,
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
   type ActivePipelineItem,
+  type CompletedPipelineItem,
   type FocusWorkerInput,
   type FocusWorkerResult,
+  type GetBotAvatarsInput,
+  type GetBotAvatarsResult,
   type InboxItem,
   type InboxSnapshot,
   type NotifiedKeysMap,
@@ -95,6 +106,8 @@ export type WorkerDeps = {
   isCheckMode?: boolean
   pollTotalBudgetMs?: number
   pollCliTimeoutMs?: number
+  botsRootDir?: string
+  avatarThumbnailer?: (srcPath: string, destPath: string) => Promise<void>
 }
 
 const activeTeardowns = new Set<() => void>()
@@ -128,6 +141,7 @@ function makeDefaultSnapshot(settings: PluginSettingsValues): InboxSnapshot {
   return {
     items: [],
     activePipelines: [],
+    completedPipelines: [],
     lastSyncedAt: null,
     pollError: null,
     partialWarnings: [],
@@ -158,6 +172,9 @@ function parseStoredSnapshot(
     items: obj.items as InboxItem[],
     activePipelines: Array.isArray(obj.activePipelines)
       ? (obj.activePipelines as ActivePipelineItem[])
+      : [],
+    completedPipelines: Array.isArray(obj.completedPipelines)
+      ? (obj.completedPipelines as CompletedPipelineItem[])
       : [],
     lastSyncedAt: typeof obj.lastSyncedAt === 'number' ? obj.lastSyncedAt : null,
     pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
@@ -240,12 +257,48 @@ function resolveLiveAskEventId(
   )
 }
 
+const AVATAR_THUMBNAIL_THRESHOLD_BYTES = 32 * 1024
+const AVATAR_MAX_FALLBACK_BYTES = 2 * 1024 * 1024
+const AVATAR_CONCURRENCY = 4
+let avatarTempCounter = 0
+
+function isValidPngBuffer(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  )
+}
+
+function defaultMacSipsThumbnailer(srcPath: string, destPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'sips',
+      ['-Z', '96', srcPath, '--out', destPath],
+      { timeout: 3_000, shell: false, encoding: 'utf8' },
+      (err) => {
+        if (err) {
+          reject(err)
+          return
+        }
+        resolve()
+      }
+    )
+  })
+}
+
 export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): () => void {
   const cliRunner = deps.cliRunner ?? createNodeCliRunner()
   const now = deps.now ?? (() => Date.now())
   const isCheckMode = deps.isCheckMode ?? detectPluginCheckRuntime()
   const pollTotalBudgetMs = deps.pollTotalBudgetMs ?? POLL_TOTAL_BUDGET_MS
   const pollCliTimeoutMs = deps.pollCliTimeoutMs ?? POLL_CLI_TIMEOUT_MS
+  const botsRootDir = deps.botsRootDir ?? path.join(os.homedir(), '.orca', 'bots')
+  const avatarThumbnailer =
+    deps.avatarThumbnailer ??
+    (process.platform === 'darwin' ? defaultMacSipsThumbnailer : undefined)
 
   let disposed = false
   const lifecycleController = new AbortController()
@@ -281,6 +334,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   let currentSnapshot: InboxSnapshot = makeDefaultSnapshot(currentSettings)
 
   const showCache = new Map<string, RawItemShowResult>()
+  const avatarMemoryCache = new Map<
+    string,
+    { mtimeMs: number; size: number; dataUri: string }
+  >()
   const inFlightSubmissionsByUid = new Map<
     string,
     { submissionId: string; promise: Promise<SubmitReplyResult> }
@@ -420,14 +477,17 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }, delayMs)
   }
 
-  const fetchBotOpenItems = async (
+  const fetchBotItems = async (
     bot: RawBotSummary,
     signal: AbortSignal,
     getRemainingTimeout: () => number | null
-  ): Promise<{ needsYou: RawBotItem[]; active: RawBotItem[] }> => {
+  ): Promise<{ needsYou: RawBotItem[]; active: RawBotItem[]; closed: RawBotItem[] }> => {
     const needsYou: RawBotItem[] = []
     const active: RawBotItem[] = []
+    const closed: RawBotItem[] = []
+    const seenUids = new Set<string>()
     let cursor: string | null = null
+    let statusFilter = 'needs-you,in-progress,waiting,done,canceled'
 
     for (let page = 0; page < MAX_ITEM_LIST_PAGES; page++) {
       const timeoutMs = getRemainingTimeout()
@@ -441,7 +501,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         '--bot',
         bot.id,
         '--status',
-        'needs-you,in-progress,waiting',
+        statusFilter,
         '--limit',
         '100'
       ]
@@ -458,24 +518,51 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         throw new InboxRpcError('action_failed', env.error.message || env.error.code || 'item list failed')
       }
       const pageItems = env.result?.items ?? []
+      let allPageItemsAncientClosed = pageItems.length >= 100
+      const retentionCutoff = now() - COMPLETED_RETENTION_MS
+
       for (const item of pageItems) {
         if (!item) {
           continue
         }
+        const uid = typeof item.uid === 'string' ? item.uid.trim() : ''
+        if (uid) {
+          if (seenUids.has(uid)) {
+            continue
+          }
+          seenUids.add(uid)
+        }
         if (item.status === 'needs_you') {
+          allPageItemsAncientClosed = false
           needsYou.push(item)
         } else if (item.status === 'in_progress' || item.status === 'waiting') {
+          allPageItemsAncientClosed = false
           active.push(item)
+        } else if (item.status === 'done' || item.status === 'canceled') {
+          const closedTs = toEpochMs(
+            item.closedAt,
+            toEpochMs(item.updatedAt, toEpochMs(item.lastActivityAt, 0))
+          )
+          if (closedTs >= retentionCutoff) {
+            allPageItemsAncientClosed = false
+          }
+          closed.push(item)
         }
       }
+
       const nextCursor = env.result?.nextCursor
       if (typeof nextCursor === 'string' && nextCursor.trim()) {
+        if (allPageItemsAncientClosed && statusFilter.includes('done')) {
+          statusFilter = 'needs-you,in-progress,waiting'
+          cursor = null
+          continue
+        }
         cursor = nextCursor
       } else {
         break
       }
     }
-    return { needsYou, active }
+    return { needsYou, active, closed }
   }
 
   const fetchBotChats = async (
@@ -765,13 +852,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const succeededBotIds = new Set<string>()
       const botRawPairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
       const botActivePairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
+      const botClosedPairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
 
       await mapWithConcurrency(bots, POLL_CONCURRENCY, async (bot) => {
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
         try {
-          const { needsYou, active } = await fetchBotOpenItems(bot, signal, getRemainingTimeout)
+          const { needsYou, active, closed } = await fetchBotItems(bot, signal, getRemainingTimeout)
           if (disposed || lifecycleController.signal.aborted) {
             return
           }
@@ -781,6 +869,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
           for (const rawItem of active) {
             botActivePairs.push({ bot, rawItem })
+          }
+          for (const rawItem of closed) {
+            botClosedPairs.push({ bot, rawItem })
           }
         } catch (err) {
           if (disposed || lifecycleController.signal.aborted) {
@@ -825,34 +916,62 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
 
       // Phase 2 selective `bot chats` & on-demand `terminal list`:
-      // Only bots with active items, active worktree agents, or upstream handoffs in active chains.
+      // Only bots with active items, active worktree/botHome sessions, recent (<=7d, top 20) completed chains, or upstream handoffs.
       const activeBotIds = new Set<string>()
       const unanchoredActiveBotIds = new Set<string>()
       const trackedChatIds = new Set<string>()
       const activeTaskKeys = new Set<string>()
+      const knownChatTaskKeys = new Map<string, string>()
 
-      for (const pair of [...botRawPairs, ...botActivePairs]) {
+      const pollReferenceNow = now()
+      const recentClosedCutoff = pollReferenceNow - COMPLETED_RETENTION_MS
+      const recentClosedTopPairs = [...botClosedPairs]
+        .filter(({ rawItem }) => {
+          const ts = toEpochMs(
+            rawItem.closedAt,
+            toEpochMs(rawItem.updatedAt, toEpochMs(rawItem.lastActivityAt, 0))
+          )
+          return ts > 0 && ts >= recentClosedCutoff
+        })
+        .sort((a, b) => {
+          const tsA = toEpochMs(
+            a.rawItem.closedAt,
+            toEpochMs(a.rawItem.updatedAt, toEpochMs(a.rawItem.lastActivityAt, 0))
+          )
+          const tsB = toEpochMs(
+            b.rawItem.closedAt,
+            toEpochMs(b.rawItem.updatedAt, toEpochMs(b.rawItem.lastActivityAt, 0))
+          )
+          return tsB - tsA
+        })
+        .slice(0, MAX_COMPLETED_PIPELINES * 2)
+
+      for (const pair of [...botRawPairs, ...botActivePairs, ...recentClosedTopPairs]) {
         activeBotIds.add(pair.bot.id)
         const rawChatId = pair.rawItem.chat?.id
+        const isHome = pair.rawItem.chat?.kind === 'home'
         const cleanChatId =
           typeof rawChatId === 'string' && rawChatId.trim() ? normalizeChatId(rawChatId) : null
-        if (cleanChatId) {
+        if (cleanChatId && !isHome) {
           trackedChatIds.add(cleanChatId)
         }
+        // Strictly extract taskKey from structured titles ONLY (never rawItem.description)
         const key = extractTaskKey(
           typeof pair.rawItem.title === 'string' ? pair.rawItem.title : '',
-          typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '',
-          typeof pair.rawItem.description === 'string' ? pair.rawItem.description : ''
+          !isHome && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : ''
         )
         if (key) {
           activeTaskKeys.add(key)
+          if (cleanChatId && !isHome) {
+            knownChatTaskKeys.set(cleanChatId, key)
+          }
         }
-        if (!cleanChatId && !key) {
+        if (!cleanChatId && !key && pair.rawItem.status !== 'done' && pair.rawItem.status !== 'canceled') {
           unanchoredActiveBotIds.add(pair.bot.id)
         }
       }
 
-      const preliminaryPods = normalizeLocalWorktrees(rawWorktrees, bots, now())
+      const preliminaryPods = normalizeLocalWorktrees(rawWorktrees, bots, pollReferenceNow)
       for (const rec of preliminaryPods) {
         if (rec.botId) {
           activeBotIds.add(rec.botId)
@@ -871,10 +990,26 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
+      const preliminaryBotHomeSignals = extractBotHomeWorkingSignals(
+        rawWorktrees,
+        bots,
+        new Map(),
+        pollReferenceNow
+      )
+      for (const sig of preliminaryBotHomeSignals) {
+        activeBotIds.add(sig.botId)
+        if (sig.chatId && !sig.isHomeChat) {
+          trackedChatIds.add(sig.chatId)
+        }
+        if (sig.taskKey) {
+          activeTaskKeys.add(sig.taskKey)
+        }
+      }
+
       const botsNeedingChatsIds = new Set<string>(activeBotIds)
       if (activeBotIds.size > 0) {
         const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
-        for (const pair of [...botRawPairs, ...botActivePairs]) {
+        for (const pair of [...botRawPairs, ...botActivePairs, ...recentClosedTopPairs]) {
           for (const titleCandidate of [pair.rawItem.chat?.title, pair.rawItem.title]) {
             if (typeof titleCandidate === 'string' && titleCandidate.trim()) {
               const prefixed = parseTitleBotPrefix(titleCandidate, botsByNameLower).bot
@@ -890,7 +1025,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           orchestrationMessages,
           bots,
           new Map(),
-          now()
+          pollReferenceNow
         )
         const botsByIdMap = new Map(bots.map((b) => [b.id, b]))
         for (let pass = 0; pass < 4; pass++) {
@@ -898,11 +1033,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           for (const ev of parsedPreview) {
             const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
             const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+            const targetChatKnownKey = evToChatId ? knownChatTaskKeys.get(evToChatId) ?? null : null
+            if (targetChatKnownKey && ev.taskKey && ev.taskKey !== targetChatKnownKey) {
+              continue
+            }
             const touchesTrackedChat = Boolean(evToChatId && trackedChatIds.has(evToChatId))
             const touchesActiveTask = Boolean(ev.taskKey && activeTaskKeys.has(ev.taskKey))
             const touchesUnanchoredBot =
               pass === 0 &&
               unanchoredActiveBotIds.size > 0 &&
+              !ev.taskKey &&
               Boolean(
                 (ev.fromActor?.botId && unanchoredActiveBotIds.has(ev.fromActor.botId)) ||
                   (ev.toActor?.botId && unanchoredActiveBotIds.has(ev.toActor.botId))
@@ -916,6 +1056,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             }
             if (evFromChatId && !trackedChatIds.has(evFromChatId)) {
               trackedChatIds.add(evFromChatId)
+              if (ev.taskKey && !knownChatTaskKeys.has(evFromChatId)) {
+                knownChatTaskKeys.set(evFromChatId, ev.taskKey)
+              }
               grew = true
             }
             if (ev.fromActor?.botId && botsByIdMap.has(ev.fromActor.botId)) {
@@ -1104,11 +1247,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
 
         const aggregated = allBotsFailed
-          ? { items: sortInboxItems(finalItems), activePipelines: currentSnapshot.activePipelines }
+          ? {
+              items: sortInboxItems(finalItems),
+              activePipelines: currentSnapshot.activePipelines,
+              completedPipelines: currentSnapshot.completedPipelines ?? []
+            }
           : aggregateDualZoneState({
               bots,
               needsYouItems: finalItems,
               activeItems: botActivePairs,
+              closedItems: botClosedPairs,
               messages: orchestrationMessages,
               worktrees: rawWorktrees,
               terminals: rawTerminals,
@@ -1117,6 +1265,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             })
 
         let mergedActivePipelines = aggregated.activePipelines
+        let mergedCompletedPipelines = aggregated.completedPipelines
         if (!allBotsSucceeded && !allBotsFailed) {
           const upperTaskKeys = new Set(
             aggregated.items.map((i) => i.taskKey).filter((k): k is string => Boolean(k))
@@ -1131,11 +1280,29 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           mergedActivePipelines = [...aggregated.activePipelines, ...preservedPipelines].sort(
             (a, b) => b.updatedAt - a.updatedAt
           )
+
+          const activeOrUpperKeys = new Set([
+            ...Array.from(lowerKeys),
+            ...preservedPipelines.map((p) => p.pipelineKey)
+          ])
+          const completedKeys = new Set(aggregated.completedPipelines.map((p) => p.pipelineKey))
+          const preservedCompleted = (currentSnapshot.completedPipelines ?? []).filter(
+            (p) =>
+              !succeededBotIds.has(p.currentBotId) &&
+              !completedKeys.has(p.pipelineKey) &&
+              !activeOrUpperKeys.has(p.pipelineKey) &&
+              (!p.taskKey || !upperTaskKeys.has(p.taskKey)) &&
+              nowMs - p.completedAt <= COMPLETED_RETENTION_MS
+          )
+          mergedCompletedPipelines = [...aggregated.completedPipelines, ...preservedCompleted]
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .slice(0, MAX_COMPLETED_PIPELINES)
         }
 
         const nextSnapshot: InboxSnapshot = {
           items: aggregated.items,
           activePipelines: mergedActivePipelines,
+          completedPipelines: mergedCompletedPipelines,
           lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
           pollError,
           partialWarnings,
@@ -1760,6 +1927,113 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
+  const getBotAvatars = async (input?: GetBotAvatarsInput): Promise<GetBotAvatarsResult> => {
+    const requestedIds =
+      Array.isArray(input?.botIds) && input.botIds.length > 0
+        ? new Set(
+            input.botIds
+              .map((id) => (typeof id === 'string' ? id.trim() : ''))
+              .filter(Boolean)
+          )
+        : null
+
+    let dirents: fs.Dirent[]
+    try {
+      dirents = await fs.readdir(botsRootDir, { withFileTypes: true })
+    } catch {
+      return { avatars: {} }
+    }
+
+    const botDirs = dirents.filter((d) => d.isDirectory())
+    const loaded = await mapWithConcurrency(botDirs, AVATAR_CONCURRENCY, async (dirent) => {
+      if (disposed || lifecycleController.signal.aborted) {
+        return null
+      }
+      const dirPath = path.join(botsRootDir, dirent.name)
+      const botJsonPath = path.join(dirPath, 'bot.json')
+      let botId = ''
+      try {
+        const rawJson = await fs.readFile(botJsonPath, 'utf8')
+        const parsed = JSON.parse(rawJson) as { id?: unknown }
+        botId = typeof parsed?.id === 'string' ? parsed.id.trim() : ''
+      } catch {
+        return null
+      }
+      if (!botId) {
+        return null
+      }
+      if (requestedIds && !requestedIds.has(botId)) {
+        return null
+      }
+
+      const avatarPath = path.join(dirPath, 'avatar.png')
+      let st: Awaited<ReturnType<typeof fs.stat>>
+      try {
+        st = await fs.stat(avatarPath)
+      } catch {
+        return null
+      }
+      if (!st.isFile() || st.size <= 0) {
+        return null
+      }
+
+      const cached = avatarMemoryCache.get(avatarPath)
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return { botId, dataUri: cached.dataUri }
+      }
+
+      let pngBytes: ReturnType<typeof Buffer.from> | null = null
+      if (st.size > AVATAR_THUMBNAIL_THRESHOLD_BYTES && avatarThumbnailer) {
+        const tmpFile = path.join(
+          os.tmpdir(),
+          `orca-ny-avatar-${process.pid}-${Date.now()}-${++avatarTempCounter}.png`
+        )
+        try {
+          await avatarThumbnailer(avatarPath, tmpFile)
+          const thumbBuf = await fs.readFile(tmpFile)
+          if (isValidPngBuffer(thumbBuf)) {
+            pngBytes = thumbBuf
+          }
+        } catch {
+          // Graceful fallback to original file below
+        } finally {
+          await fs.unlink(tmpFile).catch(() => {})
+        }
+      }
+
+      if (!pngBytes && st.size <= AVATAR_MAX_FALLBACK_BYTES) {
+        try {
+          const rawBuf = await fs.readFile(avatarPath)
+          if (isValidPngBuffer(rawBuf)) {
+            pngBytes = rawBuf
+          }
+        } catch {
+          return null
+        }
+      }
+
+      if (!pngBytes) {
+        return null
+      }
+
+      const dataUri = `data:image/png;base64,${pngBytes.toString('base64')}`
+      avatarMemoryCache.set(avatarPath, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        dataUri
+      })
+      return { botId, dataUri }
+    })
+
+    const avatars: Record<string, string> = {}
+    for (const item of loaded) {
+      if (item) {
+        avatars[item.botId] = item.dataUri
+      }
+    }
+    return { avatars }
+  }
+
   // Register panel RPC handlers.
   disposables.push(
     orca.panels.handle('inbox.getState', async () => {
@@ -1789,6 +2063,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   disposables.push(
     orca.panels.handle('inbox.focusWorker', async (input, context) => {
       return focusWorker(input, context.signal)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.getBotAvatars', async (input) => {
+      return getBotAvatars(input)
     })
   )
 

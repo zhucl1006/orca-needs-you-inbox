@@ -1,3 +1,6 @@
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
@@ -282,13 +285,13 @@ describe('worker & domain behavior', () => {
     const worker = await mountWorker(workerModule, { host })
     await flushAsync()
 
-    // Verify `--status needs-you,in-progress,waiting` CLI flag and paused bot inclusion
+    // Verify `--status needs-you,in-progress,waiting,done,canceled` CLI flag and paused bot inclusion
     assert.ok(
       calls.some(
         (c) =>
           c.args.includes('--bot') &&
           c.args.includes('bot-2') &&
-          c.args.includes('needs-you,in-progress,waiting')
+          c.args.includes('needs-you,in-progress,waiting,done,canceled')
       )
     )
 
@@ -2022,7 +2025,7 @@ describe('worker & domain behavior', () => {
         'pm-bot:R1:completed',
         'dev-bot:R1:completed',
         'qa-bot:R1:completed',
-        'dev-bot:R2:active'
+        'dev-bot:R2:working'
       ]
     )
     assert.equal(p12.relayChain[4].chatAvailable, false, 'closed qa chat marks chatAvailable=false')
@@ -2666,7 +2669,7 @@ describe('worker & domain behavior', () => {
         [
           'pm-bot:completed:false',
           'dev-bot:completed:false',
-          'qa-bot:active:true'
+          'qa-bot:waiting:true'
         ]
       )
       assert.deepEqual(
@@ -2719,7 +2722,7 @@ describe('worker & domain behavior', () => {
         [
           'pm-bot:completed:false',
           'dev-bot:completed:false',
-          'qa-bot:active:true'
+          'qa-bot:waiting:true'
         ]
       )
 
@@ -2793,14 +2796,14 @@ describe('worker & domain behavior', () => {
             }
           ]
         },
-        // Worktree B: structured session paneKey doesn't match PTY paneKey -> falls back to exact worktreeId; uses prompt fallback after === TASK ===
+        // Worktree B: structured session paneKey doesn't match PTY paneKey -> falls back to exact worktreeId; uses prompt fallback after === TASK === for summary and branch for taskKey
         {
           workspaceKind: 'git',
           worktreeId: 'id:repo::/wt/beta',
           hostId: 'local',
           bot: 'dev-bot',
           botHome: false,
-          branch: 'refs/heads/feat/beta',
+          branch: 'refs/heads/feat/PROJ-202-prompt-fallback',
           isArchived: false,
           agents: [
             {
@@ -3021,5 +3024,523 @@ describe('worker & domain behavior', () => {
     assert.equal(deduped.activePipelines[0].currentBotId, 'bot-qa')
     assert.equal(deduped.activePipelines[0].itemNumber, 802)
     assert.equal(deduped.activePipelines[0].updatedAt, 9_000)
+  })
+
+  test('REQ-13 (Bug 1, Bug 2, Bug 3 & Three-Zone Node Inspector): blocks body taskKey & cross-team bleed, captures working botHome signals, distinguishes static waiting vs true working, and rolls up orphan waiting items into completedPipelines', () => {
+    const nowMs = 1_700_100_000_000
+    const bots = [
+      { id: 'bot-lead', name: 'lead-bot', paused: false },
+      { id: 'bot-pm', name: 'pm-bot', paused: false },
+      { id: 'bot-dev', name: 'dev-bot', paused: false },
+      { id: 'bot-qa', name: 'qa-bot', paused: false },
+      { id: 'bot-ext', name: 'ext-bot', paused: false }
+    ]
+
+    // Bug 1a: orchestration message body mentions `[TEAMB-4289]` as an example while subject has no taskKey or has `[ORCA-REQ-13]`
+    const records = extractOrchestrationRecords(
+      [
+        {
+          id: 'm-body-example',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-req13',
+          to_handle: 'orca_session_id:chat-dev-req13',
+          subject: '拆解沙盒面板升级方案',
+          body: '请参考之前立项说明里的举例词（如 [TEAMB-4289]），严禁把正文举例当成本单 taskKey。',
+          payload: JSON.stringify({ botRequest: { from: 'pm-bot', for: 'your owner' } }),
+          sequence: 1,
+          created_at: '2026-12-14T10:00:00Z'
+        }
+      ],
+      bots,
+      new Map(),
+      nowMs
+    )
+    assert.equal(
+      records[0].taskKey,
+      null,
+      'Bug 1a: extractOrchestrationRecords must NOT extract [TEAMB-4289] from message.body'
+    )
+
+    // Bug 1b + Bug 2 + Bug 3 + AC-01/03/04/05/06 combined domain aggregation check:
+    const chatsByBotId = new Map([
+      [
+        'bot-lead',
+        [
+          {
+            id: 'chat-lead-home',
+            title: 'Home',
+            home: true,
+            closed: false,
+            lastAsked: '帮我评估一下 v0.3.0 架构方案',
+            lastSaid: '### 评估结论\n- 采用沙盒 HTML 面板\n- 保持最小权限不变',
+            lastActivityAt: nowMs - 10_000
+          }
+        ]
+      ],
+      [
+        'bot-pm',
+        [
+          {
+            id: 'chat-pm-home',
+            title: 'Home',
+            home: true,
+            closed: false
+          },
+          {
+            id: 'chat-pm-done-12',
+            title: '[ORCA-REQ-12] 立项归口',
+            home: false,
+            closed: true,
+            lastSaid: '已完成需求立项并派发 dev-bot。'
+          }
+        ]
+      ],
+      [
+        'bot-dev',
+        [
+          {
+            id: 'chat-dev-wait-static',
+            title: '[ORCA-REQ-20] 等待外部审批窗口',
+            home: false,
+            closed: false,
+            lastSaid: '代码已准备就绪，等待窗口开启。'
+          },
+          {
+            id: 'chat-dev-done-12',
+            title: '[ORCA-REQ-12] 实现修复',
+            home: false,
+            closed: true,
+            lastSaid: '已提交 PR #50 并转交 qa-bot。'
+          }
+        ]
+      ],
+      [
+        'bot-qa',
+        [
+          {
+            id: 'chat-qa-done-12',
+            title: '[ORCA-REQ-12] 终审通过',
+            home: false,
+            closed: true,
+            lastSaid: '### 验收通过\n全部 7 条 AC 均已核验通过。'
+          }
+        ]
+      ],
+      [
+        'bot-ext',
+        [
+          {
+            id: 'chat-ext-4289',
+            title: '[TEAMB-4289] 外部团队独立单据',
+            home: false,
+            closed: false
+          }
+        ]
+      ]
+    ])
+
+    const state = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        // 1) Item whose description mentions `[TEAMB-4289]` in body, with static `waiting` status and structured `wait: { text, at }`
+        {
+          bot: bots[2], // dev-bot
+          rawItem: makeRawItem({
+            uid: 'uid-static-wait',
+            number: 20,
+            status: 'waiting',
+            title: '跟进灰度窗口开启',
+            description: '## 背景说明\n注意不要像 [TEAMB-4289] 那样把 Markdown 源码截断成乱码。',
+            wait: { text: '等待运维开启灰度流量开关', at: nowMs - 30_000 },
+            chat: { id: 'chat-dev-wait-static', kind: 'chat', title: '[ORCA-REQ-20] 等待外部审批窗口' },
+            updatedAt: nowMs - 30_000
+          })
+        },
+        // 2) Upstream orphan `waiting` item on `[ORCA-REQ-12]` whose downstream `qa-bot` item is already `done`!
+        {
+          bot: bots[1], // pm-bot
+          rawItem: makeRawItem({
+            uid: 'uid-orphan-wait-12',
+            number: 120,
+            status: 'waiting',
+            title: '[ORCA-REQ-12] 等待研发与测试回传',
+            description: '这是上游忘记关闭的孤儿 waiting 单',
+            wait: null,
+            chat: { id: 'chat-pm-done-12', kind: 'chat', title: '[ORCA-REQ-12] 立项归口' },
+            updatedAt: nowMs - 500_000
+          })
+        },
+        // 3) Downstream `done` items on `[ORCA-REQ-12]`
+        {
+          bot: bots[2], // dev-bot
+          rawItem: makeRawItem({
+            uid: 'uid-dev-done-12',
+            number: 121,
+            status: 'done',
+            title: '[ORCA-REQ-12] 完成核心实现',
+            closeNote: '核心实现与单测已完成',
+            chat: { id: 'chat-dev-done-12', kind: 'chat', title: '[ORCA-REQ-12] 实现修复' },
+            updatedAt: nowMs - 300_000,
+            closedAt: nowMs - 300_000
+          })
+        },
+        {
+          bot: bots[3], // qa-bot
+          rawItem: makeRawItem({
+            uid: 'uid-qa-done-12',
+            number: 122,
+            status: 'done',
+            title: '[ORCA-REQ-12] 终审验收结案',
+            closeNote: 'QA 终审通过，准予合入。',
+            chat: { id: 'chat-qa-done-12', kind: 'chat', title: '[ORCA-REQ-12] 终审通过' },
+            updatedAt: nowMs - 120_000,
+            closedAt: nowMs - 120_000
+          })
+        }
+      ],
+      messages: [
+        // Cross-team upstream contamination attempt: chat-ext-4289 ([TEAMB-4289]) sent a taskless message to chat-dev-wait-static ([ORCA-REQ-20])
+        {
+          id: 'm-cross-team-bleed',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-ext-4289',
+          to_handle: 'orca_session_id:chat-dev-wait-static',
+          subject: '顺手同步一条参考信息',
+          body: '来自外部团队会话的消息',
+          payload: JSON.stringify({ botRequest: { from: 'ext-bot', for: 'your owner' } }),
+          sequence: 1,
+          created_at: '2026-12-14T09:00:00Z'
+        },
+        // Valid chain for ORCA-REQ-12: pm-bot -> dev-bot -> qa-bot
+        {
+          id: 'm-12-1',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-done-12',
+          to_handle: 'orca_session_id:chat-dev-done-12',
+          subject: '[ORCA-REQ-12] 派发研发实现',
+          body: '请按规格完成编码',
+          payload: JSON.stringify({ botRequest: { from: 'pm-bot', for: 'your owner' } }),
+          sequence: 2,
+          created_at: '2026-12-14T09:10:00Z'
+        },
+        {
+          id: 'm-12-2',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-dev-done-12',
+          to_handle: 'orca_session_id:chat-qa-done-12',
+          subject: '[ORCA-REQ-12] 提请 QA 验收',
+          body: 'PR 已就绪请验收',
+          payload: JSON.stringify({ botRequest: { from: 'dev-bot', for: 'your owner' } }),
+          sequence: 3,
+          created_at: '2026-12-14T09:30:00Z'
+        }
+      ],
+      worktrees: [
+        // Bug 2: Owner is actively chatting directly with `lead-bot` (`botHome === true`, `agent.state === 'working'`), with NO Bot Item and NO external worktree!
+        {
+          workspaceKind: 'folder-workspace',
+          worktreeId: 'folder:lead-bot-home',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: true,
+          isArchived: false,
+          lastActivityAt: nowMs - 10_000,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-chat-lead-home:1',
+              orcaSessionId: 'chat-lead-home',
+              state: 'working',
+              agentType: 'antigravity',
+              prompt: '帮我评估一下 v0.3.0 架构方案',
+              stateStartedAt: nowMs - 15_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId,
+      nowMs
+    })
+
+    // Verify Bug 2 fix (AC-04): `lead-bot` active botHome chat appears in `activePipelines` as `[你] ➔ [lead-bot (working)]` with 0 child WorkerPods!
+    const leadPipe = state.activePipelines.find((p) => p.currentBotId === 'bot-lead')
+    assert.ok(leadPipe, 'Bug 2: working botHome session must appear in activePipelines')
+    assert.equal(leadPipe.status, 'working')
+    assert.equal(leadPipe.workerPods.length, 0, 'botHome must NOT attach as a child WorkerPod')
+    assert.deepEqual(
+      leadPipe.relayChain.map((n) => `${n.displayName}:${n.visualState}`),
+      ['你:completed', 'lead-bot:working']
+    )
+    assert.match(leadPipe.relayChain[1].outputMarkdown ?? '', /采用沙盒 HTML 面板/)
+
+    // Verify Bug 1b + Bug 3a fix (AC-05 & AC-06):
+    // `ORCA-REQ-20` did NOT pick up `TEAMB-4289` from description AND truncated upstream `ext-bot` (`TEAMB-4289`),
+    // AND static `waiting` node has `visualState === 'waiting'` (NOT spinning) and `waitingNote` from `rawItem.wait.text` (NOT `description`)!
+    const waitPipe = state.activePipelines.find((p) => p.taskKey === 'ORCA-REQ-20')
+    assert.ok(waitPipe, 'ORCA-REQ-20 static waiting pipeline must exist')
+    assert.equal(waitPipe.waitingNote, '等待运维开启灰度流量开关')
+    assert.equal(
+      waitPipe.relayChain.some((n) => n.botId === 'bot-ext'),
+      false,
+      'Bug 1b: upstream chat with different taskKey [TEAMB-4289] must be strictly truncated'
+    )
+    const lastWaitNode = waitPipe.relayChain[waitPipe.relayChain.length - 1]
+    assert.equal(lastWaitNode.visualState, 'waiting', 'Bug 3a: static waiting must NOT have working/active spinner state')
+    assert.equal(lastWaitNode.waitingNote, '等待运维开启灰度流量开关')
+
+    // Verify Bug 3b fix (AC-01 & AC-05):
+    // `ORCA-REQ-12` orphan upstream `waiting` item (#120) is NOT in `activePipelines` — rolled up into `completedPipelines`!
+    assert.equal(
+      state.activePipelines.some((p) => p.taskKey === 'ORCA-REQ-12'),
+      false,
+      'Bug 3b: orphan waiting item on completed taskKey must NOT linger in activePipelines'
+    )
+    const completedList = (state as { completedPipelines?: Array<{ taskKey: string | null; currentBotId: string; relayChain: Array<{ displayName: string; visualState: string; outputMarkdown?: string | null }> }> }).completedPipelines ?? []
+    assert.equal(completedList.length, 1, 'AC-01: completedPipelines must include recent done chain')
+    assert.equal(completedList[0].taskKey, 'ORCA-REQ-12')
+    assert.equal(completedList[0].currentBotId, 'bot-qa')
+    assert.deepEqual(
+      completedList[0].relayChain.map((n) => `${n.displayName}:${n.visualState}`),
+      ['pm-bot:completed', 'dev-bot:completed', 'qa-bot:completed']
+    )
+    assert.match(completedList[0].relayChain[2].outputMarkdown ?? '', /全部 7 条 AC 均已核验通过/)
+
+    // Multi-round same-chatId guard: if a coordinator bot reuses the same non-home chatId across R1 -> R2 while working,
+    // ONLY the latest round (R2) may light up as `working`; R1 must stay `completed`!
+    const multiRoundChain = buildRelayChain({
+      currentBot: { id: 'bot-lead', name: 'lead-bot' },
+      currentChatId: 'chat-lead-shared',
+      isWaitingOwner: false,
+      isTailWorking: true,
+      updatedAt: nowMs,
+      events: [
+        {
+          id: 'mr-1',
+          type: 'handoff',
+          sequence: 1,
+          timestamp: nowMs - 200_000,
+          threadId: null,
+          taskKey: 'ORCA-REQ-99',
+          fromChatId: 'chat-lead-shared',
+          toChatId: 'chat-dev-99',
+          fromActor: { roleKind: 'bot', botId: 'bot-lead', displayName: 'lead-bot', chatId: 'chat-lead-shared' },
+          toActor: { roleKind: 'bot', botId: 'bot-dev', displayName: 'dev-bot', chatId: 'chat-dev-99' },
+          subject: '派发实现',
+          bodyMarkdown: '请实现',
+          summary: '请实现',
+          links: []
+        },
+        {
+          id: 'mr-2',
+          type: 'handoff',
+          sequence: 2,
+          timestamp: nowMs - 100_000,
+          threadId: null,
+          taskKey: 'ORCA-REQ-99',
+          fromChatId: 'chat-dev-99',
+          toChatId: 'chat-lead-shared',
+          fromActor: { roleKind: 'bot', botId: 'bot-dev', displayName: 'dev-bot', chatId: 'chat-dev-99' },
+          toActor: { roleKind: 'bot', botId: 'bot-lead', displayName: 'lead-bot', chatId: 'chat-lead-shared' },
+          subject: '回传结果',
+          bodyMarkdown: '已完成',
+          summary: '已完成',
+          links: []
+        }
+      ],
+      titleCandidates: [],
+      botsByNameLower: new Map(),
+      openChatIdsByBotId: new Map(),
+      fetchedChatsBotIds: new Set(),
+      workingChatIds: new Set(['chat-lead-shared'])
+    })
+    assert.deepEqual(
+      multiRoundChain.map((n) => `${n.displayName}:R${n.round}:${n.visualState}`),
+      ['lead-bot:R1:completed', 'dev-bot:R1:completed', 'lead-bot:R2:working']
+    )
+  })
+
+  test('REQ-13 (Worker Avatars RPC & Three-Zone Poll): caches avatars by mtimeMs, supports botIds filter & missing avatar fallback, never puts Base64 into snapshot/storage, and polls three zones end-to-end', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-inbox-avatars-test-'))
+    // Minimal valid 1x1 PNG bytes (67 bytes)
+    const png1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    )
+    const png2 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    )
+
+    try {
+      const devDir = path.join(tmpDir, 'developer')
+      const qaDir = path.join(tmpDir, 'qa')
+      const noAvatarDir = path.join(tmpDir, 'pm-without-avatar')
+      await fs.mkdir(devDir, { recursive: true })
+      await fs.mkdir(qaDir, { recursive: true })
+      await fs.mkdir(noAvatarDir, { recursive: true })
+
+      await fs.writeFile(path.join(devDir, 'bot.json'), JSON.stringify({ id: 'bot-dev', name: 'dev-bot' }))
+      await fs.writeFile(path.join(devDir, 'avatar.png'), png1)
+      await fs.writeFile(path.join(qaDir, 'bot.json'), JSON.stringify({ id: 'bot-qa', name: 'qa-bot' }))
+      await fs.writeFile(path.join(qaDir, 'avatar.png'), png1)
+      await fs.writeFile(path.join(noAvatarDir, 'bot.json'), JSON.stringify({ id: 'bot-pm', name: 'pm-bot' }))
+
+      const nowMs = 1_700_200_000_000
+      const { runner, calls } = createFakeRunner((args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({
+            bots: [
+              { id: 'bot-dev', name: 'dev-bot', paused: false },
+              { id: 'bot-qa', name: 'qa-bot', paused: false },
+              { id: 'bot-pm', name: 'pm-bot', paused: false },
+              { id: 'bot-idle', name: 'idle-bot', paused: false }
+            ]
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({ messages: [] })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({
+            worktrees: [
+              {
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:pm-home',
+                hostId: 'local',
+                bot: 'pm-bot',
+                botHome: true,
+                isArchived: false,
+                agents: [
+                  {
+                    paneKey: 'structured-agent-session-chat-pm-live:1',
+                    orcaSessionId: 'chat-pm-live',
+                    state: 'working',
+                    agentType: 'antigravity',
+                    prompt: '规划下一轮迭代切片',
+                    stateStartedAt: nowMs - 5_000
+                  }
+                ]
+              }
+            ]
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          const botId = args[args.indexOf('--bot') + 1]
+          if (botId === 'bot-qa') {
+            return okJson({
+              items: [
+                makeRawItem({
+                  uid: 'uid-done-recent',
+                  number: 501,
+                  status: 'done',
+                  title: '[ORCA-REQ-11] 完成发布归档',
+                  closeNote: '已自动打标发布 v0.2.0',
+                  chat: { id: 'chat-qa-501', kind: 'chat', title: '[ORCA-REQ-11] 完成发布归档' },
+                  updatedAt: nowMs - 60_000,
+                  closedAt: nowMs - 60_000
+                })
+              ],
+              nextCursor: null
+            })
+          }
+          return okJson({ items: [], nextCursor: null })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          const botId = args[args.indexOf('--bot') + 1]
+          if (botId === 'bot-pm') {
+            return okJson({
+              chats: [
+                {
+                  id: 'chat-pm-live',
+                  title: 'Home',
+                  home: true,
+                  closed: false,
+                  lastAsked: '规划下一轮迭代切片',
+                  lastSaid: '正在梳理优先级清单...'
+                }
+              ]
+            })
+          }
+          if (botId === 'bot-qa') {
+            return okJson({
+              chats: [
+                {
+                  id: 'chat-qa-501',
+                  title: '[ORCA-REQ-11] 完成发布归档',
+                  home: false,
+                  closed: true,
+                  lastSaid: '### 归档完成\nTag 与 Release 均已验证。'
+                }
+              ]
+            })
+          }
+          return okJson({ chats: [] })
+        }
+        throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        now: () => nowMs,
+        botsRootDir: tmpDir
+      } as Parameters<typeof workerModule.setWorkerTestDeps>[0])
+
+      const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await flushAsync()
+
+        const state = await worker.request('inbox.getState')
+        assert.equal(state.items.length, 0)
+        assert.equal(state.activePipelines.length, 1, 'working botHome pm-bot must appear in activePipelines')
+        assert.equal(state.activePipelines[0].currentBotId, 'bot-pm')
+        assert.equal(state.completedPipelines?.length, 1, 'recent done item must appear in completedPipelines')
+        assert.equal(state.completedPipelines?.[0].taskKey, 'ORCA-REQ-11')
+
+        // Idle bot must still have 0 `bot chats` calls
+        assert.equal(
+          calls.some((c) => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args.includes('bot-idle')),
+          false,
+          'pure idle bot must not have bot chats polled'
+        )
+
+        // Filter by botIds
+        const filtered = await worker.request('inbox.getBotAvatars', { botIds: ['bot-dev', 'bot-pm'] })
+        assert.deepEqual(Object.keys(filtered.avatars), ['bot-dev'])
+        assert.equal(filtered.avatars['bot-dev'], `data:image/png;base64,${png1.toString('base64')}`)
+
+        // Full fetch
+        const allAvatars = await worker.request('inbox.getBotAvatars', {})
+        assert.deepEqual(Object.keys(allAvatars.avatars).sort(), ['bot-dev', 'bot-qa'])
+
+        // Modify avatar.png with a newer mtime -> cache invalidates and returns updated PNG
+        await fs.writeFile(path.join(devDir, 'avatar.png'), png2)
+        const futureTime = new Date(Date.now() + 10_000)
+        await fs.utimes(path.join(devDir, 'avatar.png'), futureTime, futureTime)
+
+        const refreshedAvatars = await worker.request('inbox.getBotAvatars', { botIds: ['bot-dev'] })
+        assert.equal(
+          refreshedAvatars.avatars['bot-dev'],
+          `data:image/png;base64,${png2.toString('base64')}`,
+          'changed mtimeMs must invalidate memory cache and return new avatar'
+        )
+
+        // Hard red line: neither InboxSnapshot broadcasts nor STORAGE_KEY_CACHED may ever contain Base64 avatar data!
+        const cachedRaw = JSON.stringify(host.data().storage[STORAGE_KEY_CACHED] ?? null)
+        assert.equal(cachedRaw.includes('data:image/'), false, 'STORAGE_KEY_CACHED must never contain Base64 avatars')
+        for (const post of worker.posts) {
+          assert.equal(
+            JSON.stringify(post.payload ?? null).includes('data:image/'),
+            false,
+            'inbox.updated broadcasts must never contain Base64 avatars'
+          )
+        }
+      } finally {
+        await worker.deactivate()
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })
