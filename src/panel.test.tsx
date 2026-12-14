@@ -40,8 +40,10 @@ function makeItem(overrides: Partial<InboxItem> = {}): InboxItem {
 function makeSnapshot(overrides: Partial<InboxSnapshot> = {}): InboxSnapshot {
   return {
     items: [],
+    activePipelines: [],
     lastSyncedAt: 1_700_000_000_000,
     pollError: null,
+    partialWarnings: [],
     pollIntervalSeconds: 15,
     notificationsEnabled: true,
     ...overrides
@@ -161,9 +163,9 @@ describe('panel UI states & interactions', () => {
 
     const view = await mount(panel, { host })
 
-    // Headings order: Panel title, Newer item, Older item
+    // Headings order: Upper zone heading, Newer item, Older item
     const headings = view.findAll({ type: 'Heading' }).map((h) => h.text)
-    assert.deepEqual(headings, ['Needs You Inbox', 'Newer item', 'Older item'])
+    assert.deepEqual(headings, ['🟠 待你拍板 (2)', 'Newer item', 'Older item'])
 
     // Long context (>320 chars) collapsed by default
     const collapsible = view.find({ type: 'Collapsible' })
@@ -612,6 +614,15 @@ describe('panel UI states & interactions', () => {
             stderr: ''
           }
         }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }), stderr: '' }
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }), stderr: '' }
+        }
+        if (args[0] === 'bot' && args[1] === 'chats' && args[2] === '--bot') {
+          return { stdout: JSON.stringify({ ok: true, result: { chats: [] } }), stderr: '' }
+        }
         throw new Error(`Unexpected CLI call: ${args.join(' ')}`)
       }
     }
@@ -630,7 +641,8 @@ describe('panel UI states & interactions', () => {
           'inbox.getState': () => worker.request('inbox.getState'),
           'inbox.refresh': () => worker.request('inbox.refresh'),
           'inbox.submitReply': (input) => worker.request('inbox.submitReply', input),
-          'inbox.openChat': (input) => worker.request('inbox.openChat', input)
+          'inbox.openChat': (input) => worker.request('inbox.openChat', input),
+          'inbox.focusWorker': (input) => worker.request('inbox.focusWorker', input)
         }
       })
       const view = await mount(panel, { host: panelHost })
@@ -663,5 +675,247 @@ describe('panel UI states & interactions', () => {
       await worker.deactivate()
       workerModule.setWorkerTestDeps(undefined)
     }
+  })
+
+  test('AC-01 & AC-02 & AC-03 & AC-05 & AC-06 & AC-07 (panel): renders dual-zone telemetry, wrapped relay chain, R2 rework, worker pod focus, hop records & partial degradation', async () => {
+    const openedChats: Array<{ botId: string; chatId: string }> = []
+    const focusedWorkers: Array<unknown> = []
+
+    const dualSnap = makeSnapshot({
+      items: [
+        makeItem({
+          uid: 'u-upper-1',
+          number: 42,
+          taskKey: 'PROJ-42',
+          title: '[PROJ-42] 确认生产发布窗口',
+          relayChain: [
+            {
+              nodeId: 'origin:0',
+              roleKind: 'owner',
+              botId: null,
+              displayName: '你',
+              visualState: 'completed',
+              round: 1,
+              chatId: null,
+              chatAvailable: false,
+              handedOffAt: 1_700_000_000_000,
+              handoffSummary: '发起需求',
+              links: []
+            },
+            {
+              nodeId: 'bot-issue:1',
+              roleKind: 'bot',
+              botId: 'bot-issue',
+              displayName: 'issue-bot',
+              visualState: 'completed',
+              round: 1,
+              chatId: 'chat-issue-1',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_010_000,
+              handoffSummary: '整理需求转 pm-bot',
+              links: []
+            },
+            {
+              nodeId: 'bot-pm:2',
+              roleKind: 'bot',
+              botId: 'bot-pm',
+              displayName: 'pm-bot',
+              visualState: 'completed',
+              round: 1,
+              chatId: 'chat-pm-1',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_020_000,
+              handoffSummary: '拆解派发 dev-bot',
+              links: []
+            },
+            {
+              nodeId: 'bot-dev:3',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'completed',
+              round: 1,
+              chatId: 'chat-dev-1',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_030_000,
+              handoffSummary: '完成开发交 qa-bot',
+              links: [{ label: 'PR #42', url: 'https://github.com/example/repo/pull/42', kind: 'pr' }]
+            },
+            {
+              nodeId: 'bot-qa:4',
+              roleKind: 'bot',
+              botId: 'bot-qa',
+              displayName: 'qa-bot',
+              visualState: 'active',
+              round: 1,
+              chatId: 'chat-qa-1',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_040_000,
+              handoffSummary: '回归通过等待拍板',
+              links: [{ label: 'BadLink', url: 'javascript:alert(1)', kind: 'url' }]
+            },
+            {
+              nodeId: 'wait:5',
+              roleKind: 'owner',
+              botId: null,
+              displayName: '等你拍板',
+              visualState: 'waiting_owner',
+              round: 1,
+              chatId: null,
+              chatAvailable: false,
+              handedOffAt: 1_700_000_040_000,
+              handoffSummary: null,
+              links: []
+            }
+          ]
+        })
+      ],
+      activePipelines: [
+        {
+          pipelineKey: 'task:PROJ-88',
+          taskKey: 'PROJ-88',
+          title: '修复并发幂等锁',
+          status: 'worker_running',
+          currentBotId: 'bot-dev',
+          currentBotName: 'dev-bot',
+          currentChatId: 'chat-dev-88',
+          itemNumber: 88,
+          relayChain: [
+            {
+              nodeId: 'bot-dev:0',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'completed',
+              round: 1,
+              chatId: 'chat-dev-88',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_010_000,
+              handoffSummary: '初次提交',
+              links: []
+            },
+            {
+              nodeId: 'bot-qa:1',
+              roleKind: 'bot',
+              botId: 'bot-qa',
+              displayName: 'qa-bot',
+              visualState: 'completed',
+              round: 1,
+              chatId: 'chat-qa-88',
+              chatAvailable: false,
+              handedOffAt: 1_700_000_020_000,
+              handoffSummary: '发现竞态打回返修',
+              links: []
+            },
+            {
+              nodeId: 'bot-dev:2',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'active',
+              round: 2,
+              chatId: 'chat-dev-88',
+              chatAvailable: true,
+              handedOffAt: 1_700_000_050_000,
+              handoffSummary: '返修并发锁逻辑',
+              links: []
+            }
+          ],
+          workerPods: [
+            {
+              podId: 'term_88',
+              status: 'running',
+              agentName: 'codex',
+              branch: 'fix/proj-88',
+              taskSummary: '正在修复并发竞态并补充回归测试',
+              startedAt: 1_700_000_045_000,
+              terminalHandle: 'term_88',
+              worktreeId: 'id:repo::/wt/88',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ],
+          waitingNote: null,
+          externalLinks: [],
+          updatedAt: 1_700_000_050_000
+        }
+      ],
+      partialWarnings: ['worktree ps 超时，部分工作区指标已降级']
+    })
+
+    const host = mockHost({
+      requests: {
+        'inbox.getState': () => dualSnap,
+        'inbox.openChat': (input) => {
+          if (input.chatId === 'chat-qa-88') {
+            throw hostError('unavailable', '原具体子会话已失效或不可用，未自动切换至默认会话，请检查该 Bot 会话列表。')
+          }
+          openedChats.push(input)
+          return { ok: true }
+        },
+        'inbox.focusWorker': (input) => {
+          focusedWorkers.push(input)
+          return { ok: true, method: 'terminal' }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // AC-01: no Tabs, no Switch (idle toggle), single-line telemetry counters
+    assert.equal(view.find({ type: 'Tabs' }), null)
+    assert.equal(view.find({ type: 'Switch' }), null)
+    assert.equal(view.find({ type: 'Tree' }), null)
+    const badges = view.findAll({ type: 'Badge' }).map((b) => b.text)
+    assert.ok(badges.some((t) => /1 待拍板/.test(t)))
+    assert.ok(badges.some((t) => /1 链路运行/.test(t)))
+    assert.ok(badges.some((t) => /等你拍板/.test(t)))
+
+    const headings = view.findAll({ type: 'Heading' }).map((h) => h.text)
+    assert.ok(headings.includes('🟠 待你拍板 (1)'))
+    assert.ok(headings.includes('🔵 正在执行 (1)'))
+
+    // AC-02 & AC-03: wrap Row, no +N folding, R2 rework badge visible
+    const wrapRows = view.findAll({ type: 'Row' }).filter((r) => r.props.wrap === true)
+    assert.ok(wrapRows.length >= 2)
+    assert.ok(view.find({ text: 'dev-bot R2' }))
+    assert.equal(view.find({ text: /\+\d+\s*站/ }), null)
+
+    // AC-07: partial warning Callout shown without clearing cards
+    const warnCallout = view.findAll({ type: 'Callout' }).find((c) => c.props.title === '局部数据源降级')
+    assert.ok(warnCallout)
+    assert.equal(view.findAll({ type: 'Card' }).length, 2)
+
+    // AC-05: click Bot capsule opens specific chatId; unavailable chat shows warning notice without fallback
+    await view.press({ text: 'issue-bot' })
+    assert.deepEqual(openedChats, [{ botId: 'bot-issue', chatId: 'chat-issue-1' }])
+
+    // Click qa-bot in lower card (whose chatId is chat-qa-88) -> shows warning callout
+    const qaButtons = view.findAll({ type: 'Button', text: 'qa-bot' })
+    await view.press(qaButtons[qaButtons.length - 1])
+    assert.ok(view.findAll({ type: 'Callout' }).some((c) => /未自动切换至默认会话/.test(c.text)))
+
+    // AC-05: click Worker focus button -> calls inbox.focusWorker
+    await view.press({ text: '聚焦' })
+    assert.equal(focusedWorkers.length, 1)
+
+    // AC-05: hop records & URL sanitization (javascript: link filtered)
+    assert.equal(view.find({ text: 'BadLink' }), null)
+    const hopCollapsibles = view
+      .findAll({ type: 'Collapsible' })
+      .filter((c) => typeof c.props.title === 'string' && c.props.title.startsWith('展开每棒记录'))
+    assert.equal(hopCollapsibles.length, 2)
+
+    // AC-06: when items=0 and activePipelines=1, EmptyState must NOT render
+    await view.post('inbox.updated', makeSnapshot({ items: [], activePipelines: dualSnap.activePipelines }))
+    assert.equal(view.find({ type: 'EmptyState' }), null)
+
+    // AC-06: when 0+0, EmptyState renders 全员待命
+    await view.post('inbox.updated', makeSnapshot({ items: [], activePipelines: [] }))
+    const empty = view.find({ type: 'EmptyState' })
+    assert.ok(empty)
+    assert.equal(empty.props.title, '全员待命')
+
+    await view.unmount()
   })
 })

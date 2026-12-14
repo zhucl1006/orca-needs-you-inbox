@@ -5,13 +5,15 @@ const NOW = 1_700_000_000_000
 
 const emptySnapshot: InboxSnapshot = {
   items: [],
+  activePipelines: [],
   lastSyncedAt: NOW,
   pollError: null,
+  partialWarnings: [],
   pollIntervalSeconds: 15,
   notificationsEnabled: true
 }
 
-const pendingSnapshot: InboxSnapshot = {
+const dualZoneSnapshot: InboxSnapshot = {
   items: [
     {
       uid: 'item-demo-1',
@@ -19,6 +21,7 @@ const pendingSnapshot: InboxSnapshot = {
       botId: 'bot-release',
       botName: 'release-bot',
       chatId: '00000000-0000-4000-8000-000000000101',
+      taskKey: 'PROJ-101',
       title: '确认发布 Staging 环境构建包',
       context: 'CI 已通过全部单元测试与类型检查，等待 Owner 确认目标环境。',
       questions: [
@@ -35,50 +38,181 @@ const pendingSnapshot: InboxSnapshot = {
       externalLinks: [
         { label: 'PR #42', url: 'https://github.com/example/demo-repo/pull/42', kind: 'pr' }
       ],
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 900_000,
+          handoffSummary: '发起 Staging 发布需求',
+          links: []
+        },
+        {
+          nodeId: 'bot-pm:1',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: 'pm-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000201',
+          chatAvailable: true,
+          handedOffAt: NOW - 600_000,
+          handoffSummary: '拆解发布清单并转交 dev-bot',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:2',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000202',
+          chatAvailable: true,
+          handedOffAt: NOW - 300_000,
+          handoffSummary: '完成构建与校验，转交 release-bot',
+          links: [{ label: 'PR #42', url: 'https://github.com/example/demo-repo/pull/42', kind: 'pr' }]
+        },
+        {
+          nodeId: 'bot-release:3',
+          roleKind: 'bot',
+          botId: 'bot-release',
+          displayName: 'release-bot',
+          visualState: 'active',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000101',
+          chatAvailable: true,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '已就绪 Staging 发布，等待你拍板',
+          links: []
+        },
+        {
+          nodeId: 'wait:4',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '等你拍板',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: null,
+          links: []
+        }
+      ],
       version: 2,
       askEventId: 'e12',
       askedAt: NOW - 120_000,
       updatedAt: NOW - 120_000,
       staleReplyWarning: null
-    },
+    }
+  ],
+  activePipelines: [
     {
-      uid: 'item-demo-2',
-      number: 102,
-      botId: 'bot-qa',
-      botName: 'qa-bot',
-      chatId: '00000000-0000-4000-8000-000000000102',
-      title: '确认回归测试覆盖范围',
-      context:
-        '本次改动涉及插件设置热更新、状态栏计数刷新与桌面通知去重。'.repeat(8),
-      questions: [
+      pipelineKey: 'task:PROJ-88',
+      taskKey: 'PROJ-88',
+      title: '修复并发回调幂等索引并补充回归测试',
+      status: 'worker_running',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: '00000000-0000-4000-8000-000000000301',
+      itemNumber: 88,
+      relayChain: [
         {
-          prompt: '勾选本轮需额外执行的安全门禁',
-          multi: true,
-          recommended: 0,
-          options: [
-            { label: '脱敏扫描', detail: '检查代码与文档中是否存在敏感信息' },
-            { label: '离线单测', detail: '验证无外网依赖下的确定性测试' }
-          ]
+          nodeId: 'bot-pm:0',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: 'pm-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000300',
+          chatAvailable: true,
+          handedOffAt: NOW - 720_000,
+          handoffSummary: '派发并发竞态修复任务',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000301',
+          chatAvailable: true,
+          handedOffAt: NOW - 480_000,
+          handoffSummary: '提交初次修复并转交 qa-bot',
+          links: [{ label: 'Issue #88', url: 'https://github.com/example/demo-repo/issues/88', kind: 'issue' }]
+        },
+        {
+          nodeId: 'bot-qa:2',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: '00000000-0000-4000-8000-000000000302',
+          chatAvailable: true,
+          handedOffAt: NOW - 240_000,
+          handoffSummary: '边界压测发现竞态问题，打回 dev-bot 返修',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:3',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'active',
+          round: 2,
+          chatId: '00000000-0000-4000-8000-000000000301',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '正在返修唯一索引与重试测试',
+          links: []
         }
       ],
-      externalLinks: [],
-      version: 1,
-      askEventId: 'e5',
-      askedAt: NOW - 300_000,
-      updatedAt: NOW - 300_000,
-      staleReplyWarning: null
+      workerPods: [
+        {
+          podId: 'term_demo_88',
+          status: 'running',
+          agentName: 'codex',
+          branch: 'fix/proj-88',
+          taskSummary: '正在补齐唯一索引迁移脚本与并发回归测试',
+          startedAt: NOW - 180_000,
+          terminalHandle: 'term_demo_88',
+          worktreeId: 'id:demo-repo::/worktrees/proj-88',
+          workspaceKind: 'worktree',
+          hostId: 'local'
+        }
+      ],
+      waitingNote: null,
+      externalLinks: [
+        { label: 'Issue #88', url: 'https://github.com/example/demo-repo/issues/88', kind: 'issue' }
+      ],
+      updatedAt: NOW - 60_000
     }
   ],
   lastSyncedAt: NOW,
   pollError: null,
+  partialWarnings: [],
   pollIntervalSeconds: 15,
   notificationsEnabled: true
 }
 
-const pollErrorSnapshot: InboxSnapshot = {
-  items: [pendingSnapshot.items[0]],
+const partialDegradedSnapshot: InboxSnapshot = {
+  items: dualZoneSnapshot.items,
+  activePipelines: dualZoneSnapshot.activePipelines.map((pipe) => ({
+    ...pipe,
+    workerPods: []
+  })),
   lastSyncedAt: NOW - 30_000,
-  pollError: '部分 Bot 轮询失败：qa-bot: 调用 orca CLI 超时或已取消。',
+  pollError: null,
+  partialWarnings: ['worktree ps 获取失败，已隐藏 Worker 执行舱与本地工作区状态。'],
   pollIntervalSeconds: 15,
   notificationsEnabled: true
 }
@@ -89,14 +223,14 @@ export default defineCheck({
       [STORAGE_KEY_CACHED]: emptySnapshot
     }
   },
-  pending: {
+  dualZone: {
     storage: {
-      [STORAGE_KEY_CACHED]: pendingSnapshot
+      [STORAGE_KEY_CACHED]: dualZoneSnapshot
     }
   },
-  pollError: {
+  partialDegraded: {
     storage: {
-      [STORAGE_KEY_CACHED]: pollErrorSnapshot
+      [STORAGE_KEY_CACHED]: partialDegradedSnapshot
     }
   }
 })

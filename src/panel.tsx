@@ -1,14 +1,16 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
-  Collapsible,
   Checkbox,
+  Collapsible,
   EmptyState,
   Heading,
   IconButton,
+  Link,
   Markdown,
   plugin,
   read,
@@ -26,7 +28,15 @@ import {
   type PanelContext
 } from 'orca'
 import { sanitizeExternalUrl, sortInboxItems } from './domain.ts'
-import type { InboxItem, InboxQuestion, InboxSnapshot, SubmitAnswer } from './protocol.ts'
+import type {
+  ActivePipelineItem,
+  InboxItem,
+  InboxQuestion,
+  InboxSnapshot,
+  RelayNode,
+  SubmitAnswer,
+  WorkerPod
+} from './protocol.ts'
 
 type PanelError = {
   code: string
@@ -304,18 +314,29 @@ async function handleOpenExternal(rawUrl: string): Promise<void> {
   }
 }
 
-async function handleOpenChat(item: InboxItem): Promise<void> {
+async function handleOpenChatTarget(botId: string, chatId: string): Promise<void> {
   set(actionNotice, null)
   try {
-    await plugin.request('inbox.openChat', {
-      botId: item.botId,
-      chatId: item.chatId
+    await plugin.request('inbox.openChat', { botId, chatId })
+  } catch (err) {
+    set(actionNotice, { tone: 'warning', message: toPanelError(err).message })
+  }
+}
+
+async function handleOpenChat(item: InboxItem): Promise<void> {
+  await handleOpenChatTarget(item.botId, item.chatId)
+}
+
+async function handleFocusWorker(pod: WorkerPod): Promise<void> {
+  set(actionNotice, null)
+  try {
+    await plugin.request('inbox.focusWorker', {
+      terminalHandle: pod.terminalHandle,
+      worktreeId: pod.worktreeId,
+      workspaceKind: pod.workspaceKind
     })
   } catch (err) {
-    update(submitErrorsByUid, (prev) => ({
-      ...prev,
-      [item.uid]: toPanelError(err).message
-    }))
+    set(actionNotice, { tone: 'warning', message: toPanelError(err).message })
   }
 }
 
@@ -347,6 +368,177 @@ export function setup(ctx: PanelContext): void {
       }
       set(loadError, toPanelError(err))
     })
+}
+
+function renderRelayChain(chain: readonly RelayNode[], keyPrefix: string) {
+  if (chain.length === 0) {
+    return null
+  }
+  return (
+    <Row gap="xs" align="center" wrap>
+      {chain.flatMap((node, idx) => {
+        const nodes = []
+        if (idx > 0) {
+          nodes.push(
+            <Text key={`${keyPrefix}-arrow-${idx}`} muted size="xs">
+              ➔
+            </Text>
+          )
+        }
+        const label = node.round > 1 ? `${node.displayName} R${node.round}` : node.displayName
+        if (node.visualState === 'waiting_owner') {
+          nodes.push(
+            <Badge key={`${keyPrefix}-${node.nodeId}`} tone="warning">
+              {`🟠 🫵 ${node.displayName}`}
+            </Badge>
+          )
+        } else if (node.roleKind === 'owner') {
+          nodes.push(
+            <Badge key={`${keyPrefix}-${node.nodeId}`} tone="neutral">
+              {node.displayName}
+            </Badge>
+          )
+        } else if (node.visualState === 'active') {
+          nodes.push(
+            <Box
+              key={`${keyPrefix}-${node.nodeId}`}
+              direction="row"
+              align="center"
+              gap="xs"
+              border="accent"
+              radius="full"
+              background="accent"
+              paddingX="xs"
+            >
+              <Spinner label="执行中" labelHidden />
+              <Button
+                variant="ghost"
+                tone="accent"
+                size="xs"
+                tooltip="点击打开该棒具体会话"
+                onPress={() => void handleOpenChatTarget(node.botId ?? '', node.chatId ?? '')}
+              >
+                {label}
+              </Button>
+            </Box>
+          )
+        } else {
+          nodes.push(
+            <Button
+              key={`${keyPrefix}-${node.nodeId}`}
+              variant="ghost"
+              tone="neutral"
+              size="xs"
+              icon="check"
+              tooltip="点击打开该棒具体会话"
+              onPress={() => void handleOpenChatTarget(node.botId ?? '', node.chatId ?? '')}
+            >
+              {label}
+            </Button>
+          )
+        }
+        return nodes
+      })}
+    </Row>
+  )
+}
+
+function renderWorkerPods(pods: readonly WorkerPod[]) {
+  if (pods.length === 0) {
+    return null
+  }
+  return (
+    <Stack gap="xs">
+      {pods.map((pod) => (
+        <Box
+          key={pod.podId}
+          border="accent"
+          radius="md"
+          background="muted"
+          padding="sm"
+          gap="xs"
+        >
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Row gap="xs" align="center">
+              <Spinner label="Worker 运行中" labelHidden />
+              <Text size="xs" weight="semibold">
+                {`Worker · ${pod.agentName}`}
+              </Text>
+              {pod.branch ? <Badge tone="neutral">{pod.branch}</Badge> : null}
+            </Row>
+            <Row gap="xs" align="center">
+              <RelativeTime at={pod.startedAt} format="duration" muted />
+              <Button
+                variant="outline"
+                tone="accent"
+                size="xs"
+                icon="terminal"
+                onPress={() => void handleFocusWorker(pod)}
+              >
+                聚焦
+              </Button>
+            </Row>
+          </Row>
+          <Text size="xs" muted truncate>
+            {pod.taskSummary}
+          </Text>
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
+function renderHopRecords(keyPrefix: string, chain: readonly RelayNode[]) {
+  const hops = chain.filter((node) => node.visualState !== 'waiting_owner')
+  if (hops.length === 0) {
+    return null
+  }
+  return (
+    <Collapsible title={`展开每棒记录 (${hops.length} 棒)`} defaultOpen={false}>
+      <Stack gap="xs">
+        {hops.map((hop, idx) => {
+          const safeHopLinks = hop.links.filter((link) => sanitizeExternalUrl(link.url) !== null)
+          return (
+            <Box
+              key={`${keyPrefix}-hop-${hop.nodeId}`}
+              background="muted"
+              radius="sm"
+              padding="xs"
+              gap="xs"
+            >
+              <Row justify="between" align="center" gap="xs">
+                <Text size="xs" weight="medium">
+                  {`#${idx + 1} ${hop.displayName}${hop.round > 1 ? ` (R${hop.round})` : ''}`}
+                </Text>
+                {hop.handedOffAt ? (
+                  <RelativeTime at={hop.handedOffAt} format="short" muted />
+                ) : (
+                  <Text size="xs" muted>
+                    --
+                  </Text>
+                )}
+              </Row>
+              <Text size="xs" muted>
+                {hop.handoffSummary || '无交接摘要'}
+              </Text>
+              {safeHopLinks.length > 0 ? (
+                <Row gap="xs" wrap>
+                  {safeHopLinks.map((link) => (
+                    <Link
+                      key={`${keyPrefix}-hop-${hop.nodeId}-${link.url}`}
+                      onPress={() => void handleOpenExternal(link.url)}
+                    >
+                      {link.label}
+                    </Link>
+                  ))}
+                </Row>
+              ) : null}
+            </Box>
+          )
+        })}
+      </Stack>
+    </Collapsible>
+  )
 }
 
 function renderSingleQuestionQuickOptions(
@@ -473,12 +665,18 @@ function renderCard(
   const safeLinks = item.externalLinks.filter((link) => sanitizeExternalUrl(link.url) !== null)
   const hasSelection = hasAnySelectedOption(item, selections)
   const isSingleQuickSelect = item.questions.length === 1 && !item.questions[0].multi
+  const chain = item.relayChain ?? []
+  const pods = item.workerPods ?? []
 
   return (
     <Card key={item.uid}>
       <Stack gap="sm">
+        {renderRelayChain(chain, item.uid)}
+        {renderWorkerPods(pods)}
+
         <Row justify="between" align="center" wrap>
           <Row gap="xs" align="center">
+            {item.taskKey ? <Badge tone="neutral">{item.taskKey}</Badge> : null}
             <Badge tone="accent">{item.botName}</Badge>
             <Text size="xs" muted>
               #{item.number}
@@ -569,8 +767,87 @@ function renderCard(
             {submitError}
           </Callout>
         ) : null}
+
+        {renderHopRecords(item.uid, chain)}
       </Stack>
     </Card>
+  )
+}
+
+function renderActivePipelineCard(pipe: ActivePipelineItem) {
+  const safeLinks = pipe.externalLinks.filter((link) => sanitizeExternalUrl(link.url) !== null)
+  return (
+    <Card key={pipe.pipelineKey}>
+      <Stack gap="sm">
+        {renderRelayChain(pipe.relayChain, pipe.pipelineKey)}
+        {renderWorkerPods(pipe.workerPods)}
+
+        <Row justify="between" align="center" wrap>
+          <Row gap="xs" align="center">
+            {pipe.taskKey ? <Badge tone="accent">{pipe.taskKey}</Badge> : null}
+            {pipe.itemNumber !== null ? (
+              <Text size="xs" muted>
+                #{pipe.itemNumber}
+              </Text>
+            ) : null}
+          </Row>
+          <RelativeTime at={pipe.updatedAt} format="duration" muted />
+        </Row>
+
+        <Heading level={3}>{pipe.title}</Heading>
+
+        {pipe.waitingNote ? (
+          <Text size="xs" muted>
+            {`⏳ ${pipe.waitingNote}`}
+          </Text>
+        ) : null}
+
+        {safeLinks.length > 0 ? (
+          <Row gap="xs" wrap>
+            {safeLinks.map((link) => (
+              <Button
+                key={`${pipe.pipelineKey}-${link.url}`}
+                variant="ghost"
+                size="xs"
+                icon="open-external"
+                tooltip={link.url}
+                onPress={() => void handleOpenExternal(link.url)}
+              >
+                {link.label}
+              </Button>
+            ))}
+          </Row>
+        ) : null}
+
+        {renderHopRecords(pipe.pipelineKey, pipe.relayChain)}
+      </Stack>
+    </Card>
+  )
+}
+
+function renderTelemetryHeader(
+  pendingCount: number,
+  activeCount: number,
+  refreshing: boolean,
+  disableRefresh = false
+) {
+  return (
+    <Row justify="between" align="center" gap="xs">
+      <Row gap="xs" align="center">
+        <Badge tone={pendingCount > 0 ? 'warning' : 'neutral'}>{`🟠 ${pendingCount} 待拍板`}</Badge>
+        <Badge tone={activeCount > 0 ? 'accent' : 'neutral'}>{`🔵 ${activeCount} 链路运行`}</Badge>
+      </Row>
+      <Row gap="xs" align="center">
+        {refreshing ? <Spinner label="正在刷新" labelHidden /> : null}
+        <IconButton
+          icon="refresh"
+          label="手动刷新"
+          tooltip="立即刷新收件箱"
+          disabled={disableRefresh || refreshing}
+          onPress={() => void refreshInbox()}
+        />
+      </Row>
+    </Row>
   )
 }
 
@@ -588,21 +865,22 @@ export default function Panel() {
     snap !== null &&
     snap.lastSyncedAt === null &&
     snap.pollError === null &&
-    snap.items.length === 0
+    snap.items.length === 0 &&
+    (snap.activePipelines?.length ?? 0) === 0
 
   // State 1: Loading (initial RPC pending or fresh install awaiting first poll)
   if ((snap === null && err === null) || (isInitialUnsynced && err === null)) {
     return (
       <Stack gap="md">
-        <Row justify="between" align="center">
-          <Heading level={2}>Needs You Inbox</Heading>
+        <Row justify="between" align="center" gap="xs">
+          <Skeleton shape="text" lines={1} label="正在加载态势栏" />
           <IconButton icon="refresh" label="刷新收件箱" disabled />
         </Row>
         <Card>
-          <Skeleton shape="text" lines={3} label="正在加载待办事项" />
+          <Skeleton shape="block" lines={3} label="正在加载待办事项" />
         </Card>
         <Card>
-          <Skeleton shape="text" lines={3} label="正在加载待办事项" />
+          <Skeleton shape="block" lines={3} label="正在加载运行链路" />
         </Card>
       </Stack>
     )
@@ -614,15 +892,7 @@ export default function Panel() {
     const detail = err?.message ?? snap?.pollError ?? ''
     return (
       <Stack gap="md">
-        <Row justify="between" align="center">
-          <Heading level={2}>Needs You Inbox</Heading>
-          <IconButton
-            icon="refresh"
-            label="手动刷新"
-            disabled={refreshing}
-            onPress={() => void refreshInbox()}
-          />
-        </Row>
+        {renderTelemetryHeader(0, 0, refreshing)}
         <Callout tone="danger" title="权限未就绪或环境受限" icon="error">
           <Stack gap="xs">
             <Text size="xs">
@@ -649,15 +919,7 @@ export default function Panel() {
   if (snap === null && err !== null) {
     return (
       <Stack gap="md">
-        <Row justify="between" align="center">
-          <Heading level={2}>Needs You Inbox</Heading>
-          <IconButton
-            icon="refresh"
-            label="手动刷新"
-            disabled={refreshing}
-            onPress={() => void refreshInbox()}
-          />
-        </Row>
+        {renderTelemetryHeader(0, 0, refreshing)}
         <Callout tone="danger" title="收件箱加载失败" icon="error">
           <Stack gap="xs">
             <Text size="xs">{err.message}</Text>
@@ -679,26 +941,17 @@ export default function Panel() {
 
   const resolvedSnap = snap as InboxSnapshot
   const items = sortInboxItems(resolvedSnap.items)
-  const countTone = items.length >= 5 ? 'danger' : items.length > 0 ? 'warning' : 'neutral'
+  const activePipelines = [...(resolvedSnap.activePipelines ?? [])].sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) {
+      return b.updatedAt - a.updatedAt
+    }
+    return a.pipelineKey.localeCompare(b.pipelineKey)
+  })
+  const partialWarnings = resolvedSnap.partialWarnings ?? []
 
   return (
     <Stack gap="md">
-      <Row justify="between" align="center">
-        <Row gap="xs" align="center">
-          <Heading level={2}>Needs You Inbox</Heading>
-          <Badge tone={countTone}>{items.length}</Badge>
-        </Row>
-        <Row gap="xs" align="center">
-          {refreshing ? <Spinner label="正在刷新" labelHidden /> : null}
-          <IconButton
-            icon="refresh"
-            label="手动刷新"
-            tooltip="立即刷新收件箱"
-            disabled={refreshing}
-            onPress={() => void refreshInbox()}
-          />
-        </Row>
-      </Row>
+      {renderTelemetryHeader(items.length, activePipelines.length, refreshing)}
 
       {resolvedSnap.pollError ? (
         <Callout tone="warning" title="轮询异常" icon="warning">
@@ -718,6 +971,18 @@ export default function Panel() {
         </Callout>
       ) : null}
 
+      {partialWarnings.length > 0 ? (
+        <Callout tone="warning" title="局部数据源降级" icon="warning">
+          <Stack gap="xs">
+            {partialWarnings.map((warning, idx) => (
+              <Text key={`pw-${idx}`} size="xs">
+                {warning}
+              </Text>
+            ))}
+          </Stack>
+        </Callout>
+      ) : null}
+
       {notice ? (
         <Callout
           tone={notice.tone}
@@ -727,23 +992,50 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {items.length === 0 && !resolvedSnap.pollError ? (
+      {items.length === 0 && activePipelines.length === 0 && !resolvedSnap.pollError ? (
         <EmptyState
-          icon="check"
-          title="当前无待确认事项"
-          description={`所有本机 Bot 均未阻塞；后台每 ${resolvedSnap.pollIntervalSeconds} 秒自动巡检。`}
-        />
+          icon="bot"
+          title="全员待命"
+          description={`暂无待你拍板的事项，也没有正在执行的跨 Bot 链路。后台每 ${resolvedSnap.pollIntervalSeconds} 秒自动巡检。`}
+        >
+          <Stack gap="xs" align="center">
+            <Button
+              size="xs"
+              variant="outline"
+              icon="refresh"
+              disabled={refreshing}
+              onPress={() => void refreshInbox()}
+            >
+              手动刷新
+            </Button>
+            <Text size="xs" muted>
+              可在 Settings → Plugins → Needs You Inbox 调整轮询间隔与桌面通知。
+            </Text>
+          </Stack>
+        </EmptyState>
       ) : null}
 
-      {items.map((item) =>
-        renderCard(
-          item,
-          drafts[item.uid] ?? '',
-          selections,
-          Boolean(submittingMap[item.uid]),
-          submitErrors[item.uid]
-        )
-      )}
+      {items.length > 0 ? (
+        <Stack gap="sm">
+          <Heading level={2}>{`🟠 待你拍板 (${items.length})`}</Heading>
+          {items.map((item) =>
+            renderCard(
+              item,
+              drafts[item.uid] ?? '',
+              selections,
+              Boolean(submittingMap[item.uid]),
+              submitErrors[item.uid]
+            )
+          )}
+        </Stack>
+      ) : null}
+
+      {activePipelines.length > 0 ? (
+        <Stack gap="sm">
+          <Heading level={2}>{`🔵 正在执行 (${activePipelines.length})`}</Heading>
+          {activePipelines.map((pipe) => renderActivePipelineCard(pipe))}
+        </Stack>
+      ) : null}
     </Stack>
   )
 }

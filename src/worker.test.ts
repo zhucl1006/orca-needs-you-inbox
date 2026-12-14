@@ -2,14 +2,20 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
+  aggregateDualZoneState,
+  buildRelayChain,
   classifyLinkKind,
+  computeStatusBarState,
   extractExternalLinks,
+  extractTaskKey,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
   mapRawItemToInboxItem,
   mergeQuestionDetails,
+  parseTitleBotPrefix,
   pruneNotifiedKeys,
-  sanitizeExternalUrl
+  sanitizeExternalUrl,
+  truncateSnapshotForCache
 } from './domain.ts'
 import {
   COMMAND_OPEN_INBOX,
@@ -274,9 +280,14 @@ describe('worker & domain behavior', () => {
     const worker = await mountWorker(workerModule, { host })
     await flushAsync()
 
-    // Verify `--status needs-you` CLI flag and paused bot inclusion
+    // Verify `--status needs-you,in-progress,waiting` CLI flag and paused bot inclusion
     assert.ok(
-      calls.some((c) => c.args.includes('--bot') && c.args.includes('bot-2') && c.args.includes('needs-you'))
+      calls.some(
+        (c) =>
+          c.args.includes('--bot') &&
+          c.args.includes('bot-2') &&
+          c.args.includes('needs-you,in-progress,waiting')
+      )
     )
 
     const state = await worker.request('inbox.getState')
@@ -1781,6 +1792,551 @@ describe('worker & domain behavior', () => {
     assert.equal(retryRes604.snapshot.items.some((i) => i.uid === 'u-rec-604'), false)
     assert.equal(item604SendArgs.length, 2)
     assert.equal(item604SendArgs[1].includes('--retry-request'), false)
+
+    await worker.deactivate()
+  })
+
+  test('AC-02 & AC-03 & AC-06 (domain): merges 5-hop relay chain, handles R2 rework, title prefix & owner fallback, filters idle/done/remote worktrees, and truncates cache', () => {
+    const bots = [
+      { id: 'bot-issue', name: 'issue-bot', paused: false },
+      { id: 'bot-pm', name: 'pm-bot', paused: false },
+      { id: 'bot-dev', name: 'dev-bot', paused: false },
+      { id: 'bot-qa', name: 'qa-bot', paused: false },
+      { id: 'bot-idle', name: 'idle-bot', paused: false }
+    ]
+
+    // 1. Task key extraction & title prefix parsing
+    assert.equal(extractTaskKey('[PROJ-42] 修复并发锁'), 'PROJ-42')
+    assert.equal(extractTaskKey('无任务号标题'), null)
+
+    const botsMap = new Map(bots.map((b) => [b.name.toLowerCase(), b]))
+    const prefixParsed = parseTitleBotPrefix('pm-bot: 修复登录超时', botsMap)
+    assert.equal(prefixParsed.bot?.id, 'bot-pm')
+    assert.equal(prefixParsed.cleanTitle, '修复登录超时')
+
+    // 2. 5-hop chain + R2 rework + heartbeat deduplication + unsafe link filtering
+    const chatsByBotId = new Map([
+      ['bot-issue', [{ id: 'chat-issue-1', title: '[PROJ-12] 需求接入', closed: false }]],
+      ['bot-pm', [{ id: 'chat-pm-1', title: '[PROJ-12] 任务拆解', closed: false }]],
+      ['bot-dev', [{ id: 'chat-dev-1', title: '[PROJ-12] 编码实现', closed: false }]],
+      ['bot-qa', [{ id: 'chat-qa-1', title: '[PROJ-12] 回归验证', closed: true }]]
+    ])
+
+    const messages = [
+      {
+        id: 'm1',
+        type: 'handoff',
+        from_handle: 'owner',
+        to_handle: 'orca_session_id:chat-issue-1',
+        subject: '[PROJ-12] 提交需求',
+        body: '请评估 https://github.com/example/repo/issues/12 javascript:alert(1)',
+        created_at: '2026-12-14T10:00:00Z'
+      },
+      {
+        id: 'm2',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-issue-1',
+        to_handle: 'orca_session_id:chat-pm-1',
+        subject: '[PROJ-12] 派发 PM',
+        body: '已整理需求并转交 pm-bot',
+        created_at: '2026-12-14T10:05:00Z'
+      },
+      {
+        id: 'm3',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-pm-1',
+        to_handle: 'orca_session_id:chat-dev-1',
+        subject: '[PROJ-12] 派发开发',
+        body: '拆解子任务给 dev-bot',
+        created_at: '2026-12-14T10:10:00Z'
+      },
+      {
+        id: 'm4',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-dev-1',
+        to_handle: 'orca_session_id:chat-qa-1',
+        subject: '[PROJ-12] 提交提测',
+        body: 'PR https://github.com/example/repo/pull/88',
+        created_at: '2026-12-14T10:20:00Z'
+      },
+      {
+        id: 'm5',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-qa-1',
+        to_handle: 'orca_session_id:chat-dev-1',
+        subject: '[PROJ-12] 打回返修',
+        body: '边界空指针需返修',
+        created_at: '2026-12-14T10:30:00Z'
+      },
+      {
+        id: 'm6',
+        type: 'status',
+        from_handle: 'orca_session_id:chat-dev-1',
+        to_handle: 'run:run_1',
+        subject: '[PROJ-12] 心跳同步',
+        body: '正在补充单测',
+        created_at: '2026-12-14T10:35:00Z'
+      }
+    ]
+
+    const activeWorktrees = [
+      {
+        workspaceKind: 'git',
+        worktreeId: 'id:repo::/wt/proj-12',
+        hostId: 'local',
+        bot: 'dev-bot',
+        branch: 'refs/heads/feat/proj-12',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'pane-1',
+            state: 'working',
+            agentType: 'codex',
+            taskTitle: '[PROJ-12] 修复空指针',
+            terminalHandle: 'term_12',
+            stateStartedAt: 1_700_000_050_000
+          }
+        ]
+      },
+      // Done agent in folder-workspace -> must be ignored!
+      {
+        workspaceKind: 'folder-workspace',
+        worktreeId: 'folder:done-1',
+        hostId: 'local',
+        bot: 'idle-bot',
+        branch: '',
+        isArchived: false,
+        agents: [{ paneKey: 'pane-done', state: 'done', agentType: 'codex', stateStartedAt: 1_700_000_000_000 }]
+      },
+      // Remote worktree -> must be ignored!
+      {
+        workspaceKind: 'git',
+        worktreeId: 'id:repo::/wt/remote',
+        hostId: 'remote-paired',
+        bot: 'idle-bot',
+        branch: 'refs/heads/feat/remote',
+        isArchived: false,
+        agents: [{ paneKey: 'pane-remote', state: 'working', agentType: 'codex', stateStartedAt: 1_700_000_000_000 }]
+      }
+    ]
+
+    const aggregated = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[2],
+          rawItem: makeRawItem({
+            uid: 'uid-p12',
+            number: 12,
+            status: 'in_progress',
+            title: '[PROJ-12] 修复空指针边界',
+            chat: { id: 'chat-dev-1', kind: 'chat', title: '[PROJ-12] 编码实现' },
+            updatedAt: 1_700_000_060_000
+          })
+        },
+        // Closed/done item must be hidden
+        {
+          bot: bots[4],
+          rawItem: makeRawItem({
+            uid: 'uid-done',
+            number: 99,
+            status: 'done',
+            title: '已完成历史任务'
+          })
+        },
+        // Title prefix fallback (no orchestration messages)
+        {
+          bot: bots[3],
+          rawItem: makeRawItem({
+            uid: 'uid-prefix',
+            number: 15,
+            status: 'waiting',
+            title: '回归检查',
+            chat: { id: 'chat-qa-wait', kind: 'chat', title: 'pm-bot: 修复登录超时' },
+            updatedAt: 1_700_000_040_000
+          })
+        },
+        // Owner fallback (no prefix, no messages)
+        {
+          bot: bots[1],
+          rawItem: makeRawItem({
+            uid: 'uid-owner',
+            number: 16,
+            status: 'in_progress',
+            title: '临时调研',
+            chat: { id: 'chat-pm-solo', kind: 'chat', title: '临时调研' },
+            updatedAt: 1_700_000_030_000
+          })
+        }
+      ],
+      messages,
+      worktrees: activeWorktrees,
+      chatsByBotId,
+      nowMs: 1_700_000_100_000
+    })
+
+    // idle-bot & done item must not appear
+    assert.equal(aggregated.activePipelines.length, 3)
+    const p12 = aggregated.activePipelines.find((p) => p.taskKey === 'PROJ-12')!
+    assert.ok(p12)
+    // Chain: 你 -> issue-bot -> pm-bot -> dev-bot -> qa-bot -> dev-bot (R2) = 6 nodes, no folding, no duplicate heartbeat node
+    assert.deepEqual(
+      p12.relayChain.map((n) => `${n.displayName}:R${n.round}:${n.visualState}`),
+      [
+        '你:R1:completed',
+        'issue-bot:R1:completed',
+        'pm-bot:R1:completed',
+        'dev-bot:R1:completed',
+        'qa-bot:R1:completed',
+        'dev-bot:R2:active'
+      ]
+    )
+    assert.equal(p12.relayChain[4].chatAvailable, false, 'closed qa chat marks chatAvailable=false')
+    assert.equal(p12.relayChain[0].links.length, 1, 'unsafe javascript: link filtered out')
+    assert.equal(p12.workerPods.length, 1)
+    assert.equal(p12.workerPods[0].terminalHandle, 'term_12')
+    assert.equal(p12.workerPods[0].branch, 'feat/proj-12')
+    assert.equal(p12.workerPods[0].workspaceKind, 'worktree')
+
+    const prefixPipe = aggregated.activePipelines.find((p) => p.itemNumber === 15)!
+    assert.deepEqual(
+      prefixPipe.relayChain.map((n) => n.displayName),
+      ['pm-bot', 'qa-bot']
+    )
+
+    const ownerPipe = aggregated.activePipelines.find((p) => p.itemNumber === 16)!
+    assert.deepEqual(
+      ownerPipe.relayChain.map((n) => `${n.roleKind}:${n.displayName}`),
+      ['owner:你', 'bot:pm-bot']
+    )
+
+    // Multi-task isolation: two tasks dispatched from the same Home Chat must NOT leak events into each other
+    const homeIsolation = aggregateDualZoneState({
+      bots: [
+        { id: 'bot-pm', name: 'pm-bot', paused: false },
+        { id: 'bot-dev', name: 'dev-bot', paused: false },
+        { id: 'bot-qa', name: 'qa-bot', paused: false }
+      ],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: { id: 'bot-dev', name: 'dev-bot', paused: false },
+          rawItem: makeRawItem({
+            uid: 'uid-iso-1',
+            number: 201,
+            status: 'in_progress',
+            title: 'Task Alpha',
+            chat: { id: 'chat-alpha', kind: 'chat', title: 'Task Alpha' },
+            updatedAt: 2000
+          })
+        }
+      ],
+      messages: [
+        {
+          id: 'iso-1',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-home',
+          to_handle: 'orca_session_id:chat-alpha',
+          subject: 'Alpha dispatch',
+          body: 'Alpha work',
+          created_at: '2026-12-14T10:00:00Z'
+        },
+        {
+          id: 'iso-2',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-home',
+          to_handle: 'orca_session_id:chat-beta',
+          subject: 'Beta dispatch',
+          body: 'Beta work should not leak into Alpha',
+          created_at: '2026-12-14T10:01:00Z'
+        }
+      ],
+      worktrees: [],
+      chatsByBotId: new Map([
+        ['bot-pm', [{ id: 'chat-pm-home', title: 'Home', home: true, closed: false }]],
+        ['bot-dev', [{ id: 'chat-alpha', title: 'Task Alpha', home: false, closed: false }]],
+        ['bot-qa', [{ id: 'chat-beta', title: 'Task Beta', home: false, closed: false }]]
+      ]),
+      nowMs: 1_700_000_100_000
+    })
+    assert.equal(homeIsolation.activePipelines.length, 1)
+    assert.deepEqual(
+      homeIsolation.activePipelines[0].relayChain.map((n) => n.displayName),
+      ['pm-bot', 'dev-bot']
+    )
+
+    // Status bar & cache truncation checks
+    const sbActiveOnly = computeStatusBarState({
+      items: [],
+      activePipelines: [p12, prefixPipe],
+      lastSyncedAt: 1_700_000_100_000,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    })
+    assert.equal(sbActiveOnly.text, 'Needs You: 0 · 2 运行中')
+    assert.equal(sbActiveOnly.tone, 'neutral')
+
+    const manyPipelines = Array.from({ length: 65 }, (_, i) => ({
+      ...p12,
+      pipelineKey: `task:P-${i}`,
+      relayChain: p12.relayChain.map((n) => ({ ...n, handoffSummary: 'x'.repeat(240) }))
+    }))
+    const cached = truncateSnapshotForCache({
+      items: [],
+      activePipelines: manyPipelines,
+      lastSyncedAt: 1_700_000_100_000,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    })
+    assert.equal(cached.activePipelines.length, 50)
+    assert.ok((cached.activePipelines[0].relayChain[0].handoffSummary?.length ?? 0) <= 160)
+  })
+
+  test('AC-04 & AC-05 & AC-06 & AC-07 (worker): dual-zone transitions, selective bot chats, partial degradation, openChat & focusWorker', async () => {
+    let itemStatus: 'in_progress' | 'needs_you' | 'done' = 'in_progress'
+    let failWorktreePs = false
+    let failInboxMsgs = false
+    let terminalSwitchOk = true
+    let worktreeActivateCalls: string[] = []
+    let terminalSwitchCalls: string[] = []
+    let openChatReturnNotFound = false
+
+    const { runner, calls } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'bot-dev', name: 'dev-bot', paused: false },
+            { id: 'bot-qa', name: 'qa-bot', paused: false },
+            { id: 'bot-idle', name: 'idle-bot', paused: false }
+          ]
+        })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        if (failInboxMsgs) {
+          throw new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。')
+        }
+        return okJson({
+          messages: [
+            {
+              id: 'm-1',
+              type: 'handoff',
+              from_handle: 'owner',
+              to_handle: 'orca_session_id:chat-qa-10',
+              subject: '[PROJ-77] 发起测试',
+              body: '请排查回归用例',
+              created_at: '2026-12-14T11:00:00Z'
+            },
+            {
+              id: 'm-2',
+              type: 'handoff',
+              from_handle: 'orca_session_id:chat-qa-10',
+              to_handle: 'orca_session_id:chat-dev-77',
+              subject: '[PROJ-77] 派发开发修复',
+              body: '转交 dev-bot 处理',
+              created_at: '2026-12-14T11:05:00Z'
+            }
+          ]
+        })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (failWorktreePs) {
+          return errJson('timeout', 'worktree ps timed out')
+        }
+        return okJson({
+          worktrees:
+            itemStatus === 'done'
+              ? []
+              : [
+                  {
+                    workspaceKind: 'git',
+                    worktreeId: 'id:repo::/wt/77',
+                    hostId: 'local',
+                    bot: 'dev-bot',
+                    branch: 'refs/heads/fix/proj-77',
+                    isArchived: false,
+                    agents: [
+                      {
+                        paneKey: 'structured-agent-session-worker-77:pane',
+                        parentPaneKey: 'structured-agent-session-chat-dev-77:pane',
+                        state: 'working',
+                        agentType: 'codex',
+                        taskTitle: '[PROJ-77] 修复边界条件',
+                        terminalHandle: 'term_77',
+                        stateStartedAt: 1_700_000_050_000
+                      }
+                    ]
+                  }
+                ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botId = args[args.indexOf('--bot') + 1]
+        if (botId === 'bot-dev' && itemStatus !== 'done') {
+          return okJson({
+            items: [
+              makeRawItem({
+                uid: 'uid-77',
+                number: 77,
+                status: itemStatus,
+                title: '[PROJ-77] 修复并发回归',
+                chat: { id: 'chat-dev-77', kind: 'chat', title: 'qa-bot: [PROJ-77] 派发开发修复' },
+                version: 1,
+                updatedAt: 1_700_000_080_000
+              })
+            ],
+            nextCursor: null
+          })
+        }
+        return okJson({ items: [], nextCursor: null })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        return okJson({
+          item: makeRawItem({
+            uid: 'uid-77',
+            number: 77,
+            status: itemStatus,
+            title: '[PROJ-77] 修复并发回归',
+            chat: { id: 'chat-dev-77', kind: 'chat', title: 'qa-bot: [PROJ-77] 派发开发修复' },
+            version: 1
+          }),
+          events: [{ id: 'ev-1', kind: 'commented', at: 1_700_000_080_000, data: { ask: {} } }]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+        if (openChatReturnNotFound) {
+          return errJson('not_found', 'Chat not found')
+        }
+        return okJson({ opened: true })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        const botId = args[args.indexOf('--bot') + 1]
+        if (botId === 'bot-dev') {
+          return okJson({ chats: [{ id: 'chat-dev-77', title: '[PROJ-77] 修复并发回归', closed: false }] })
+        }
+        if (botId === 'bot-qa') {
+          return okJson({ chats: [{ id: 'chat-qa-10', title: '[PROJ-77] 发起测试', closed: false }] })
+        }
+        return okJson({ chats: [] })
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        itemStatus = 'in_progress'
+        return okJson({ accepted: true })
+      }
+      if (args[0] === 'terminal' && args[1] === 'switch') {
+        const handle = args[args.indexOf('--terminal') + 1]
+        terminalSwitchCalls.push(handle)
+        return terminalSwitchOk ? okJson({ switched: true }) : errJson('not_found', 'Terminal closed')
+      }
+      if (args[0] === 'worktree' && args[1] === 'activate') {
+        const wt = args[args.indexOf('--worktree') + 1]
+        worktreeActivateCalls.push(wt)
+        return okJson({ activated: true })
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_700_000_100_000 })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: true } })
+    const worker = await mountWorker(workerModule, { host })
+    await flushAsync()
+
+    // 1. Initial state: PROJ-77 is in Lower Zone (activePipelines), idle-bot never gets `bot chats` polled
+    const s1 = await worker.request('inbox.getState')
+    assert.equal(s1.items.length, 0)
+    assert.equal(s1.activePipelines.length, 1)
+    assert.equal(s1.activePipelines[0].taskKey, 'PROJ-77')
+    assert.equal(s1.activePipelines[0].workerPods.length, 1)
+    assert.equal(
+      calls.some((c) => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args.includes('bot-idle')),
+      false,
+      'idle bot must NOT have bot chats polled'
+    )
+
+    // 2. AC-04: transition in_progress -> needs_you floats card to Upper Zone & triggers notification
+    itemStatus = 'needs_you'
+    const s2 = await worker.request('inbox.refresh')
+    assert.equal(s2.items.length, 1)
+    assert.equal(s2.activePipelines.length, 0)
+    assert.equal(s2.items[0].relayChain?.some((n) => n.visualState === 'waiting_owner'), true)
+    assert.equal(host.callsOf('notifications.show').length, 1)
+
+    // 3. AC-04: submitReply removes from Upper Zone, next refresh shows in Lower Zone as in_progress
+    const replyRes = await worker.request('inbox.submitReply', {
+      uid: 'uid-77',
+      itemNumber: 77,
+      botId: 'bot-dev',
+      chatId: 'chat-dev-77',
+      expectedVersion: 1,
+      expectedAskEventId: 'ev-1',
+      submissionId: 'sub-77-1',
+      answers: [],
+      customText: 'Go ahead'
+    })
+    assert.equal(replyRes.snapshot.items.length, 0)
+    const s3 = await worker.request('inbox.refresh')
+    assert.equal(s3.items.length, 0)
+    assert.equal(s3.activePipelines.length, 1)
+
+    // 4. AC-07: partial degradation (worktree ps + orchestration inbox fail) preserves active item & zero pollError
+    failWorktreePs = true
+    failInboxMsgs = true
+    const s4 = await worker.request('inbox.refresh')
+    assert.equal(s4.pollError, null)
+    assert.equal(s4.partialWarnings.length, 2)
+    assert.equal(s4.activePipelines.length, 1)
+    assert.equal(s4.activePipelines[0].workerPods.length, 0)
+
+    // 5. AC-05: openChat rejects empty chatId & unavailable chatId without Home fallback
+    await assert.rejects(
+      () => worker.request('inbox.openChat', { botId: 'bot-dev', chatId: '' }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+    openChatReturnNotFound = true
+    await assert.rejects(
+      () => worker.request('inbox.openChat', { botId: 'bot-dev', chatId: 'chat-dev-77' }),
+      (err: unknown) => (err as { code?: string }).code === 'unavailable'
+    )
+
+    // 6. AC-05: focusWorker (terminal switch -> worktree activate fallback -> folder-workspace rejection)
+    const f1 = await worker.request('inbox.focusWorker', {
+      terminalHandle: 'term_77',
+      worktreeId: 'id:repo::/wt/77',
+      workspaceKind: 'worktree'
+    })
+    assert.deepEqual(f1, { ok: true, method: 'terminal' })
+    assert.deepEqual(terminalSwitchCalls, ['term_77'])
+
+    terminalSwitchOk = false
+    const f2 = await worker.request('inbox.focusWorker', {
+      terminalHandle: 'term_77',
+      worktreeId: 'id:repo::/wt/77',
+      workspaceKind: 'worktree'
+    })
+    assert.deepEqual(f2, { ok: true, method: 'worktree' })
+    assert.deepEqual(worktreeActivateCalls, ['id:repo::/wt/77'])
+
+    await assert.rejects(
+      () =>
+        worker.request('inbox.focusWorker', {
+          terminalHandle: null,
+          worktreeId: 'folder:123',
+          workspaceKind: 'folder-workspace'
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'unavailable'
+    )
+
+    // 7. AC-06: done item + no active worktree -> 0+0 empty
+    failWorktreePs = false
+    failInboxMsgs = false
+    itemStatus = 'done'
+    const s5 = await worker.request('inbox.refresh')
+    assert.equal(s5.items.length, 0)
+    assert.equal(s5.activePipelines.length, 0)
 
     await worker.deactivate()
   })
