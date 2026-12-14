@@ -1,12 +1,15 @@
 import {
+  COMPLETED_RETENTION_MS,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
   InboxRpcError,
   MAX_BRANCH_CHARS,
   MAX_CACHED_CONTEXT_CHARS,
   MAX_CACHED_PIPELINES,
+  MAX_COMPLETED_PIPELINES,
   MAX_DISPLAY_NAME_CHARS,
   MAX_HANDOFF_SUMMARY_CHARS,
+  MAX_NODE_MARKDOWN_CHARS,
   MAX_NOTIFIED_KEYS,
   MAX_REPLIED_SNAPSHOTS,
   MAX_WORKER_TASK_SUMMARY_CHARS,
@@ -15,6 +18,8 @@ import {
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type ActivePipelineStatus,
+  type CompletedPipelineItem,
+  type CompletedPipelineStatus,
   type InboxExternalLink,
   type InboxExternalLinkKind,
   type InboxItem,
@@ -23,6 +28,7 @@ import {
   type InboxSnapshot,
   type NotifiedKeysMap,
   type RelayNode,
+  type RelayNodeVisualState,
   type RepliedSnapshotsMap,
   type StatusBarState,
   type SubmitReplyInput,
@@ -91,12 +97,15 @@ export type RawBotItem = {
     text?: unknown
     decisions?: RawDecision[]
   } | null
+  wait?: unknown
+  closeNote?: unknown
   links?: RawItemLink[]
   version?: unknown
   lastEventId?: unknown
   lastActivityAt?: unknown
   createdAt?: unknown
   updatedAt?: unknown
+  closedAt?: unknown
 }
 
 export type RawItemEvent = {
@@ -162,9 +171,11 @@ export type RawWorktreeAgent = {
   taskTitle?: unknown
   conversationName?: unknown
   lastAsked?: unknown
+  lastAssistantMessage?: unknown
   displayName?: unknown
   preview?: unknown
   stateStartedAt?: unknown
+  updatedAt?: unknown
 }
 
 export type RawWorktreeEntry = {
@@ -858,6 +869,47 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
   }
 }
 
+export function truncateMarkdownSafe(
+  raw: string | null | undefined,
+  maxChars: number
+): string | null {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  if (trimmed.length <= maxChars) {
+    return trimmed
+  }
+  const slice = trimmed.slice(0, Math.max(1, maxChars - 16))
+  const lastNewline = slice.lastIndexOf('\n')
+  let cut = lastNewline >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastNewline) : slice
+  cut = cut.trimEnd()
+  const fenceMatches = cut.match(/^```/gm)
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    cut = `${cut}\n\`\`\``
+  }
+  return `${cut}\n\n…`
+}
+
+export function extractRawWaitText(rawWait: unknown): string | null {
+  if (typeof rawWait === 'string') {
+    const trimmed = rawWait.trim()
+    return trimmed || null
+  }
+  if (rawWait && typeof rawWait === 'object' && !Array.isArray(rawWait)) {
+    const obj = rawWait as Record<string, unknown>
+    for (const key of ['text', 'note', 'reason', 'summary']) {
+      if (typeof obj[key] === 'string' && (obj[key] as string).trim()) {
+        return (obj[key] as string).trim()
+      }
+    }
+  }
+  return null
+}
+
 function truncateRelayChainForCache(chain: readonly RelayNode[] | undefined): RelayNode[] | undefined {
   if (!chain) {
     return undefined
@@ -867,7 +919,20 @@ function truncateRelayChainForCache(chain: readonly RelayNode[] | undefined): Re
     handoffSummary:
       typeof node.handoffSummary === 'string' && node.handoffSummary.length > MAX_HANDOFF_SUMMARY_CHARS
         ? `${node.handoffSummary.slice(0, MAX_HANDOFF_SUMMARY_CHARS - 3)}...`
-        : node.handoffSummary ?? null
+        : node.handoffSummary ?? null,
+    ...(node.assignmentSummary !== undefined
+      ? {
+          assignmentSummary:
+            typeof node.assignmentSummary === 'string'
+              ? truncateSingleLine(node.assignmentSummary, MAX_HANDOFF_SUMMARY_CHARS)
+              : null
+        }
+      : {}),
+    ...(node.outputMarkdown !== undefined
+      ? {
+          outputMarkdown: truncateMarkdownSafe(node.outputMarkdown, MAX_NODE_MARKDOWN_CHARS)
+        }
+      : {})
   }))
 }
 
@@ -876,22 +941,32 @@ export function truncateSnapshotForCache(snapshot: InboxSnapshot): InboxSnapshot
     ...pipe,
     relayChain: truncateRelayChainForCache(pipe.relayChain) ?? []
   }))
+  const completed = (snapshot.completedPipelines ?? [])
+    .slice(0, MAX_COMPLETED_PIPELINES)
+    .map((pipe) => ({
+      ...pipe,
+      closeNote: truncateMarkdownSafe(pipe.closeNote, MAX_NODE_MARKDOWN_CHARS),
+      relayChain: truncateRelayChainForCache(pipe.relayChain) ?? []
+    }))
   return {
     ...snapshot,
     items: snapshot.items.map((item) => ({
       ...item,
       context:
         item.context.length > MAX_CACHED_CONTEXT_CHARS
-          ? `${item.context.slice(0, MAX_CACHED_CONTEXT_CHARS - 3)}...`
+          ? (truncateMarkdownSafe(item.context, MAX_CACHED_CONTEXT_CHARS) ??
+            `${item.context.slice(0, MAX_CACHED_CONTEXT_CHARS - 3)}...`)
           : item.context,
       ...(item.relayChain ? { relayChain: truncateRelayChainForCache(item.relayChain) } : {})
     })),
     activePipelines: pipelines,
+    completedPipelines: completed,
     partialWarnings: [...(snapshot.partialWarnings ?? [])]
   }
 }
 
 const TASK_KEY_RE = /\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/
+const BRANCH_CATEGORY_PREFIX_RE = /^(?:feat|fix|bugfix|hotfix|chore|refactor|docs|test|release)\//i
 const TITLE_BOT_PREFIX_RE = /^([^:\uff1a]{1,24})[:\uff1a]\s*(.+)$/
 
 export function truncateSingleLine(raw: string, maxChars: number): string {
@@ -905,17 +980,63 @@ export function truncateSingleLine(raw: string, maxChars: number): string {
   return maxChars > 3 ? `${collapsed.slice(0, maxChars - 3)}...` : collapsed.slice(0, maxChars)
 }
 
-export function extractTaskKey(...texts: ReadonlyArray<string | null | undefined>): string | null {
-  for (const text of texts) {
-    if (typeof text !== 'string' || !text) {
+export function extractTaskKey(...titles: ReadonlyArray<string | null | undefined>): string | null {
+  for (const rawTitle of titles) {
+    if (typeof rawTitle !== 'string' || !rawTitle) {
       continue
     }
-    const match = TASK_KEY_RE.exec(text)
+    const firstLine = rawTitle
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0)
+    if (!firstLine) {
+      continue
+    }
+    const match = TASK_KEY_RE.exec(firstLine.slice(0, 240))
     if (match?.[1]) {
       return match[1]
     }
   }
   return null
+}
+
+export function extractBranchTaskKey(rawBranch: string | null | undefined): string | null {
+  if (typeof rawBranch !== 'string' || !rawBranch.trim()) {
+    return null
+  }
+  let cleaned = rawBranch.trim().replace(/^refs\/heads\//, '')
+  const bracketed = extractTaskKey(cleaned)
+  if (bracketed) {
+    return bracketed
+  }
+  if (BRANCH_CATEGORY_PREFIX_RE.test(cleaned)) {
+    cleaned = cleaned.replace(BRANCH_CATEGORY_PREFIX_RE, '')
+  } else {
+    const slashIdx = cleaned.indexOf('/')
+    if (slashIdx > 0) {
+      const rest = cleaned.slice(slashIdx + 1)
+      cleaned = BRANCH_CATEGORY_PREFIX_RE.test(rest)
+        ? rest.replace(BRANCH_CATEGORY_PREFIX_RE, '')
+        : rest
+    }
+  }
+  const orcaTaskMatch = /^task-([a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d+)$/i.exec(cleaned)
+  if (orcaTaskMatch?.[1]) {
+    return orcaTaskMatch[1].toUpperCase()
+  }
+  const upperTicketMatch = /^([A-Z][A-Z0-9_]{1,39}-\d+)(?:$|[/_-])/.exec(cleaned)
+  if (upperTicketMatch?.[1]) {
+    return upperTicketMatch[1]
+  }
+  return null
+}
+
+export function extractTaskNamespace(taskKey: string | null | undefined): string | null {
+  if (typeof taskKey !== 'string' || !taskKey.trim()) {
+    return null
+  }
+  const match = /^([A-Z][A-Z0-9_]*)-/.exec(taskKey.trim())
+  return match?.[1] ?? null
 }
 
 export function parseTitleBotPrefix(
@@ -995,6 +1116,8 @@ export type NormalizedDispatchEvent = {
   toChatId: string | null
   fromActor: ActorRef | null
   toActor: ActorRef | null
+  subject: string | null
+  bodyMarkdown: string | null
   summary: string | null
   links: InboxExternalLink[]
 }
@@ -1245,11 +1368,13 @@ export function extractOrchestrationRecords(
     const sequence =
       typeof msg.sequence === 'number' && Number.isFinite(msg.sequence) ? msg.sequence : i
 
-    const taskKey = extractTaskKey(subject, body)
+    // Strictly extract taskKey from structured subject line ONLY; never scan message.body prose.
+    const taskKey = extractTaskKey(subject)
     const cleanSubject = subject
       .replace(/^\[[A-Z][A-Z0-9_-]{1,39}-\d+\]\s*/, '')
       .trim()
     const summaryText = truncateSingleLine(body || cleanSubject || subject, MAX_HANDOFF_SUMMARY_CHARS)
+    const bodyMarkdown = body.trim() || null
     const links = extractExternalLinks(undefined, [subject, body])
 
     events.push({
@@ -1263,6 +1388,8 @@ export function extractOrchestrationRecords(
       toChatId,
       fromActor,
       toActor,
+      subject: cleanSubject || subject.trim() || null,
+      bodyMarkdown,
       summary: summaryText || null,
       links
     })
@@ -1549,13 +1676,13 @@ export function normalizeLocalWorktrees(
         toEpochMs(entry.lastActivityAt, nowMs)
       )
 
-      const taskKey = extractTaskKey(
-        typeof agent.taskTitle === 'string' ? agent.taskTitle : '',
-        conversationName,
-        typeof agent.prompt === 'string' ? agent.prompt : '',
-        entryDisplayName,
-        rawBranch
-      )
+      // Strictly extract taskKey from structured title fields or branch name ONLY; never scan agent.prompt body.
+      const taskKey =
+        extractTaskKey(
+          typeof agent.taskTitle === 'string' ? agent.taskTitle : '',
+          conversationName,
+          entryDisplayName
+        ) ?? extractBranchTaskKey(rawBranch)
       const parentChatId = extractChatIdFromPaneKey(agent.parentPaneKey)
       const agentChatId =
         typeof agent.orcaSessionId === 'string' && agent.orcaSessionId.trim()
@@ -1660,6 +1787,142 @@ export function normalizeLocalWorktrees(
   })
 }
 
+export type BotHomeWorkingSignal = {
+  signalKey: string
+  botId: string
+  botName: string
+  chatId: string | null
+  isHomeChat: boolean
+  taskKey: string | null
+  questionSummary: string
+  latestReply: string | null
+  startedAt: number
+  updatedAt: number
+}
+
+function cleanSystemPromptText(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return ''
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return ''
+  }
+  if (/^[-─═]{2,}\s*From:\s*ORCA:/i.test(trimmed) || /^From:\s*ORCA:ITEMS\b/i.test(trimmed)) {
+    return ''
+  }
+  return trimmed
+}
+
+export function extractBotHomeWorkingSignals(
+  rawWorktrees: readonly RawWorktreeEntry[],
+  bots: readonly RawBotSummary[],
+  chatLookup: ReadonlyMap<string, ChatLookupEntry>,
+  nowMs: number
+): BotHomeWorkingSignal[] {
+  const botsById = new Map(bots.map((b) => [b.id, b]))
+  const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+  const signals: BotHomeWorkingSignal[] = []
+  const seenKeys = new Set<string>()
+
+  for (let wIdx = 0; wIdx < rawWorktrees.length; wIdx++) {
+    const entry = rawWorktrees[wIdx]
+    if (!entry || typeof entry !== 'object') {
+      continue
+    }
+    const hostId =
+      typeof entry.hostId === 'string' && entry.hostId.trim() ? entry.hostId.trim() : 'local'
+    if (hostId !== 'local' || entry.isArchived === true || entry.botHome !== true) {
+      continue
+    }
+    const rawBot = typeof entry.bot === 'string' ? entry.bot.trim() : ''
+    const matchedFromEntry = rawBot
+      ? botsById.get(rawBot) ?? botsByNameLower.get(rawBot.toLowerCase()) ?? null
+      : null
+    const entryDisplayName =
+      typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
+    const agents = Array.isArray(entry.agents) ? entry.agents : []
+
+    for (let aIdx = 0; aIdx < agents.length; aIdx++) {
+      const agent = agents[aIdx]
+      if (!agent || typeof agent !== 'object') {
+        continue
+      }
+      if (agent.state !== 'working' && agent.state !== 'running') {
+        continue
+      }
+      const chatId =
+        typeof agent.orcaSessionId === 'string' && agent.orcaSessionId.trim()
+          ? normalizeChatId(agent.orcaSessionId)
+          : extractChatIdFromPaneKey(agent.paneKey)
+      const chatHit = chatId ? chatLookup.get(chatId) ?? null : null
+      const botId = matchedFromEntry?.id ?? chatHit?.botId ?? (rawBot || null)
+      const botName = matchedFromEntry?.name ?? chatHit?.botName ?? (rawBot || null)
+      if (!botId || !botName) {
+        continue
+      }
+      const chat = chatHit?.chat
+      const isHomeChat = chat?.home === true
+      const conversationName =
+        typeof agent.conversationName === 'string' ? agent.conversationName.trim() : ''
+      const taskTitle = typeof agent.taskTitle === 'string' ? agent.taskTitle.trim() : ''
+      const chatTitle =
+        !isHomeChat && typeof chat?.title === 'string' ? chat.title.trim() : ''
+
+      const taskKey = extractTaskKey(taskTitle, conversationName, chatTitle, entryDisplayName)
+
+      const promptSummary = cleanSystemPromptText(extractAgentPromptSummary(agent.prompt))
+      const questionCandidate =
+        cleanSystemPromptText(chat?.lastAsked) ||
+        cleanSystemPromptText(agent.lastAsked) ||
+        promptSummary ||
+        cleanSystemPromptText(taskTitle) ||
+        cleanSystemPromptText(conversationName) ||
+        cleanSystemPromptText(chatTitle) ||
+        '正在对话处理中'
+      const questionSummary = truncateSingleLine(questionCandidate, MAX_HANDOFF_SUMMARY_CHARS)
+
+      const latestReply =
+        (typeof chat?.lastSaid === 'string' && chat.lastSaid.trim()
+          ? chat.lastSaid.trim()
+          : null) ||
+        (typeof agent.lastAssistantMessage === 'string' && agent.lastAssistantMessage.trim()
+          ? agent.lastAssistantMessage.trim()
+          : null)
+
+      const startedAt = toEpochMs(
+        agent.stateStartedAt,
+        toEpochMs(entry.lastActivityAt, nowMs)
+      )
+      const updatedAt = Math.max(
+        startedAt,
+        toEpochMs(agent.updatedAt, 0),
+        toEpochMs(chat?.lastActivityAt, 0)
+      )
+
+      const dedupeKey = `${botId}:${chatId ?? `${wIdx}:${aIdx}`}`
+      if (seenKeys.has(dedupeKey)) {
+        continue
+      }
+      seenKeys.add(dedupeKey)
+
+      signals.push({
+        signalKey: dedupeKey,
+        botId,
+        botName,
+        chatId,
+        isHomeChat,
+        taskKey,
+        questionSummary,
+        latestReply,
+        startedAt,
+        updatedAt
+      })
+    }
+  }
+  return signals
+}
+
 type HopDraft = {
   roleKind: 'owner' | 'bot'
   botId: string | null
@@ -1668,6 +1931,8 @@ type HopDraft = {
   chatId: string | null
   handedOffAt: number | null
   handoffSummary: string | null
+  incomingSubject: string | null
+  outgoingMarkdown: string | null
   links: InboxExternalLink[]
 }
 
@@ -1704,6 +1969,8 @@ export function buildRelayChain(params: {
   currentBot: { id: string; name: string }
   currentChatId: string | null
   isWaitingOwner: boolean
+  isTailWorking?: boolean
+  terminalStatus?: CompletedPipelineStatus | null
   askedAt?: number | null
   updatedAt: number
   events: readonly NormalizedDispatchEvent[]
@@ -1712,6 +1979,16 @@ export function buildRelayChain(params: {
   openChatIdsByBotId: ReadonlyMap<string, ReadonlySet<string>>
   fetchedChatsBotIds: ReadonlySet<string>
   currentSummary?: string | null
+  currentAssignmentSummary?: string | null
+  currentOutputMarkdown?: string | null
+  currentWaitingNote?: string | null
+  chatLookup?: ReadonlyMap<string, ChatLookupEntry>
+  itemsByChatId?: ReadonlyMap<string, RawBotItem>
+  itemsByBotTaskKey?: ReadonlyMap<string, RawBotItem>
+  taskKey?: string | null
+  podRecords?: readonly WorktreePodRecord[]
+  workingChatIds?: ReadonlySet<string>
+  workingBotIds?: ReadonlySet<string>
 }): RelayNode[] {
   const hops: HopDraft[] = []
   const roundsByActor = new Map<string, number>()
@@ -1721,6 +1998,8 @@ export function buildRelayChain(params: {
     meta: {
       handedOffAt?: number | null
       handoffSummary?: string | null
+      incomingSubject?: string | null
+      outgoingMarkdown?: string | null
       links?: readonly InboxExternalLink[]
     } = {}
   ): HopDraft => {
@@ -1734,6 +2013,12 @@ export function buildRelayChain(params: {
       }
       if (meta.handoffSummary) {
         tail.handoffSummary = meta.handoffSummary
+      }
+      if (meta.incomingSubject && !tail.incomingSubject) {
+        tail.incomingSubject = meta.incomingSubject
+      }
+      if (meta.outgoingMarkdown) {
+        tail.outgoingMarkdown = meta.outgoingMarkdown
       }
       if (meta.links && meta.links.length > 0) {
         tail.links = mergeLinks(tail.links, meta.links)
@@ -1752,6 +2037,8 @@ export function buildRelayChain(params: {
       chatId: actor.chatId,
       handedOffAt: meta.handedOffAt ?? null,
       handoffSummary: meta.handoffSummary ?? null,
+      incomingSubject: meta.incomingSubject ?? null,
+      outgoingMarkdown: meta.outgoingMarkdown ?? null,
       links: meta.links ? [...meta.links] : []
     }
     hops.push(next)
@@ -1774,10 +2061,12 @@ export function buildRelayChain(params: {
       pushOrRefreshHop(ev.fromActor, {
         handedOffAt: ev.timestamp,
         handoffSummary: ev.summary,
+        outgoingMarkdown: ev.bodyMarkdown ?? ev.summary,
         links: ev.links
       })
       pushOrRefreshHop(ev.toActor, {
-        handedOffAt: ev.timestamp
+        handedOffAt: ev.timestamp,
+        incomingSubject: ev.subject ?? ev.summary
       })
       continue
     }
@@ -1787,6 +2076,7 @@ export function buildRelayChain(params: {
         pushOrRefreshHop(ev.fromActor, {
           handedOffAt: ev.timestamp,
           handoffSummary: ev.summary,
+          outgoingMarkdown: ev.bodyMarkdown ?? ev.summary,
           links: ev.links
         })
       }
@@ -1799,6 +2089,7 @@ export function buildRelayChain(params: {
         pushOrRefreshHop(ev.fromActor, {
           handedOffAt: ev.timestamp,
           handoffSummary: ev.summary,
+          outgoingMarkdown: ev.bodyMarkdown ?? ev.summary,
           links: ev.links
         })
       }
@@ -1835,12 +2126,55 @@ export function buildRelayChain(params: {
   }
 
   pushOrRefreshHop(currentActor, {
-    handedOffAt: params.updatedAt,
+    handedOffAt: params.isWaitingOwner ? (params.askedAt ?? params.updatedAt) : params.updatedAt,
     handoffSummary: params.currentSummary ?? null
   })
 
+  const podsByHopIdx = new Map<number, WorkerPod[]>()
+  for (const rec of params.podRecords ?? []) {
+    let targetIdx = -1
+    if (rec.parentChatId || rec.agentChatId) {
+      for (let i = hops.length - 1; i >= 0; i--) {
+        const hChat = hops[i].chatId
+        if (hChat && (hChat === rec.parentChatId || hChat === rec.agentChatId)) {
+          targetIdx = i
+          break
+        }
+      }
+    }
+    if (targetIdx < 0 && rec.botId) {
+      for (let i = hops.length - 1; i >= 0; i--) {
+        if (hops[i].botId === rec.botId) {
+          targetIdx = i
+          break
+        }
+      }
+    }
+    if (targetIdx < 0) {
+      for (let i = hops.length - 1; i >= 0; i--) {
+        if (hops[i].roleKind === 'bot') {
+          targetIdx = i
+          break
+        }
+      }
+    }
+    if (targetIdx >= 0) {
+      const list = podsByHopIdx.get(targetIdx) ?? []
+      list.push(rec.pod)
+      podsByHopIdx.set(targetIdx, list)
+    }
+  }
+
+  const latestHopIdxByChatId = new Map<string, number>()
+  for (let i = 0; i < hops.length; i++) {
+    const hChat = hops[i].chatId
+    if (hChat) {
+      latestHopIdxByChatId.set(hChat, i)
+    }
+  }
+
   const nodes: RelayNode[] = hops.map((hop, idx) => {
-    const isLastBot = idx === hops.length - 1
+    const isLastHop = idx === hops.length - 1
     let chatAvailable = false
     if (hop.roleKind === 'bot' && hop.chatId) {
       if (hop.botId && params.fetchedChatsBotIds.has(hop.botId)) {
@@ -1849,71 +2183,219 @@ export function buildRelayChain(params: {
         chatAvailable = Boolean(params.currentChatId && hop.chatId === params.currentChatId)
       }
     }
+
+    const hopPods = podsByHopIdx.get(idx) ?? []
+    const hasRunningPod = hopPods.some((p) => p.status === 'running')
+    const isLatestHopForChat = Boolean(hop.chatId && latestHopIdxByChatId.get(hop.chatId) === idx)
+    const hasWorkingSession = Boolean(
+      hop.roleKind === 'bot' &&
+        ((isLatestHopForChat && hop.chatId && params.workingChatIds?.has(hop.chatId)) ||
+          (isLastHop && hop.botId && params.workingBotIds?.has(hop.botId)))
+    )
+
+    let visualState: RelayNodeVisualState
+    if (isLastHop) {
+      if (params.isWaitingOwner) {
+        visualState = 'waiting_owner'
+      } else if (params.terminalStatus === 'done') {
+        visualState = 'completed'
+      } else if (params.terminalStatus === 'canceled') {
+        visualState = 'canceled'
+      } else if (params.isTailWorking || hasRunningPod || hasWorkingSession) {
+        visualState = 'working'
+      } else {
+        visualState = 'waiting'
+      }
+    } else if (!params.terminalStatus && !params.isWaitingOwner && (hasRunningPod || hasWorkingSession)) {
+      visualState = 'working'
+    } else {
+      visualState = 'completed'
+    }
+
+    const hopChat =
+      hop.chatId && params.chatLookup ? params.chatLookup.get(hop.chatId)?.chat : undefined
+    const hopItem =
+      (hop.chatId && params.itemsByChatId ? params.itemsByChatId.get(hop.chatId) : undefined) ??
+      (hop.botId && params.taskKey && params.itemsByBotTaskKey
+        ? params.itemsByBotTaskKey.get(`${hop.botId}::${params.taskKey}`)
+        : undefined)
+
+    const rawItemTitle =
+      typeof hopItem?.title === 'string' && hopItem.title.trim() ? hopItem.title.trim() : ''
+    const cleanItemTitle = rawItemTitle
+      ? cleanPipelineTitle(rawItemTitle, params.taskKey ?? null, params.botsByNameLower)
+      : ''
+    const rawChatTitle =
+      hopChat?.home !== true && typeof hopChat?.title === 'string' && hopChat.title.trim()
+        ? hopChat.title.trim()
+        : ''
+    const cleanChatTitle = rawChatTitle
+      ? cleanPipelineTitle(rawChatTitle, params.taskKey ?? null, params.botsByNameLower)
+      : ''
+    const lastAsked = cleanSystemPromptText(hopChat?.lastAsked)
+      ? truncateSingleLine(cleanSystemPromptText(hopChat?.lastAsked), MAX_HANDOFF_SUMMARY_CHARS)
+      : ''
+
+    let assignmentSummary: string | null = null
+    if (hop.roleKind === 'owner') {
+      assignmentSummary = hop.handoffSummary || '发起需求'
+    } else if (isLastHop && params.currentAssignmentSummary) {
+      assignmentSummary = params.currentAssignmentSummary
+    } else {
+      assignmentSummary =
+        cleanItemTitle || hop.incomingSubject || cleanChatTitle || lastAsked || null
+    }
+
+    const chatLastSaid =
+      typeof hopChat?.lastSaid === 'string' && hopChat.lastSaid.trim()
+        ? hopChat.lastSaid.trim()
+        : null
+    const itemCloseNote =
+      typeof hopItem?.closeNote === 'string' && hopItem.closeNote.trim()
+        ? hopItem.closeNote.trim()
+        : null
+
+    let outputMarkdown: string | null = null
+    if (hop.roleKind === 'owner') {
+      outputMarkdown = hop.outgoingMarkdown || hop.handoffSummary || null
+    } else if (isLastHop && params.isWaitingOwner) {
+      outputMarkdown =
+        params.currentOutputMarkdown || chatLastSaid || itemCloseNote || hop.outgoingMarkdown || null
+    } else {
+      const preferCloseNote =
+        Boolean(itemCloseNote) &&
+        (!chatLastSaid ||
+          (params.terminalStatus != null && itemCloseNote!.length >= chatLastSaid.length))
+      outputMarkdown =
+        (preferCloseNote ? itemCloseNote : chatLastSaid) ||
+        itemCloseNote ||
+        chatLastSaid ||
+        (isLastHop ? params.currentOutputMarkdown ?? null : null) ||
+        hop.outgoingMarkdown ||
+        hopPods[0]?.taskSummary ||
+        hop.handoffSummary ||
+        null
+    }
+
+    const waitingNote =
+      visualState === 'waiting'
+        ? (isLastHop ? params.currentWaitingNote ?? null : null) ?? extractRawWaitText(hopItem?.wait)
+        : null
+
+    const itemLinks = hopItem ? extractExternalLinks(hopItem.links, [itemCloseNote ?? '']) : []
+    const mergedHopLinks = mergeLinks(
+      hop.links,
+      mergeLinks(itemLinks, extractExternalLinks(undefined, [outputMarkdown ?? '']))
+    )
+
     return {
       nodeId: `${hop.botId ?? 'origin'}:${idx}`,
       roleKind: hop.roleKind,
       botId: hop.botId,
       displayName: hop.displayName,
-      visualState: isLastBot ? 'active' : 'completed',
+      visualState,
       round: hop.round,
       chatId: hop.chatId,
       chatAvailable,
       handedOffAt: hop.handedOffAt,
       handoffSummary: hop.handoffSummary,
-      links: hop.links
+      links: mergedHopLinks,
+      assignmentSummary,
+      outputMarkdown,
+      waitingNote,
+      workerPods: hopPods
     }
   })
 
-  if (params.isWaitingOwner) {
-    nodes.push({
-      nodeId: `wait:${nodes.length}`,
-      roleKind: 'owner',
-      botId: null,
-      displayName: '等你拍板',
-      visualState: 'waiting_owner',
-      round: 1,
-      chatId: null,
-      chatAvailable: false,
-      handedOffAt: params.askedAt ?? params.updatedAt,
-      handoffSummary: null,
-      links: []
-    })
-  }
-
   return nodes
+}
+
+function isChatHome(
+  chatId: string | null,
+  rawChatKind: unknown,
+  chatLookup: ReadonlyMap<string, ChatLookupEntry>
+): boolean {
+  if (rawChatKind === 'home') {
+    return true
+  }
+  if (!chatId) {
+    return false
+  }
+  return chatLookup.get(chatId)?.chat.home === true
 }
 
 function collectChainEvents(params: {
   taskKey: string | null
   chatId: string | null
+  isHomeChat?: boolean
   allEvents: readonly NormalizedDispatchEvent[]
   chatLookup: ReadonlyMap<string, ChatLookupEntry>
+  chatTaskKeyByChatId?: ReadonlyMap<string, string>
 }): { events: NormalizedDispatchEvent[]; discoveredTaskKey: string | null } {
   let resolvedTaskKey = params.taskKey
   let resolvedThreadId: string | null = null
+  const targetIsHome =
+    params.isHomeChat ?? Boolean(params.chatId && params.chatLookup.get(params.chatId)?.chat.home === true)
   const ancestorChatIds = new Set<string>()
-  if (params.chatId) {
+  if (params.chatId && !targetIsHome) {
     ancestorChatIds.add(params.chatId)
   }
 
-  // Walk strictly backward from target chatId across non-home chats to discover
-  // taskKey/threadId without cross-contaminating sibling tasks dispatched from a shared home chat.
-  for (let pass = 0; pass < 4; pass++) {
+  const resolveEventTaskKey = (
+    ev: NormalizedDispatchEvent,
+    evFromChatId: string | null,
+    evToChatId: string | null
+  ): { evTaskKey: string | null; upstreamChatTaskKey: string | null } => {
+    const fromIsHome = Boolean(evFromChatId && params.chatLookup.get(evFromChatId)?.chat.home === true)
+    const toIsHome = Boolean(evToChatId && params.chatLookup.get(evToChatId)?.chat.home === true)
+    const upstreamChatTaskKey =
+      !fromIsHome && evFromChatId ? params.chatTaskKeyByChatId?.get(evFromChatId) ?? null : null
+    const targetChatTaskKey =
+      !toIsHome && evToChatId ? params.chatTaskKeyByChatId?.get(evToChatId) ?? null : null
+    const evTaskKey = ev.taskKey ?? upstreamChatTaskKey ?? targetChatTaskKey
+    return { evTaskKey, upstreamChatTaskKey }
+  }
+
+  const hasConflictingTaskKey = (candidateKey: string | null): boolean => {
+    if (!resolvedTaskKey || !candidateKey) {
+      return false
+    }
+    return candidateKey !== resolvedTaskKey
+  }
+
+  const hasCrossNamespaceConflict = (a: string | null, b: string | null): boolean => {
+    const nsA = extractTaskNamespace(a)
+    const nsB = extractTaskNamespace(b)
+    if (!nsA || !nsB) {
+      return false
+    }
+    return nsA !== nsB
+  }
+
+  for (let pass = 0; pass < 5; pass++) {
     let grew = false
     for (const ev of params.allEvents) {
-      if (resolvedTaskKey && ev.taskKey && ev.taskKey !== resolvedTaskKey) {
-        continue
-      }
       const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
       const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+      const { evTaskKey, upstreamChatTaskKey } = resolveEventTaskKey(ev, evFromChatId, evToChatId)
+
+      if (hasConflictingTaskKey(ev.taskKey) || hasConflictingTaskKey(upstreamChatTaskKey)) {
+        continue
+      }
+      if (resolvedTaskKey && hasCrossNamespaceConflict(resolvedTaskKey, evTaskKey)) {
+        continue
+      }
+
       const matchesTask = Boolean(resolvedTaskKey && ev.taskKey === resolvedTaskKey)
-      const matchesThread = Boolean(resolvedThreadId && ev.threadId === resolvedThreadId)
+      const matchesThread = Boolean(
+        resolvedThreadId && ev.threadId === resolvedThreadId && !hasConflictingTaskKey(evTaskKey)
+      )
       const matchesTargetChat = Boolean(evToChatId && ancestorChatIds.has(evToChatId))
       if (!matchesTask && !matchesThread && !matchesTargetChat) {
         continue
       }
-      if (!resolvedTaskKey && ev.taskKey) {
-        resolvedTaskKey = ev.taskKey
+      if (!resolvedTaskKey && evTaskKey) {
+        resolvedTaskKey = evTaskKey
         grew = true
       }
       if (!resolvedThreadId && ev.threadId) {
@@ -1922,7 +2404,7 @@ function collectChainEvents(params: {
       }
       if (evFromChatId && !ancestorChatIds.has(evFromChatId)) {
         const isHome = params.chatLookup.get(evFromChatId)?.chat.home === true
-        if (!isHome) {
+        if (!isHome && !hasConflictingTaskKey(upstreamChatTaskKey)) {
           ancestorChatIds.add(evFromChatId)
           grew = true
         }
@@ -1936,25 +2418,34 @@ function collectChainEvents(params: {
   const matched = params.allEvents.filter((ev) => {
     const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
     const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+    const { evTaskKey, upstreamChatTaskKey } = resolveEventTaskKey(ev, evFromChatId, evToChatId)
+
     if (resolvedTaskKey) {
-      if (ev.taskKey) {
-        return ev.taskKey === resolvedTaskKey
+      if (hasConflictingTaskKey(ev.taskKey) || hasConflictingTaskKey(upstreamChatTaskKey)) {
+        return false
+      }
+      if (hasCrossNamespaceConflict(resolvedTaskKey, evTaskKey)) {
+        return false
+      }
+      if (ev.taskKey === resolvedTaskKey) {
+        return true
       }
       if (resolvedThreadId && ev.threadId === resolvedThreadId) {
         return true
       }
       return Boolean(
         (evToChatId && ancestorChatIds.has(evToChatId)) ||
-          (params.chatId && evFromChatId === params.chatId)
+          (!targetIsHome && params.chatId && evFromChatId === params.chatId)
       )
     }
-    if (resolvedThreadId) {
-      return !ev.taskKey && ev.threadId === resolvedThreadId
-    }
-    if (!params.chatId) {
+
+    if (ev.taskKey || upstreamChatTaskKey) {
       return false
     }
-    if (ev.taskKey) {
+    if (resolvedThreadId) {
+      return ev.threadId === resolvedThreadId
+    }
+    if (!params.chatId || targetIsHome) {
       return false
     }
     return Boolean(
@@ -1966,33 +2457,40 @@ function collectChainEvents(params: {
   return { events: matched, discoveredTaskKey: resolvedTaskKey }
 }
 
-function matchPodsForTask(params: {
+function matchPodRecordsForTask(params: {
   botId: string
   taskKey: string | null
   chatId: string | null
+  isHomeChat: boolean
+  ancestorChatIds?: ReadonlySet<string>
   itemNumber: number | null
   itemUid: string | null
   botItemCount: number
   podRecords: readonly WorktreePodRecord[]
   claimedPodIds: Set<string>
-}): WorkerPod[] {
-  const matched: WorkerPod[] = []
+}): WorktreePodRecord[] {
+  const matched: WorktreePodRecord[] = []
   for (const rec of params.podRecords) {
     if (params.claimedPodIds.has(rec.pod.podId)) {
+      continue
+    }
+    if (params.taskKey && rec.taskKey && params.taskKey !== rec.taskKey) {
       continue
     }
     const byItemNum = params.itemNumber !== null && rec.linkedItemNumbers.includes(params.itemNumber)
     const byItemUid = params.itemUid !== null && rec.linkedItemUids.includes(params.itemUid)
     const byChat =
       params.chatId !== null &&
-      (rec.parentChatId === params.chatId || rec.agentChatId === params.chatId)
+      ((!params.isHomeChat && rec.parentChatId === params.chatId) ||
+        rec.agentChatId === params.chatId ||
+        Boolean(rec.parentChatId && params.ancestorChatIds?.has(rec.parentChatId)))
     const byTaskKey = params.taskKey !== null && rec.taskKey === params.taskKey
     const bySingleBotTask =
-      rec.botId === params.botId && params.botItemCount === 1 && !rec.taskKey
+      rec.botId === params.botId && params.botItemCount === 1 && !rec.taskKey && !params.taskKey
 
     if (byItemNum || byItemUid || byChat || byTaskKey || bySingleBotTask) {
       params.claimedPodIds.add(rec.pod.podId)
-      matched.push(rec.pod)
+      matched.push(rec)
     }
   }
   return matched
@@ -2002,12 +2500,17 @@ export function aggregateDualZoneState(params: {
   bots: readonly RawBotSummary[]
   needsYouItems: readonly InboxItem[]
   activeItems: readonly { bot: RawBotSummary; rawItem: RawBotItem }[]
+  closedItems?: readonly { bot: RawBotSummary; rawItem: RawBotItem }[]
   messages: readonly RawOrchestrationMessage[]
   worktrees: readonly RawWorktreeEntry[]
   terminals?: readonly RawTerminalEntry[]
   chatsByBotId: ReadonlyMap<string, readonly RawBotChat[]>
   nowMs: number
-}): { items: InboxItem[]; activePipelines: ActivePipelineItem[] } {
+}): {
+  items: InboxItem[]
+  activePipelines: ActivePipelineItem[]
+  completedPipelines: CompletedPipelineItem[]
+} {
   const botsById = new Map(params.bots.map((b) => [b.id, b]))
   const botsByNameLower = new Map(params.bots.map((b) => [b.name.trim().toLowerCase(), b]))
 
@@ -2015,6 +2518,7 @@ export function aggregateDualZoneState(params: {
   const openChatIdsByBotId = new Map<string, Set<string>>()
   const fetchedChatsBotIds = new Set<string>()
   const chatTitleByChatId = new Map<string, string>()
+  const chatTaskKeyByChatId = new Map<string, string>()
 
   for (const [botId, chats] of params.chatsByBotId.entries()) {
     fetchedChatsBotIds.add(botId)
@@ -2027,7 +2531,14 @@ export function aggregateDualZoneState(params: {
       const cleanId = normalizeChatId(chat.id)
       chatLookup.set(cleanId, { botId, botName, chat })
       if (typeof chat.title === 'string' && chat.title.trim()) {
-        chatTitleByChatId.set(cleanId, chat.title.trim())
+        const cleanTitle = chat.title.trim()
+        chatTitleByChatId.set(cleanId, cleanTitle)
+        if (chat.home !== true) {
+          const ck = extractTaskKey(cleanTitle)
+          if (ck) {
+            chatTaskKeyByChatId.set(cleanId, ck)
+          }
+        }
       }
       if (chat.closed !== true) {
         openSet.add(cleanId)
@@ -2036,26 +2547,145 @@ export function aggregateDualZoneState(params: {
     openChatIdsByBotId.set(botId, openSet)
   }
 
+  const allCombinedRawPairs = [
+    ...params.activeItems,
+    ...(params.closedItems ?? [])
+  ]
+  const openActiveItems: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
+  const closedRawItems: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
+  const seenRawUids = new Set<string>()
+
+  const itemsByChatId = new Map<string, RawBotItem>()
+  const itemsByBotTaskKey = new Map<string, RawBotItem>()
+
+  const getItemTimestamp = (rawItem: RawBotItem): number =>
+    Math.max(
+      toEpochMs(rawItem.closedAt, 0),
+      toEpochMs(
+        rawItem.updatedAt,
+        toEpochMs(rawItem.lastActivityAt, toEpochMs(rawItem.createdAt, 0))
+      )
+    )
+
+  for (const pair of allCombinedRawPairs) {
+    if (!pair?.rawItem) {
+      continue
+    }
+    const uid = typeof pair.rawItem.uid === 'string' ? pair.rawItem.uid.trim() : ''
+    if (uid) {
+      if (seenRawUids.has(uid)) {
+        continue
+      }
+      seenRawUids.add(uid)
+    }
+    const st = pair.rawItem.status
+    if (st === 'in_progress' || st === 'waiting') {
+      openActiveItems.push(pair)
+    } else if (st === 'done' || st === 'canceled') {
+      closedRawItems.push(pair)
+    } else {
+      continue
+    }
+
+    const rawChatId = typeof pair.rawItem.chat?.id === 'string' ? pair.rawItem.chat.id : ''
+    const cleanChatId = rawChatId ? normalizeChatId(rawChatId) : null
+    const homeFlag = isChatHome(cleanChatId, pair.rawItem.chat?.kind, chatLookup)
+    const itemTitle = typeof pair.rawItem.title === 'string' ? pair.rawItem.title : ''
+    const itemChatTitle =
+      (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
+      (!homeFlag && cleanChatId ? chatTitleByChatId.get(cleanChatId) ?? '' : '')
+    const tk = extractTaskKey(itemTitle, itemChatTitle)
+
+    if (cleanChatId && !homeFlag) {
+      if (tk && !chatTaskKeyByChatId.has(cleanChatId)) {
+        chatTaskKeyByChatId.set(cleanChatId, tk)
+      }
+      const prev = itemsByChatId.get(cleanChatId)
+      if (!prev || getItemTimestamp(pair.rawItem) >= getItemTimestamp(prev)) {
+        itemsByChatId.set(cleanChatId, pair.rawItem)
+      }
+    }
+    if (tk) {
+      const btk = `${pair.bot.id}::${tk}`
+      const prev = itemsByBotTaskKey.get(btk)
+      if (!prev || getItemTimestamp(pair.rawItem) >= getItemTimestamp(prev)) {
+        itemsByBotTaskKey.set(btk, pair.rawItem)
+      }
+    }
+  }
+
+  for (const item of params.needsYouItems) {
+    const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
+    const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
+    const tk = item.taskKey ?? extractTaskKey(item.title, chatTitle)
+    if (tk && !homeFlag && !chatTaskKeyByChatId.has(item.chatId)) {
+      chatTaskKeyByChatId.set(item.chatId, tk)
+    }
+  }
+
   const allEvents = extractOrchestrationRecords(params.messages, params.bots, chatLookup, params.nowMs)
+  for (const ev of allEvents) {
+    if (!ev.taskKey) {
+      continue
+    }
+    const toId = ev.toChatId ?? ev.toActor?.chatId ?? null
+    if (toId && !isChatHome(toId, undefined, chatLookup) && !chatTaskKeyByChatId.has(toId)) {
+      chatTaskKeyByChatId.set(toId, ev.taskKey)
+    }
+    const fromId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+    if (fromId && !isChatHome(fromId, undefined, chatLookup) && !chatTaskKeyByChatId.has(fromId)) {
+      chatTaskKeyByChatId.set(fromId, ev.taskKey)
+    }
+  }
+
   const podRecords = normalizeLocalWorktrees(
     params.worktrees,
     params.bots,
     params.nowMs,
     params.terminals ?? []
   )
-  const claimedPodIds = new Set<string>()
+  const botHomeSignals = extractBotHomeWorkingSignals(
+    params.worktrees,
+    params.bots,
+    chatLookup,
+    params.nowMs
+  )
+  const consumedSignalKeys = new Set<string>()
+  const workingChatIds = new Set<string>()
+  const workingTaskKeys = new Set<string>()
+  for (const sig of botHomeSignals) {
+    if (sig.chatId && !sig.isHomeChat) {
+      workingChatIds.add(sig.chatId)
+    }
+    if (sig.taskKey) {
+      workingTaskKeys.add(sig.taskKey)
+    }
+  }
 
+  const runningPodTaskKeys = new Set<string>()
+  const runningPodChatIds = new Set<string>()
+  for (const rec of podRecords) {
+    if (rec.pod.status === 'running') {
+      if (rec.taskKey) {
+        runningPodTaskKeys.add(rec.taskKey)
+      }
+      if (rec.parentChatId && !isChatHome(rec.parentChatId, undefined, chatLookup)) {
+        runningPodChatIds.add(rec.parentChatId)
+      }
+      if (rec.agentChatId && !isChatHome(rec.agentChatId, undefined, chatLookup)) {
+        runningPodChatIds.add(rec.agentChatId)
+      }
+    }
+  }
+
+  const claimedPodIds = new Set<string>()
   const upperItemUids = new Set<string>()
   const upperPipelineKeys = new Set<string>()
 
-  // Count total items per bot so single-task fallback pod binding stays deterministic
   const itemCountByBot = new Map<string, number>()
   for (const item of params.needsYouItems) {
     itemCountByBot.set(item.botId, (itemCountByBot.get(item.botId) ?? 0) + 1)
   }
-  const openActiveItems = params.activeItems.filter(
-    ({ rawItem }) => rawItem && (rawItem.status === 'in_progress' || rawItem.status === 'waiting')
-  )
   for (const { bot } of openActiveItems) {
     itemCountByBot.set(bot.id, (itemCountByBot.get(bot.id) ?? 0) + 1)
   }
@@ -2063,13 +2693,16 @@ export function aggregateDualZoneState(params: {
   // 1. Enrich Upper Zone (Needs You) items
   const enrichedItems: InboxItem[] = params.needsYouItems.map((item) => {
     upperItemUids.add(item.uid)
-    const chatTitle = chatTitleByChatId.get(item.chatId) ?? ''
-    const initialTaskKey = item.taskKey ?? extractTaskKey(item.title, chatTitle, item.context)
+    const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
+    const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
+    const initialTaskKey = item.taskKey ?? extractTaskKey(item.title, chatTitle)
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
       chatId: item.chatId,
+      isHomeChat: homeFlag,
       allEvents,
-      chatLookup
+      chatLookup,
+      chatTaskKeyByChatId
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
@@ -2082,16 +2715,40 @@ export function aggregateDualZoneState(params: {
     })
     upperPipelineKeys.add(pipelineKey)
 
-    const workerPods = matchPodsForTask({
+    for (const sig of botHomeSignals) {
+      if (
+        (!homeFlag && sig.chatId === item.chatId) ||
+        (taskKey && sig.taskKey === taskKey)
+      ) {
+        consumedSignalKeys.add(sig.signalKey)
+      }
+    }
+
+    const chainChatIds = new Set<string>()
+    if (!homeFlag) {
+      chainChatIds.add(item.chatId)
+    }
+    for (const ev of events) {
+      const f = ev.fromChatId ?? ev.fromActor?.chatId
+      const t = ev.toChatId ?? ev.toActor?.chatId
+      if (f && !isChatHome(f, undefined, chatLookup)) chainChatIds.add(f)
+      if (t && !isChatHome(t, undefined, chatLookup)) chainChatIds.add(t)
+    }
+
+    const matchedPodRecs = matchPodRecordsForTask({
       botId: item.botId,
       taskKey,
       chatId: item.chatId,
+      isHomeChat: homeFlag,
+      ancestorChatIds: chainChatIds,
       itemNumber: item.number,
       itemUid: item.uid,
       botItemCount: itemCountByBot.get(item.botId) ?? 1,
       podRecords,
       claimedPodIds
     })
+    const workerPods = matchedPodRecs.map((r) => r.pod)
+    const cleanTitle = cleanPipelineTitle(item.title, taskKey, botsByNameLower)
 
     const relayChain = buildRelayChain({
       currentBot: { id: item.botId, name: item.botName },
@@ -2104,7 +2761,15 @@ export function aggregateDualZoneState(params: {
       botsByNameLower,
       openChatIdsByBotId,
       fetchedChatsBotIds,
-      currentSummary: truncateSingleLine(item.title, MAX_HANDOFF_SUMMARY_CHARS)
+      currentSummary: truncateSingleLine(cleanTitle, MAX_HANDOFF_SUMMARY_CHARS),
+      currentAssignmentSummary: cleanTitle,
+      currentOutputMarkdown: item.context || null,
+      chatLookup,
+      itemsByChatId,
+      itemsByBotTaskKey,
+      taskKey,
+      podRecords: matchedPodRecs,
+      workingChatIds
     })
 
     return {
@@ -2115,53 +2780,48 @@ export function aggregateDualZoneState(params: {
     }
   })
 
-  // 2. Build Lower Zone (Active Pipelines) from in_progress / waiting items
-  // Sort descending by updatedAt before pipelineKey deduplication so shared multi-bot tasks retain the latest active stage
-  const activePipelines: ActivePipelineItem[] = []
-  const seenLowerKeys = new Set<string>()
-  const getRawActiveSortTimestamp = (rawItem: RawBotItem): number =>
-    toEpochMs(
-      rawItem.updatedAt,
-      toEpochMs(rawItem.lastActivityAt, toEpochMs(rawItem.createdAt, 0))
-    )
-  const sortedOpenActiveItems = [...openActiveItems].sort((a, b) => {
-    const timeDiff = getRawActiveSortTimestamp(b.rawItem) - getRawActiveSortTimestamp(a.rawItem)
-    if (timeDiff !== 0) {
-      return timeDiff
-    }
-    const uidA = typeof a.rawItem.uid === 'string' ? a.rawItem.uid : ''
-    const uidB = typeof b.rawItem.uid === 'string' ? b.rawItem.uid : ''
-    if (uidA !== uidB) {
-      return uidA.localeCompare(uidB)
-    }
-    return a.bot.id.localeCompare(b.bot.id)
-  })
+  type PreparedRawCandidate = {
+    bot: RawBotSummary
+    rawItem: RawBotItem
+    uid: string
+    number: number | null
+    chatId: string | null
+    isHome: boolean
+    rawChatTitle: string
+    rawTitle: string
+    description: string
+    taskKey: string | null
+    events: NormalizedDispatchEvent[]
+    pipelineKey: string
+    timestamp: number
+  }
 
-  for (const { bot, rawItem } of sortedOpenActiveItems) {
+  const prepareCandidate = (pair: { bot: RawBotSummary; rawItem: RawBotItem }): PreparedRawCandidate => {
+    const { bot, rawItem } = pair
     const uid = typeof rawItem.uid === 'string' ? rawItem.uid.trim() : ''
-    if (uid && upperItemUids.has(uid)) {
-      continue
-    }
-    const number = typeof rawItem.number === 'number' && Number.isFinite(rawItem.number) ? rawItem.number : null
+    const number =
+      typeof rawItem.number === 'number' && Number.isFinite(rawItem.number) ? rawItem.number : null
     const rawChatId = typeof rawItem.chat?.id === 'string' ? rawItem.chat.id : ''
     const chatId = rawChatId ? normalizeChatId(rawChatId) : null
+    const isHome = isChatHome(chatId, rawItem.chat?.kind, chatLookup)
     const rawChatTitle =
-      (typeof rawItem.chat?.title === 'string' ? rawItem.chat.title.trim() : '') ||
-      (chatId ? chatTitleByChatId.get(chatId) ?? '' : '')
+      (!isHome && typeof rawItem.chat?.title === 'string' ? rawItem.chat.title.trim() : '') ||
+      (!isHome && chatId ? chatTitleByChatId.get(chatId) ?? '' : '')
     const rawTitle =
       typeof rawItem.title === 'string' && rawItem.title.trim()
         ? rawItem.title.trim()
         : number !== null
           ? `Item #${number}`
-          : '进行中任务'
+          : '任务'
     const description = typeof rawItem.description === 'string' ? rawItem.description : ''
-
-    const initialTaskKey = extractTaskKey(rawTitle, rawChatTitle, description)
+    const initialTaskKey = extractTaskKey(rawTitle, rawChatTitle)
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
       chatId,
+      isHomeChat: isHome,
       allEvents,
-      chatLookup
+      chatLookup,
+      chatTaskKeyByChatId
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
@@ -2172,63 +2832,217 @@ export function aggregateDualZoneState(params: {
       chatId,
       fallbackId: uid || (number !== null ? String(number) : null)
     })
+    const timestamp = getItemTimestamp(rawItem)
+    return {
+      bot,
+      rawItem,
+      uid,
+      number,
+      chatId,
+      isHome,
+      rawChatTitle,
+      rawTitle,
+      description,
+      taskKey,
+      events,
+      pipelineKey,
+      timestamp
+    }
+  }
 
-    if (upperPipelineKeys.has(pipelineKey) || seenLowerKeys.has(pipelineKey)) {
+  const preparedOpen = openActiveItems
+    .map(prepareCandidate)
+    .filter((c) => !(c.uid && upperItemUids.has(c.uid)))
+  const preparedClosed = closedRawItems.map(prepareCandidate)
+
+  const latestClosedByPipelineKey = new Map<string, PreparedRawCandidate>()
+  for (const c of preparedClosed) {
+    const prev = latestClosedByPipelineKey.get(c.pipelineKey)
+    if (!prev || c.timestamp > prev.timestamp) {
+      latestClosedByPipelineKey.set(c.pipelineKey, c)
+    }
+  }
+
+  const rolledUpCompletedKeys = new Set<string>()
+  for (const [pKey, closedCand] of latestClosedByPipelineKey.entries()) {
+    if (upperPipelineKeys.has(pKey)) {
       continue
     }
-    seenLowerKeys.add(pipelineKey)
+    const tk = closedCand.taskKey
+    if (tk && (workingTaskKeys.has(tk) || runningPodTaskKeys.has(tk))) {
+      continue
+    }
+    const openForKey = preparedOpen.filter((o) => o.pipelineKey === pKey)
+    if (openForKey.length === 0) {
+      rolledUpCompletedKeys.add(pKey)
+      continue
+    }
+    const hasLiveChatOrPod = openForKey.some(
+      (o) =>
+        Boolean(o.chatId && !o.isHome && (workingChatIds.has(o.chatId) || runningPodChatIds.has(o.chatId)))
+    )
+    if (hasLiveChatOrPod) {
+      continue
+    }
+    const hasNewerInProgress = openForKey.some(
+      (o) => o.rawItem.status === 'in_progress' && o.timestamp > closedCand.timestamp
+    )
+    if (hasNewerInProgress) {
+      continue
+    }
+    const allOpenAreOlderOrUpstreamWaiting = openForKey.every((o) => {
+      if (o.timestamp <= closedCand.timestamp) {
+        return true
+      }
+      if (o.rawItem.status !== 'waiting') {
+        return false
+      }
+      const handedOffDownstream = closedCand.events.some(
+        (ev) => ev.fromActor?.botId === o.bot.id && ev.toActor?.botId !== o.bot.id
+      )
+      const receivedAfterClose = closedCand.events.some(
+        (ev) => ev.toActor?.botId === o.bot.id && ev.timestamp > closedCand.timestamp
+      )
+      return handedOffDownstream && !receivedAfterClose
+    })
+    if (allOpenAreOlderOrUpstreamWaiting) {
+      rolledUpCompletedKeys.add(pKey)
+    }
+  }
 
-    const updatedAt = toEpochMs(rawItem.updatedAt, toEpochMs(rawItem.lastActivityAt, params.nowMs))
-    const workerPods = matchPodsForTask({
-      botId: bot.id,
-      taskKey,
-      chatId,
-      itemNumber: number,
-      itemUid: uid || null,
-      botItemCount: itemCountByBot.get(bot.id) ?? 1,
+  // 2. Build Middle Zone (Active Pipelines) from truly active / waiting items
+  const activePipelines: ActivePipelineItem[] = []
+  const seenLowerKeys = new Set<string>()
+  const sortedOpen = [...preparedOpen].sort((a, b) => {
+    const timeDiff = b.timestamp - a.timestamp
+    if (timeDiff !== 0) {
+      return timeDiff
+    }
+    if (a.uid !== b.uid) {
+      return a.uid.localeCompare(b.uid)
+    }
+    return a.bot.id.localeCompare(b.bot.id)
+  })
+
+  for (const cand of sortedOpen) {
+    if (
+      upperPipelineKeys.has(cand.pipelineKey) ||
+      rolledUpCompletedKeys.has(cand.pipelineKey) ||
+      seenLowerKeys.has(cand.pipelineKey)
+    ) {
+      continue
+    }
+    seenLowerKeys.add(cand.pipelineKey)
+
+    const chainChatIds = new Set<string>()
+    if (cand.chatId && !cand.isHome) {
+      chainChatIds.add(cand.chatId)
+    }
+    for (const ev of cand.events) {
+      const f = ev.fromChatId ?? ev.fromActor?.chatId
+      const t = ev.toChatId ?? ev.toActor?.chatId
+      if (f && !isChatHome(f, undefined, chatLookup)) chainChatIds.add(f)
+      if (t && !isChatHome(t, undefined, chatLookup)) chainChatIds.add(t)
+    }
+
+    const matchedPodRecs = matchPodRecordsForTask({
+      botId: cand.bot.id,
+      taskKey: cand.taskKey,
+      chatId: cand.chatId,
+      isHomeChat: cand.isHome,
+      ancestorChatIds: chainChatIds,
+      itemNumber: cand.number,
+      itemUid: cand.uid || null,
+      botItemCount: itemCountByBot.get(cand.bot.id) ?? 1,
       podRecords,
       claimedPodIds
     })
+    const workerPods = matchedPodRecs.map((r) => r.pod)
+    const hasRunningPod = workerPods.some((p) => p.status === 'running')
 
-    const status: ActivePipelineStatus =
-      workerPods.length > 0
-        ? 'worker_running'
-        : rawItem.status === 'waiting'
+    const matchedSignals: BotHomeWorkingSignal[] = []
+    for (const sig of botHomeSignals) {
+      if (consumedSignalKeys.has(sig.signalKey)) {
+        continue
+      }
+      const matchByChat = Boolean(
+        sig.chatId && !sig.isHomeChat && (sig.chatId === cand.chatId || chainChatIds.has(sig.chatId))
+      )
+      const matchByTask = Boolean(cand.taskKey && sig.taskKey === cand.taskKey)
+      const matchBySingleBot =
+        sig.botId === cand.bot.id &&
+        (itemCountByBot.get(cand.bot.id) ?? 0) === 1 &&
+        !sig.taskKey &&
+        (sig.isHomeChat || !sig.chatId || sig.chatId === cand.chatId || !chatLookup.has(sig.chatId))
+      if (matchByChat || matchByTask || matchBySingleBot) {
+        consumedSignalKeys.add(sig.signalKey)
+        matchedSignals.push(sig)
+      }
+    }
+
+    const workingBotIdsForPipe = new Set(matchedSignals.map((s) => s.botId))
+    const isTailWorking =
+      hasRunningPod ||
+      workingBotIdsForPipe.has(cand.bot.id) ||
+      Boolean(cand.chatId && !cand.isHome && workingChatIds.has(cand.chatId))
+
+    const status: ActivePipelineStatus = hasRunningPod
+      ? 'worker_running'
+      : isTailWorking
+        ? 'working'
+        : cand.rawItem.status === 'waiting'
           ? 'waiting'
           : 'in_progress'
 
-    const cleanTitle = cleanPipelineTitle(rawTitle, taskKey, botsByNameLower)
+    const updatedAt = Math.max(
+      toEpochMs(cand.rawItem.updatedAt, toEpochMs(cand.rawItem.lastActivityAt, params.nowMs)),
+      ...matchedSignals.map((s) => s.updatedAt)
+    )
+    const cleanTitle = cleanPipelineTitle(cand.rawTitle, cand.taskKey, botsByNameLower)
+    const rawWaitNote = extractRawWaitText(cand.rawItem.wait)
+    const waitingNote = !isTailWorking ? rawWaitNote : null
+    const tailSignal = matchedSignals.find((s) => s.botId === cand.bot.id) ?? null
+
     const relayChain = buildRelayChain({
-      currentBot: { id: bot.id, name: bot.name },
-      currentChatId: chatId,
+      currentBot: { id: cand.bot.id, name: cand.bot.name },
+      currentChatId: cand.chatId,
       isWaitingOwner: false,
+      isTailWorking,
       updatedAt,
-      events,
-      titleCandidates: [rawChatTitle, rawTitle],
+      events: cand.events,
+      titleCandidates: [cand.rawChatTitle, cand.rawTitle],
       botsByNameLower,
       openChatIdsByBotId,
       fetchedChatsBotIds,
       currentSummary:
-        workerPods[0]?.taskSummary || truncateSingleLine(cleanTitle, MAX_HANDOFF_SUMMARY_CHARS)
+        workerPods[0]?.taskSummary ||
+        truncateSingleLine(cleanTitle, MAX_HANDOFF_SUMMARY_CHARS) ||
+        tailSignal?.questionSummary,
+      currentAssignmentSummary: cleanTitle || tailSignal?.questionSummary,
+      currentOutputMarkdown: tailSignal?.latestReply ?? null,
+      currentWaitingNote: waitingNote,
+      chatLookup,
+      itemsByChatId,
+      itemsByBotTaskKey,
+      taskKey: cand.taskKey,
+      podRecords: matchedPodRecs,
+      workingChatIds,
+      workingBotIds: workingBotIdsForPipe
     })
 
-    const itemLinks = extractExternalLinks(rawItem.links, [description])
+    const itemLinks = extractExternalLinks(cand.rawItem.links, [cand.description])
     const chainLinks = relayChain.flatMap((n) => n.links)
     const externalLinks = mergeLinks(itemLinks, chainLinks)
-    const waitingNote =
-      status === 'waiting'
-        ? truncateSingleLine(description || '等待外部事件或依赖完成', MAX_HANDOFF_SUMMARY_CHARS)
-        : null
 
     activePipelines.push({
-      pipelineKey,
-      taskKey,
+      pipelineKey: cand.pipelineKey,
+      taskKey: cand.taskKey,
       title: cleanTitle,
       status,
-      currentBotId: bot.id,
-      currentBotName: bot.name,
-      currentChatId: chatId,
-      itemNumber: number,
+      currentBotId: cand.bot.id,
+      currentBotName: cand.bot.name,
+      currentChatId: cand.chatId,
+      itemNumber: cand.number,
       relayChain,
       workerPods,
       waitingNote,
@@ -2237,7 +3051,7 @@ export function aggregateDualZoneState(params: {
     })
   }
 
-  // 3. Build Lower Zone entries for active WorkerPods without a matching Bot Item
+  // 3. Build Middle Zone entries for active WorkerPods without a matching Bot Item
   const orphanPodsByGroup = new Map<string, WorktreePodRecord[]>()
   for (const rec of podRecords) {
     if (claimedPodIds.has(rec.pod.podId)) {
@@ -2256,12 +3070,15 @@ export function aggregateDualZoneState(params: {
       ? botsById.get(head.botId) ?? { id: head.botId, name: head.botName ?? head.botId }
       : { id: head.botName ?? 'worker', name: head.botName ?? 'Worker' }
     const chatId = head.parentChatId ?? head.agentChatId
-    const chatTitle = chatId ? chatTitleByChatId.get(chatId) ?? '' : ''
+    const isHome = isChatHome(chatId, undefined, chatLookup)
+    const chatTitle = !isHome && chatId ? chatTitleByChatId.get(chatId) ?? '' : ''
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: head.taskKey,
       chatId,
+      isHomeChat: isHome,
       allEvents,
-      chatLookup
+      chatLookup,
+      chatTaskKeyByChatId
     })
     const taskKey = discoveredTaskKey ?? head.taskKey
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
@@ -2277,21 +3094,32 @@ export function aggregateDualZoneState(params: {
       continue
     }
     seenLowerKeys.add(pipelineKey)
+    rolledUpCompletedKeys.delete(pipelineKey)
 
     const updatedAt = Math.max(...group.map((g) => g.pod.startedAt))
     const rawTitle = head.pod.taskSummary || chatTitle || '正在执行任务'
     const title = cleanPipelineTitle(rawTitle, taskKey, botsByNameLower)
+    const hasRunningPod = group.some((g) => g.pod.status === 'running')
+
     const relayChain = buildRelayChain({
       currentBot: { id: bot.id, name: bot.name },
       currentChatId: chatId,
       isWaitingOwner: false,
+      isTailWorking: hasRunningPod,
       updatedAt,
       events,
       titleCandidates: [chatTitle, head.pod.taskSummary],
       botsByNameLower,
       openChatIdsByBotId,
       fetchedChatsBotIds,
-      currentSummary: head.pod.taskSummary
+      currentSummary: head.pod.taskSummary,
+      currentAssignmentSummary: title,
+      chatLookup,
+      itemsByChatId,
+      itemsByBotTaskKey,
+      taskKey,
+      podRecords: group,
+      workingChatIds
     })
     const externalLinks = relayChain.flatMap((n) => n.links)
 
@@ -2299,7 +3127,7 @@ export function aggregateDualZoneState(params: {
       pipelineKey,
       taskKey,
       title,
-      status: 'working',
+      status: hasRunningPod ? 'worker_running' : 'waiting',
       currentBotId: bot.id,
       currentBotName: bot.name,
       currentChatId: chatId,
@@ -2312,7 +3140,179 @@ export function aggregateDualZoneState(params: {
     })
   }
 
+  // 4. Build Middle Zone entries for standalone active `botHome` conversations (Bug 2 / AC-04)
+  for (const sig of botHomeSignals) {
+    if (consumedSignalKeys.has(sig.signalKey)) {
+      continue
+    }
+    const { events, discoveredTaskKey } = collectChainEvents({
+      taskKey: sig.taskKey,
+      chatId: sig.chatId,
+      isHomeChat: sig.isHomeChat,
+      allEvents,
+      chatLookup,
+      chatTaskKeyByChatId
+    })
+    const taskKey = discoveredTaskKey ?? sig.taskKey
+    const threadId = events.find((e) => e.threadId)?.threadId ?? null
+    const pipelineKey = extractPipelineKey({
+      taskKey,
+      threadId,
+      botId: sig.botId,
+      chatId: sig.chatId,
+      fallbackId: sig.signalKey
+    })
+    if (upperPipelineKeys.has(pipelineKey) || seenLowerKeys.has(pipelineKey)) {
+      continue
+    }
+    seenLowerKeys.add(pipelineKey)
+    rolledUpCompletedKeys.delete(pipelineKey)
+
+    const chatTitle = !sig.isHomeChat && sig.chatId ? chatTitleByChatId.get(sig.chatId) ?? '' : ''
+    const rawTitle = chatTitle || sig.questionSummary || `与 ${sig.botName} 对话中`
+    const title = cleanPipelineTitle(rawTitle, taskKey, botsByNameLower)
+
+    const relayChain = buildRelayChain({
+      currentBot: { id: sig.botId, name: sig.botName },
+      currentChatId: sig.chatId,
+      isWaitingOwner: false,
+      isTailWorking: true,
+      updatedAt: sig.updatedAt,
+      events,
+      titleCandidates: [chatTitle],
+      botsByNameLower,
+      openChatIdsByBotId,
+      fetchedChatsBotIds,
+      currentSummary: sig.questionSummary,
+      currentAssignmentSummary: sig.questionSummary,
+      currentOutputMarkdown: sig.latestReply,
+      chatLookup,
+      itemsByChatId,
+      itemsByBotTaskKey,
+      taskKey,
+      podRecords: [],
+      workingChatIds,
+      workingBotIds: new Set([sig.botId])
+    })
+    if (relayChain.length >= 2 && relayChain[0].roleKind === 'owner' && !relayChain[0].handoffSummary) {
+      relayChain[0] = {
+        ...relayChain[0],
+        handedOffAt: sig.startedAt,
+        handoffSummary: sig.questionSummary,
+        assignmentSummary: '发起对话提问',
+        outputMarkdown: sig.questionSummary
+      }
+    }
+
+    activePipelines.push({
+      pipelineKey,
+      taskKey,
+      title,
+      status: 'working',
+      currentBotId: sig.botId,
+      currentBotName: sig.botName,
+      currentChatId: sig.chatId,
+      itemNumber: null,
+      relayChain,
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: relayChain.flatMap((n) => n.links),
+      updatedAt: sig.updatedAt
+    })
+  }
+
   activePipelines.sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) {
+      return b.updatedAt - a.updatedAt
+    }
+    return a.pipelineKey.localeCompare(b.pipelineKey)
+  })
+
+  // 5. Build Bottom Zone (`🟢 已完成` completedPipelines): recent done/canceled within 7 days, max 20, DESC
+  const completedPipelines: CompletedPipelineItem[] = []
+  const seenCompletedKeys = new Set<string>()
+  const sortedClosed = [...preparedClosed].sort((a, b) => {
+    if (b.timestamp !== a.timestamp) {
+      return b.timestamp - a.timestamp
+    }
+    if (a.uid !== b.uid) {
+      return a.uid.localeCompare(b.uid)
+    }
+    return a.bot.id.localeCompare(b.bot.id)
+  })
+
+  for (const cand of sortedClosed) {
+    if (
+      upperPipelineKeys.has(cand.pipelineKey) ||
+      seenLowerKeys.has(cand.pipelineKey) ||
+      seenCompletedKeys.has(cand.pipelineKey)
+    ) {
+      continue
+    }
+    seenCompletedKeys.add(cand.pipelineKey)
+
+    const completedAt = toEpochMs(
+      cand.rawItem.closedAt,
+      toEpochMs(cand.rawItem.updatedAt, toEpochMs(cand.rawItem.lastActivityAt, 0))
+    )
+    if (completedAt <= 0 || params.nowMs - completedAt > COMPLETED_RETENTION_MS) {
+      continue
+    }
+
+    const status: CompletedPipelineStatus =
+      cand.rawItem.status === 'canceled' ? 'canceled' : 'done'
+    const closeNote =
+      typeof cand.rawItem.closeNote === 'string' && cand.rawItem.closeNote.trim()
+        ? cand.rawItem.closeNote.trim()
+        : null
+    const cleanTitle = cleanPipelineTitle(cand.rawTitle, cand.taskKey, botsByNameLower)
+
+    const relayChain = buildRelayChain({
+      currentBot: { id: cand.bot.id, name: cand.bot.name },
+      currentChatId: cand.chatId,
+      isWaitingOwner: false,
+      isTailWorking: false,
+      terminalStatus: status,
+      updatedAt: completedAt,
+      events: cand.events,
+      titleCandidates: [cand.rawChatTitle, cand.rawTitle],
+      botsByNameLower,
+      openChatIdsByBotId,
+      fetchedChatsBotIds,
+      currentSummary: closeNote
+        ? truncateSingleLine(closeNote, MAX_HANDOFF_SUMMARY_CHARS)
+        : truncateSingleLine(cleanTitle, MAX_HANDOFF_SUMMARY_CHARS),
+      currentAssignmentSummary: cleanTitle,
+      currentOutputMarkdown: closeNote,
+      chatLookup,
+      itemsByChatId,
+      itemsByBotTaskKey,
+      taskKey: cand.taskKey,
+      podRecords: []
+    })
+
+    const itemLinks = extractExternalLinks(cand.rawItem.links, [closeNote ?? '', cand.description])
+    const chainLinks = relayChain.flatMap((n) => n.links)
+    const externalLinks = mergeLinks(itemLinks, chainLinks)
+
+    completedPipelines.push({
+      pipelineKey: cand.pipelineKey,
+      taskKey: cand.taskKey,
+      title: cleanTitle,
+      status,
+      currentBotId: cand.bot.id,
+      currentBotName: cand.bot.name,
+      currentChatId: cand.chatId,
+      itemNumber: cand.number,
+      relayChain,
+      closeNote,
+      externalLinks,
+      completedAt,
+      updatedAt: completedAt
+    })
+  }
+
+  completedPipelines.sort((a, b) => {
     if (b.updatedAt !== a.updatedAt) {
       return b.updatedAt - a.updatedAt
     }
@@ -2321,6 +3321,9 @@ export function aggregateDualZoneState(params: {
 
   return {
     items: sortInboxItems(enrichedItems),
-    activePipelines
+    activePipelines,
+    completedPipelines: completedPipelines.slice(0, MAX_COMPLETED_PIPELINES)
   }
 }
+
+export const aggregateThreeZoneState = aggregateDualZoneState

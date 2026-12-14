@@ -1,0 +1,221 @@
+// @ts-check
+
+import { createPanelController } from './controller.mjs'
+
+function bootstrapPanel() {
+  const root = document.getElementById('app')
+  if (!root || typeof globalThis.orca === 'undefined') {
+    return
+  }
+
+  let isComposing = false
+
+  /**
+   * Updates the DOM while preserving active `<textarea>` focus, selection range, and scroll offset
+   * across background 15-second `inbox.updated` broadcasts.
+   * @param {string} html
+   */
+  const renderToDom = (html) => {
+    if (isComposing) {
+      return
+    }
+    const prevScrollTop = window.scrollY
+    const activeEl = document.activeElement
+    /** @type {{ uid: string; start: number | null; end: number | null; scrollTop: number } | null} */
+    let activeDraftState = null
+
+    if (activeEl instanceof HTMLTextAreaElement && activeEl.dataset.draftUid) {
+      activeDraftState = {
+        uid: activeEl.dataset.draftUid,
+        start: activeEl.selectionStart,
+        end: activeEl.selectionEnd,
+        scrollTop: activeEl.scrollTop
+      }
+    }
+
+    root.innerHTML = html
+
+    if (activeDraftState) {
+      const selector = `textarea[data-draft-uid="${CSS.escape(activeDraftState.uid)}"]`
+      const restored = root.querySelector(selector)
+      if (restored instanceof HTMLTextAreaElement && !restored.disabled) {
+        restored.focus({ preventScroll: true })
+        if (activeDraftState.start !== null && activeDraftState.end !== null) {
+          try {
+            restored.setSelectionRange(activeDraftState.start, activeDraftState.end)
+          } catch {
+            // ignore selection restore failure
+          }
+        }
+        restored.scrollTop = activeDraftState.scrollTop
+      }
+    }
+
+    window.scrollTo(0, prevScrollTop)
+  }
+
+  const ctrl = createPanelController({
+    orcaApi: globalThis.orca,
+    onRender: renderToDom
+  })
+
+  root.addEventListener('compositionstart', () => {
+    isComposing = true
+  })
+
+  root.addEventListener('compositionend', (ev) => {
+    isComposing = false
+    const target = ev.target
+    if (target instanceof HTMLTextAreaElement && target.dataset.draftUid) {
+      const uid = target.dataset.draftUid
+      ctrl.setDraft(uid, target.value, { silentDom: true })
+      syncSubmitButtonsForUid(root, uid, ctrl.canSubmitUid(uid))
+    }
+  })
+
+  root.addEventListener('input', (ev) => {
+    const target = ev.target
+    if (target instanceof HTMLTextAreaElement && target.dataset.draftUid) {
+      const uid = target.dataset.draftUid
+      ctrl.setDraft(uid, target.value, { silentDom: true })
+      syncSubmitButtonsForUid(root, uid, ctrl.canSubmitUid(uid))
+    }
+  })
+
+  root.addEventListener('keydown', (ev) => {
+    const target = ev.target
+    if (
+      target instanceof HTMLTextAreaElement &&
+      target.dataset.draftUid &&
+      ev.key === 'Enter' &&
+      (ev.metaKey || ev.ctrlKey) &&
+      !ev.isComposing
+    ) {
+      ev.preventDefault()
+      const uid = target.dataset.draftUid
+      void ctrl.submitSelectedOrDraft(uid, target.value)
+    }
+  })
+
+  root.addEventListener('change', (ev) => {
+    const target = ev.target
+    if (
+      target instanceof HTMLInputElement &&
+      target.type === 'checkbox' &&
+      target.dataset.action === 'toggle-multi'
+    ) {
+      const uid = target.dataset.uid ?? ''
+      const qIdx = Number(target.dataset.qIdx)
+      const optIdx = Number(target.dataset.optIdx)
+      if (uid && Number.isInteger(qIdx) && Number.isInteger(optIdx)) {
+        ctrl.toggleMultiOptionByIndex(uid, qIdx, optIdx, target.checked)
+      }
+    }
+  })
+
+  root.addEventListener('click', (ev) => {
+    const rawTarget = ev.target
+    if (!(rawTarget instanceof Element)) {
+      return
+    }
+    const actionEl = rawTarget.closest('[data-action]')
+    if (!(actionEl instanceof HTMLElement)) {
+      return
+    }
+    const action = actionEl.dataset.action
+
+    if (action === 'refresh') {
+      ev.preventDefault()
+      void ctrl.refresh()
+      return
+    }
+
+    if (action === 'select-node') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      const nodeId = actionEl.dataset.nodeId ?? ''
+      if (cardKey && nodeId) {
+        ctrl.selectNode(cardKey, nodeId)
+      }
+      return
+    }
+
+    if (action === 'open-chat') {
+      ev.preventDefault()
+      const botId = actionEl.dataset.botId ?? ''
+      const chatId = actionEl.dataset.chatId ?? ''
+      void ctrl.openChat(botId, chatId)
+      return
+    }
+
+    if (action === 'focus-worker') {
+      ev.preventDefault()
+      const terminalHandle = actionEl.dataset.terminalHandle || null
+      const worktreeId = actionEl.dataset.worktreeId || null
+      const workspaceKind =
+        actionEl.dataset.workspaceKind === 'folder-workspace' ? 'folder-workspace' : 'worktree'
+      void ctrl.focusWorker({ terminalHandle, worktreeId, workspaceKind })
+      return
+    }
+
+    if (action === 'open-external') {
+      ev.preventDefault()
+      const url = actionEl.dataset.url ?? ''
+      void ctrl.openExternal(url)
+      return
+    }
+
+    if (action === 'quick-reply') {
+      ev.preventDefault()
+      const uid = actionEl.dataset.uid ?? ''
+      const optIdx = Number(actionEl.dataset.optIdx)
+      if (uid && Number.isInteger(optIdx)) {
+        void ctrl.quickReplyByIndex(uid, optIdx)
+      }
+      return
+    }
+
+    if (action === 'select-single') {
+      ev.preventDefault()
+      const uid = actionEl.dataset.uid ?? ''
+      const qIdx = Number(actionEl.dataset.qIdx)
+      const optIdx = Number(actionEl.dataset.optIdx)
+      if (uid && Number.isInteger(qIdx) && Number.isInteger(optIdx)) {
+        ctrl.selectSingleOptionByIndex(uid, qIdx, optIdx)
+      }
+      return
+    }
+
+    if (action === 'submit-reply') {
+      ev.preventDefault()
+      const uid = actionEl.dataset.uid ?? ''
+      if (uid) {
+        void ctrl.submitSelectedOrDraft(uid)
+      }
+    }
+  })
+
+  window.addEventListener('pagehide', () => {
+    ctrl.dispose()
+  })
+
+  void ctrl.init()
+}
+
+/**
+ * @param {HTMLElement} root
+ * @param {string} uid
+ * @param {boolean} canSubmit
+ */
+function syncSubmitButtonsForUid(root, uid, canSubmit) {
+  const buttons = Array.from(
+    root.querySelectorAll(`button[data-submit-btn-uid="${CSS.escape(uid)}"]`)
+  )
+  for (const btn of buttons) {
+    if (btn instanceof HTMLButtonElement) {
+      btn.disabled = !canSubmit
+    }
+  }
+}
+
+bootstrapPanel()

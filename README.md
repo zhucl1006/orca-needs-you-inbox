@@ -12,9 +12,10 @@
 
 ## 核心特性
 
-- **单页双区同屏态势总览**：顶部单行态势栏实时展示 `🟠 N 待拍板 · 🔵 M 链路运行`，同屏呈现「待你拍板」与「正在执行」两区，自动隐藏闲置 `listening` Bot 与已结案事项，仅在 `0+0` 时展示全员待命空态。
-- **全路径串行接力链与返修溯源**：聚合任务号、`thread_id` 与标题前缀，流式折行展示从源头到当前节点的每一棒（支持三档视觉状态、`R2`/`R3` 返修轮次角标及「展开每棒记录」查看交接摘要与白名单外链）。
-- **内嵌 Worker 执行舱与精准聚焦**：在当前持有 Bot 下方直接展示活跃的子 `Worker` 执行舱（状态、分支、耗时与摘要），支持优先聚焦终端（`terminal switch`）或降级激活工作区（`worktree activate`），并支持按 `chatId` 精准深跳目标 Bot 子会话。
+- **单页三区同屏态势总览**：顶部单行态势栏实时展示 `🟠 N 待拍板 · 🔵 M 正在执行 · 🟢 K 已完成`（无 Tab），同屏依次呈现「待你拍板」、「正在执行」与「已完成」（聚合近 7 天内最多 20 条 `done`/`canceled` 链路按更新时间倒序，自动收拢上游遗留孤儿 `waiting` 旧单并隐藏纯闲置 Bot）。
+- **真实 Bot 头图与全路径流式折行接力链**：通过独立按需内存缓存 RPC 渲染本机各 Bot 真实圆形头图（缺失头像或发起人优雅回退为角色/首字母徽章，头像 Base64 绝不进入轮询广播或持久化缓存），自动折行展示每一棒名称、`R2`/`R3` 返修轮次与四态角标（已完成 `✓` / 真运行动态旋转蓝框 / 静态等待 `⏳` / 待拍板琥珀高亮）。
+- **点击联动节点检视器（Node Inspector）与安全 Markdown 排版**：卡片精简为「卡片头 ➔ 横向接力链 ➔ 选中节点内容检视区」三层结构；单击任一节点直接在下方切换查看该棒承接事项、真实产出结论（支持标题、加粗、列表、代码与白名单链接的 XSS 安全 Markdown 渲染）、专属子 `Worker` 执行舱（带 `[聚焦]` 按钮）与外链，仅点击检视区右上角 `[↗ 打开该会话]` 才精准跳转目标子会话。
+- **实时捕获 Bot 主会话对话（`botHome` 活跃信号）**：当直接与任一 Bot 对话且其处于 `working` 状态时，`🔵 正在执行` 实时展示该在途执行链路或点亮对应在途节点。
 - **局部数据源容错降级**：单数据源超时或失败仅顶部温和提示，保留已有待拍板与在途卡片交互不受影响。
 - **跨 Bot 自动聚合与排序**：定期巡检本机全部 Bot 待确认与在途事项，按最新更新时间倒序排列，长上下文自动折叠展示。
 - **底部状态栏实时指示器**：
@@ -111,19 +112,20 @@ orca plugin update zhucl1006.needs-you-inbox
 
 ## 目录结构与本地开发验证
 
-- [orca-plugin.json](orca-plugin.json)：Manifest v2 插件声明（元数据、视觉资产、面板、状态栏项、命令、设置与最小权限）
-- [src/protocol.ts](src/protocol.ts)：Worker 与面板之间的类型化 RPC 协议与存储键定义
-- [src/domain.ts](src/domain.ts)：纯函数领域逻辑（外链校验、问题解析、通知去重、Pending-Ack 对账与状态栏状态映射）
+- [orca-plugin.json](orca-plugin.json)：Manifest v2 插件声明（元数据、视觉资产、`panel/index.html` 面板、状态栏项、命令、设置与最小权限）
+- [src/protocol.ts](src/protocol.ts)：Worker 与面板之间的类型化 RPC 协议（含 `inbox.getBotAvatars`、`inbox.focusWorker`）与存储键定义
+- [src/domain.ts](src/domain.ts)：纯函数领域逻辑（标题/分支单号提取、跨团队防串台、接力链与实时会话归并、孤儿单收拢、Pending-Ack 对账与状态栏映射）
 - [src/cli.ts](src/cli.ts)：基于 `execFile` 的本机 `orca` CLI 调用封装与并发控制
-- [src/worker.ts](src/worker.ts)：后台轮询调度、乐观锁校验、批复投递与配置热更新
-- [src/panel.tsx](src/panel.tsx)：右侧栏声明式组件面板（加载态、空状态、待办卡片、降级提示与权限指引）
-- [src/panel.check.ts](src/panel.check.ts)：供 `orca plugin check` 使用的确定性离线渲染场景
+- [src/worker.ts](src/worker.ts)：后台三区轮询调度、按需内存缓存头像缩略图 RPC、乐观锁校验、批复投递与配置热更新
+- [panel/index.html](panel/index.html)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：右侧栏零构建沙盒 HTML 三区态势面板、Node Inspector 联动检视器与 XSS 安全 Markdown 渲染
+- [src/worker.test.ts](src/worker.test.ts)、[src/panel.test.ts](src/panel.test.ts)：单元与端到端自动化测试套件
 - [.github/workflows/release.yml](.github/workflows/release.yml)：GitHub Actions 门禁校验与自动发版流水线（合入 `main` 且 `orca-plugin.json` 版本号尚未发版时自动创建 `v<version>` Tag 与 GitHub Release）
 
 在仓库根目录执行以下命令完成本地校验与测试：
 
 ```sh
 orca plugin types .
+npx --yes --package=typescript@5.8.3 tsc --noEmit
 orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
