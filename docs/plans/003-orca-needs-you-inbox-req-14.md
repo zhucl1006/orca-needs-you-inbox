@@ -37,6 +37,7 @@
 
 | 时间 | 任务ID | 变更 | 操作人 | 备注 |
 |---|---|---|---|---|
+| 2026-12-14 21:55 | QA-R1 | 修复 BLOCKER-01 粘性吸顶失效并补齐护栏 | Developer | 将 `panel/styles.css` `html, body` 的 `overflow-x: hidden` 改为 `overflow-x: clip`，动态同步 `--ny-telemetry-offset` 避让高度，补充 CSS 防回归单测、Chromium `380x500` 滚动/跳转实测与 `AGENTS.md` 防复发护栏 |
 | 2026-12-14 21:24 | T01-T05 | 完成全部 TDD 实现、4 张全脱敏社区图重制与全量门禁校验 | Developer | 28/28 测试全绿，`tsc --noEmit` 0 错误，4 张 PNG 经 `read_file` 逐张核验无截断无敏感词 |
 | 2026-12-14 21:14 | INIT | 初始化计划并切出干净分支 | Developer | 基于 `origin/main` (`fef5cff`) 切出 `feat/orca-needs-you-inbox-req-14`，整合 AC-01..AC-06 制定 5 步串行 TDD 计划 |
 

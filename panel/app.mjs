@@ -62,6 +62,10 @@ function bootstrapPanel() {
         window.scrollTo({ top: 0, behavior: 'smooth' })
         return
       }
+      const barEl = root.querySelector('.telemetry-bar')
+      if (barEl instanceof HTMLElement && barEl.offsetHeight > 0) {
+        root.style.setProperty('--ny-telemetry-offset', `${Math.ceil(barEl.offsetHeight) + 8}px`)
+      }
       const sectionEl = root.querySelector(`#zone-${CSS.escape(zone)}`)
       if (sectionEl instanceof HTMLElement) {
         sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' })

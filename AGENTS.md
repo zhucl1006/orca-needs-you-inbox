@@ -35,3 +35,4 @@
 - **严禁对闲置 Bot 全量轮询 `bot chats`**：`bot chats --all` 仅对活跃、活跃 `botHome` 或近 7 天前 20 条已完成链路关联 Bot 按需受限并发拉取。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile(..., { shell: false })`；沙盒 HTML 面板所有动态文本必须经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验；`orca.log` 严禁打印批复正文或本机隐私路径。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI JSON 解析（如 `rawItem.wait` 为 `{ text, at }` 对象、`bot chats --all`、`worktree ps` 关联 `terminal list`）前必须以本机实跑输出核对；声明无参/可选参 RPC 必须写 `{ input: T | undefined; output: R }` 以满足 `orca` 严格类型推导。
+- [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下 html/body 同时设 overflow-x: hidden 会触发 body overflow-y: auto 滚动容器劫持，导致 position: sticky 吸顶失效）。

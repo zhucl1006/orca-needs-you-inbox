@@ -1026,4 +1026,56 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-14 AC-03 sticky guardrail: styles.css uses overflow-x: clip on html/body and keeps .telemetry-bar ancestors free of scroll-container overflow', async () => {
+    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const cssText = await fs.readFile(cssPath, 'utf8')
+    const strippedCss = cssText.replace(/\/\*[\s\S]*?\*\//g, '')
+
+    // Extract rules by selector block to verify html, body, #app, and .panel-container never hijack position: sticky
+    const ruleRe = /([^{}]+)\{([^{}]*)\}/g
+    let match: RegExpExecArray | null
+    let sawRootClip = false
+    let sawStickyTelemetry = false
+    let sawZoneScrollMargin = false
+
+    while ((match = ruleRe.exec(strippedCss)) !== null) {
+      const rawSelectors = match[1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const body = match[2]
+
+      const touchesStickyAncestor = rawSelectors.some(
+        (sel) =>
+          sel === 'html' ||
+          sel === 'body' ||
+          sel === '#app' ||
+          sel === '.panel-container'
+      )
+      if (touchesStickyAncestor) {
+        assert.equal(
+          /overflow(?:-[xy])?\s*:\s*(?:hidden|auto|scroll)\b/i.test(body),
+          false,
+          `sticky ancestor (${rawSelectors.join(', ')}) must never set overflow hidden/auto/scroll`
+        )
+        if (/overflow-x\s*:\s*clip\b/i.test(body)) {
+          sawRootClip = true
+        }
+      }
+
+      if (rawSelectors.includes('.telemetry-bar') && /position\s*:\s*sticky\b/i.test(body)) {
+        sawStickyTelemetry = true
+        assert.match(body, /top\s*:\s*0\b/)
+      }
+
+      if (rawSelectors.includes('.zone-section') && /scroll-margin-top\s*:/i.test(body)) {
+        sawZoneScrollMargin = true
+      }
+    }
+
+    assert.equal(sawRootClip, true, 'html/body must explicitly declare overflow-x: clip')
+    assert.equal(sawStickyTelemetry, true, '.telemetry-bar must declare position: sticky; top: 0')
+    assert.equal(sawZoneScrollMargin, true, '.zone-section must declare scroll-margin-top clearance')
+  })
 })

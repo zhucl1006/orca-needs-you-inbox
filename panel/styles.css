@@ -82,7 +82,7 @@ body {
   padding: 0;
   width: 100%;
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: var(--ny-bg);
   color: var(--ny-fg);
   font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -334,7 +334,7 @@ html.light .telemetry-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  scroll-margin-top: 52px;
+  scroll-margin-top: var(--ny-telemetry-offset, 56px);
 }
 
 .zone-heading {
