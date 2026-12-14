@@ -7,6 +7,7 @@ import {
   classifyLinkKind,
   computeStatusBarState,
   extractExternalLinks,
+  extractOrchestrationRecords,
   extractTaskKey,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
@@ -2162,7 +2163,13 @@ describe('worker & domain behavior', () => {
               to_handle: 'orca_session_id:chat-qa-10',
               thread_id: null,
               payload: JSON.stringify({
-                botRequest: { from: 'owner', for: 'qa-bot', kind: 'handoff' }
+                botRequest: {
+                  from: 'owner',
+                  for: 'your owner',
+                  kind: 'handoff: the job is yours now',
+                  answer: 'orca orchestration reply --id m-1',
+                  answerAppears: 'chat'
+                }
               }),
               subject: '[PROJ-77] 发起测试',
               body: '请排查回归用例',
@@ -2175,7 +2182,13 @@ describe('worker & domain behavior', () => {
               to_handle: 'orca_session_id:chat-dev-77',
               thread_id: null,
               payload: JSON.stringify({
-                botRequest: { from: 'qa-bot', for: 'dev-bot', kind: 'handoff' }
+                botRequest: {
+                  from: 'qa-bot',
+                  for: 'your owner',
+                  kind: 'handoff: the job is yours now',
+                  answer: 'orca orchestration reply --id m-2',
+                  answerAppears: 'chat'
+                }
               }),
               subject: '[PROJ-77] 派发开发修复',
               body: '转交 dev-bot 处理',
@@ -2432,82 +2445,146 @@ describe('worker & domain behavior', () => {
     await worker.deactivate()
   })
 
-  test('regression (Blocking-1): 3-hop taskless chain pm-bot(closed) -> dev-bot(closed) -> qa-bot(open) preserves all 3 hops with real CLI --all & botRequest.for shapes', async () => {
+  test('regression (Blocking-1): 3-hop taskless chain with real CLI botRequest.for==="your owner", partial bot chats degradation, and Phase 2 chatId-only discovery', async () => {
+    let failDevChats = false
+    let failQaChats = false
+
+    const realCliMessages = [
+      {
+        id: 'msg-hop-1',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-pm-closed',
+        to_handle: 'orca_session_id:chat-dev-closed',
+        thread_id: null,
+        subject: '整理验收范围并交接开发',
+        body: '请完成表单校验逻辑并在完成后转交测试',
+        payload: JSON.stringify({
+          botRequest: {
+            from: 'pm-bot',
+            for: 'your owner',
+            kind: 'handoff: the job is yours now',
+            answer: 'orca orchestration reply --id msg-hop-1',
+            answerAppears: 'chat'
+          }
+        }),
+        sequence: 1,
+        created_at: '2026-12-14T08:00:00Z'
+      },
+      {
+        id: 'msg-hop-1-ack',
+        type: 'status',
+        from_handle: 'orca_session_id:chat-dev-closed',
+        to_handle: 'run:run-pm-1',
+        thread_id: null,
+        subject: '已接收开发任务',
+        body: '开始实现表单校验逻辑',
+        payload: JSON.stringify({
+          botAnswer: {
+            from: 'dev-bot',
+            answers: ['accepted'],
+            next: 'implementing'
+          }
+        }),
+        sequence: 2,
+        created_at: '2026-12-14T08:05:00Z'
+      },
+      {
+        id: 'msg-hop-2',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-dev-closed',
+        to_handle: 'orca_session_id:chat-qa-open',
+        thread_id: null,
+        subject: '提交实现并交接 QA 回归',
+        body: '代码已推送至分支，请执行回归验收 https://github.com/example/repo/pull/55',
+        payload: JSON.stringify({
+          botRequest: {
+            from: 'dev-bot',
+            for: 'your owner',
+            kind: 'handoff: the job is yours now',
+            answer: 'orca orchestration reply --id msg-hop-2',
+            answerAppears: 'chat'
+          }
+        }),
+        sequence: 3,
+        created_at: '2026-12-14T08:15:00Z'
+      },
+      // Unrelated old task from idle-bot to dev-bot on a different closed chat -> must NOT leak or trigger idle-bot polling
+      {
+        id: 'msg-unrelated',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-idle-old',
+        to_handle: 'orca_session_id:chat-dev-other',
+        thread_id: null,
+        subject: '历史已完结巡检',
+        body: '与当前链路无关',
+        payload: JSON.stringify({
+          botRequest: {
+            from: 'idle-bot',
+            for: 'your owner',
+            kind: 'handoff: the job is yours now',
+            answer: 'orca orchestration reply --id msg-unrelated',
+            answerAppears: 'chat'
+          }
+        }),
+        sequence: 0,
+        created_at: '2026-12-13T08:00:00Z'
+      }
+    ]
+
+    const botsList = [
+      { id: 'bot-pm', name: 'pm-bot', paused: false },
+      { id: 'bot-dev', name: 'dev-bot', paused: false },
+      { id: 'bot-qa', name: 'qa-bot', paused: false },
+      { id: 'bot-idle', name: 'idle-bot', paused: false }
+    ]
+
+    // Scenario C (unit verification on Phase 2 parsedPreview): empty chatLookup yields toActor === null
+    // while preserving exact fromChatId / toChatId and rejecting "your owner" / "my owner" placeholders.
+    const previewEvents = extractOrchestrationRecords(
+      [
+        ...realCliMessages,
+        {
+          id: 'msg-placeholder-defense',
+          type: 'handoff',
+          from_handle: 'dispatch:orca_session_id:chat-dispatch-1',
+          to_handle: 'bot:  YOUR OWNER  ',
+          payload: JSON.stringify({
+            botRequest: {
+              from: '  My Owner  ',
+              for: 'your owner',
+              kind: 'handoff: the job is yours now'
+            }
+          }),
+          sequence: 9,
+          created_at: '2026-12-14T08:20:00Z'
+        }
+      ],
+      botsList,
+      new Map(),
+      1_700_000_100_000
+    )
+    const hop1Preview = previewEvents.find((e) => e.id === 'msg-hop-1')!
+    assert.equal(hop1Preview.fromChatId, 'chat-pm-closed')
+    assert.equal(hop1Preview.toChatId, 'chat-dev-closed')
+    assert.equal(hop1Preview.fromActor?.botId, 'bot-pm')
+    assert.equal(hop1Preview.toActor, null, 'toActor must be null when chatLookup is empty and botRequest.for is "your owner"')
+
+    const ackPreview = previewEvents.find((e) => e.id === 'msg-hop-1-ack')!
+    assert.equal(ackPreview.fromChatId, 'chat-dev-closed')
+    assert.equal(ackPreview.toChatId, null, 'run:* handle must not produce a chatId')
+    assert.equal(ackPreview.toActor, null)
+
+    const defensePreview = previewEvents.find((e) => e.id === 'msg-placeholder-defense')!
+    assert.equal(defensePreview.fromChatId, 'chat-dispatch-1')
+    assert.equal(defensePreview.fromActor, null, '"My Owner" placeholder must neither create a ghost bot nor insert owner "你"')
+    assert.equal(defensePreview.toActor, null, '"bot: YOUR OWNER" placeholder must be filtered out')
+
     const { runner, calls } = createFakeRunner((args) => {
       if (args[0] === 'bot' && args[1] === 'list') {
-        return okJson({
-          bots: [
-            { id: 'bot-pm', name: 'pm-bot', paused: false },
-            { id: 'bot-dev', name: 'dev-bot', paused: false },
-            { id: 'bot-qa', name: 'qa-bot', paused: false },
-            { id: 'bot-idle', name: 'idle-bot', paused: false }
-          ]
-        })
+        return okJson({ bots: botsList })
       }
       if (args[0] === 'orchestration' && args[1] === 'inbox') {
-        return okJson({
-          messages: [
-            {
-              id: 'msg-hop-1',
-              type: 'handoff',
-              from_handle: 'orca_session_id:chat-pm-closed',
-              to_handle: 'orca_session_id:chat-dev-closed',
-              thread_id: null,
-              subject: '整理验收范围并交接开发',
-              body: '请完成表单校验逻辑并在完成后转交测试',
-              payload: JSON.stringify({
-                botRequest: {
-                  from: 'pm-bot',
-                  for: 'dev-bot',
-                  kind: 'handoff',
-                  answer: 'orca orchestration send --to bot:pm-bot',
-                  answerAppears: 'chat'
-                }
-              }),
-              sequence: 1,
-              created_at: '2026-12-14T08:00:00Z'
-            },
-            {
-              id: 'msg-hop-2',
-              type: 'handoff',
-              from_handle: 'orca_session_id:chat-dev-closed',
-              to_handle: 'orca_session_id:chat-qa-open',
-              thread_id: null,
-              subject: '提交实现并交接 QA 回归',
-              body: '代码已推送至分支，请执行回归验收 https://github.com/example/repo/pull/55',
-              payload: JSON.stringify({
-                botRequest: {
-                  from: 'dev-bot',
-                  for: 'qa-bot',
-                  kind: 'handoff',
-                  answer: 'orca orchestration send --to bot:dev-bot',
-                  answerAppears: 'chat'
-                }
-              }),
-              sequence: 2,
-              created_at: '2026-12-14T08:15:00Z'
-            },
-            // Unrelated old task from idle-bot to dev-bot on a different closed chat -> must NOT leak or trigger idle-bot polling
-            {
-              id: 'msg-unrelated',
-              type: 'handoff',
-              from_handle: 'orca_session_id:chat-idle-old',
-              to_handle: 'orca_session_id:chat-dev-other',
-              thread_id: null,
-              subject: '历史已完结巡检',
-              body: '与当前链路无关',
-              payload: JSON.stringify({
-                botRequest: {
-                  from: 'idle-bot',
-                  for: 'dev-bot',
-                  kind: 'handoff'
-                }
-              }),
-              sequence: 0,
-              created_at: '2026-12-13T08:00:00Z'
-            }
-          ]
-        })
+        return okJson({ messages: realCliMessages })
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
         return okJson({ worktrees: [] })
@@ -2546,6 +2623,9 @@ describe('worker & domain behavior', () => {
           })
         }
         if (botId === 'bot-dev') {
+          if (failDevChats) {
+            return errJson('timeout', 'bot chats dev-bot timed out')
+          }
           return okJson({
             chats: [
               { id: 'chat-dev-home', title: 'Home', home: true, closed: false },
@@ -2556,6 +2636,9 @@ describe('worker & domain behavior', () => {
           })
         }
         if (botId === 'bot-qa') {
+          if (failQaChats) {
+            return errJson('timeout', 'bot chats qa-bot timed out')
+          }
           return okJson({
             chats: [
               { id: 'chat-qa-home', title: 'Home', home: true, closed: false },
@@ -2573,11 +2656,13 @@ describe('worker & domain behavior', () => {
     const worker = await mountWorker(workerModule, { host })
     try {
       await flushAsync()
-      const state = await worker.request('inbox.getState')
-      assert.equal(state.activePipelines.length, 1)
-      const pipe = state.activePipelines[0]
+      // Scenario A & Scenario C (integration): Phase 2 discovers bot-dev and bot-pm via toChatId/fromChatId
+      // even though toActor === null in parsedPreview, and renders all 3 hops with zero "your owner" nodes.
+      const stateA = await worker.request('inbox.getState')
+      assert.equal(stateA.activePipelines.length, 1)
+      const pipeA = stateA.activePipelines[0]
       assert.deepEqual(
-        pipe.relayChain.map((n) => `${n.displayName}:${n.visualState}:${n.chatAvailable}`),
+        pipeA.relayChain.map((n) => `${n.displayName}:${n.visualState}:${n.chatAvailable}`),
         [
           'pm-bot:completed:false',
           'dev-bot:completed:false',
@@ -2585,8 +2670,18 @@ describe('worker & domain behavior', () => {
         ]
       )
       assert.deepEqual(
-        pipe.relayChain.map((n) => n.chatId),
+        pipeA.relayChain.map((n) => n.chatId),
         ['chat-pm-closed', 'chat-dev-closed', 'chat-qa-open']
+      )
+      assert.equal(
+        pipeA.relayChain.some(
+          (n) =>
+            n.displayName.toLowerCase().includes('owner') ||
+            (n.botId ?? '').toLowerCase().includes('owner') ||
+            n.roleKind === 'owner'
+        ),
+        false,
+        'relayChain must never contain "your owner" or false "你" nodes'
       )
       const polledChatBots = calls
         .filter((c) => c.args[0] === 'bot' && c.args[1] === 'chats')
@@ -2596,6 +2691,55 @@ describe('worker & domain behavior', () => {
         })
         .sort()
       assert.deepEqual(polledChatBots, ['bot-dev', 'bot-pm', 'bot-qa'])
+
+      // Scenario B: dev-bot `bot chats` partial degradation (timeout/error) ->
+      // zero "your owner" ghost capsule, zero false "你", partialWarnings recorded, resolvable hops intact!
+      failDevChats = true
+      const stateB = await worker.request('inbox.refresh')
+      assert.equal(stateB.pollError, null)
+      assert.equal(
+        stateB.partialWarnings.some((w) => w.includes('dev-bot')),
+        true,
+        'dev-bot bot chats failure must be recorded in partialWarnings'
+      )
+      assert.equal(stateB.activePipelines.length, 1)
+      const pipeB = stateB.activePipelines[0]
+      assert.equal(
+        pipeB.relayChain.some(
+          (n) =>
+            n.displayName.toLowerCase().includes('owner') ||
+            (n.botId ?? '').toLowerCase().includes('owner') ||
+            n.roleKind === 'owner'
+        ),
+        false,
+        'degraded bot chats must never inject "your owner" or "你"'
+      )
+      assert.deepEqual(
+        pipeB.relayChain.map((n) => `${n.displayName}:${n.visualState}:${n.chatAvailable}`),
+        [
+          'pm-bot:completed:false',
+          'dev-bot:completed:false',
+          'qa-bot:active:true'
+        ]
+      )
+
+      // Scenario B2: both dev-bot and qa-bot `bot chats` degrade -> still zero "your owner" and zero "你"
+      failQaChats = true
+      const stateB2 = await worker.request('inbox.refresh')
+      const pipeB2 = stateB2.activePipelines[0]
+      assert.equal(
+        pipeB2.relayChain.some(
+          (n) =>
+            n.displayName.toLowerCase().includes('owner') ||
+            (n.botId ?? '').toLowerCase().includes('owner') ||
+            n.roleKind === 'owner'
+        ),
+        false
+      )
+      assert.deepEqual(
+        pipeB2.relayChain.map((n) => n.displayName),
+        ['pm-bot', 'dev-bot', 'qa-bot']
+      )
     } finally {
       await worker.deactivate()
     }
@@ -2742,6 +2886,98 @@ describe('worker & domain behavior', () => {
 
     const podGamma = pods.find((p) => p.taskKey === 'PROJ-203')!
     assert.equal(podGamma.pod.terminalHandle, null)
+
+    // 1b. Pass 2 uniqueness constraint:
+    // - Same worktreeId with 2 structured Agents + 1 unrelated pty-shell-1 terminal -> both keep terminalHandle: null
+    // - Same worktreeId with 1 structured Agent + 2 unclaimed terminals -> keeps terminalHandle: null
+    const ambiguousPods = normalizeLocalWorktrees(
+      [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'id:repo::/wt/two-agents-one-pty',
+          hostId: 'local',
+          bot: 'dev-bot',
+          botHome: false,
+          branch: 'refs/heads/feat/multi-agent',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-a1:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              conversationName: '[PROJ-204] 结构化代理 1'
+            },
+            {
+              paneKey: 'structured-agent-session-a2:pane',
+              state: 'working',
+              agentType: 'codex',
+              conversationName: '[PROJ-205] 结构化代理 2'
+            }
+          ]
+        },
+        {
+          workspaceKind: 'git',
+          worktreeId: 'id:repo::/wt/one-agent-two-ptys',
+          hostId: 'local',
+          bot: 'qa-bot',
+          botHome: false,
+          branch: 'refs/heads/feat/multi-pty',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-b1:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              conversationName: '[PROJ-206] 单代理双终端工作区'
+            }
+          ]
+        }
+      ],
+      bots,
+      1_700_000_000_000,
+      [
+        {
+          handle: 'term_unrelated_shell',
+          recordedPaneKey: 'pty-shell-1',
+          worktreeId: 'id:repo::/wt/two-agents-one-pty',
+          connected: true,
+          orphaned: false,
+          executionHostId: 'local'
+        },
+        {
+          handle: 'term_multi_1',
+          recordedPaneKey: 'pty-shell-a',
+          worktreeId: 'id:repo::/wt/one-agent-two-ptys',
+          connected: true,
+          orphaned: false,
+          executionHostId: 'local'
+        },
+        {
+          handle: 'term_multi_2',
+          recordedPaneKey: 'pty-shell-b',
+          worktreeId: 'id:repo::/wt/one-agent-two-ptys',
+          connected: true,
+          orphaned: false,
+          executionHostId: 'local'
+        }
+      ]
+    )
+    assert.equal(ambiguousPods.length, 3)
+    assert.equal(
+      ambiguousPods.find((p) => p.taskKey === 'PROJ-204')!.pod.terminalHandle,
+      null,
+      '2 unbound agents + 1 pty-shell-1 terminal must not bind unrelated shell to agent 1'
+    )
+    assert.equal(
+      ambiguousPods.find((p) => p.taskKey === 'PROJ-205')!.pod.terminalHandle,
+      null,
+      '2 unbound agents + 1 pty-shell-1 terminal must not bind unrelated shell to agent 2'
+    )
+    assert.equal(
+      ambiguousPods.find((p) => p.taskKey === 'PROJ-206')!.pod.terminalHandle,
+      null,
+      '1 unbound agent + 2 unclaimed terminals must stay null and fall back to worktree activate'
+    )
 
     // 2. Non-Blocking-2: Multi-bot items sharing the same pipelineKey keep the highest updatedAt regardless of input order
     const deduped = aggregateDualZoneState({

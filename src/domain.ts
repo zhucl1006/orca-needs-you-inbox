@@ -991,6 +991,8 @@ export type NormalizedDispatchEvent = {
   timestamp: number
   threadId: string | null
   taskKey: string | null
+  fromChatId: string | null
+  toChatId: string | null
   fromActor: ActorRef | null
   toActor: ActorRef | null
   summary: string | null
@@ -1027,12 +1029,43 @@ function normalizeMessagePayload(rawPayload: unknown): Record<string, unknown> |
   return null
 }
 
+const NON_BOT_PLACEHOLDERS = new Set(['your owner', 'my owner'])
+
+function isNonBotPlaceholder(raw: string): boolean {
+  const normalized = raw.trim().replace(/\s+/g, ' ').toLowerCase()
+  return NON_BOT_PLACEHOLDERS.has(normalized)
+}
+
 function stripHandlePrefix(handle: string): string {
   return handle
     .trim()
     .replace(/^dispatch:/, '')
     .replace(/^orca_session_id:/, '')
     .replace(/^chat:/, '')
+}
+
+function extractChatIdFromHandle(
+  rawHandle: unknown,
+  explicitChatId: string | null,
+  chatLookup: ReadonlyMap<string, ChatLookupEntry>
+): string | null {
+  if (explicitChatId) {
+    return explicitChatId
+  }
+  const handle = typeof rawHandle === 'string' ? rawHandle.trim() : ''
+  if (!handle) {
+    return null
+  }
+  const withoutDispatch = handle.replace(/^dispatch:/, '')
+  if (withoutDispatch.startsWith('orca_session_id:') || withoutDispatch.startsWith('chat:')) {
+    const clean = stripHandlePrefix(handle)
+    return clean || null
+  }
+  const clean = stripHandlePrefix(handle)
+  if (clean && chatLookup.has(clean)) {
+    return clean
+  }
+  return null
 }
 
 function resolveActor(
@@ -1047,6 +1080,10 @@ function resolveActor(
   const cleanHandle = handle ? stripHandlePrefix(handle) : ''
   const lowerHandle = handle.toLowerCase()
 
+  if (cleanHandle && isNonBotPlaceholder(cleanHandle)) {
+    return null
+  }
+
   if (lowerHandle === 'owner' || lowerHandle === 'user' || lowerHandle === 'human' || lowerHandle === '你') {
     return { roleKind: 'owner', botId: null, displayName: '你', chatId: null }
   }
@@ -1055,11 +1092,7 @@ function resolveActor(
     return null
   }
 
-  const chatId =
-    explicitChatId ||
-    (handle.startsWith('orca_session_id:') || handle.startsWith('chat:') || chatLookup.has(cleanHandle)
-      ? cleanHandle || null
-      : null)
+  const chatId = extractChatIdFromHandle(rawHandle, explicitChatId, chatLookup)
 
   if (chatId) {
     const chatHit = chatLookup.get(chatId)
@@ -1075,6 +1108,9 @@ function resolveActor(
 
   if (handle.startsWith('bot:')) {
     const botSelector = handle.slice(4).trim()
+    if (!botSelector || isNonBotPlaceholder(botSelector)) {
+      return null
+    }
     const matched = botsById.get(botSelector) ?? botsByNameLower.get(botSelector.toLowerCase())
     if (matched) {
       return {
@@ -1084,13 +1120,11 @@ function resolveActor(
         chatId
       }
     }
-    if (botSelector) {
-      return {
-        roleKind: 'bot',
-        botId: botSelector,
-        displayName: truncateSingleLine(botSelector, MAX_DISPLAY_NAME_CHARS),
-        chatId
-      }
+    return {
+      roleKind: 'bot',
+      botId: botSelector,
+      displayName: truncateSingleLine(botSelector, MAX_DISPLAY_NAME_CHARS),
+      chatId
     }
   }
 
@@ -1106,6 +1140,9 @@ function resolveActor(
 
   if (hintName) {
     const cleanHint = hintName.trim()
+    if (!cleanHint || isNonBotPlaceholder(cleanHint)) {
+      return null
+    }
     const lowerHint = cleanHint.toLowerCase()
     if (lowerHint === 'owner' || lowerHint === 'user' || lowerHint === 'human' || cleanHint === '你') {
       return { roleKind: 'owner', botId: null, displayName: '你', chatId: null }
@@ -1119,13 +1156,11 @@ function resolveActor(
         chatId
       }
     }
-    if (cleanHint) {
-      return {
-        roleKind: 'bot',
-        botId: cleanHint,
-        displayName: truncateSingleLine(cleanHint, MAX_DISPLAY_NAME_CHARS),
-        chatId
-      }
+    return {
+      roleKind: 'bot',
+      botId: cleanHint,
+      displayName: truncateSingleLine(cleanHint, MAX_DISPLAY_NAME_CHARS),
+      chatId
     }
   }
 
@@ -1167,16 +1202,6 @@ export function extractOrchestrationRecords(
         : typeof botAns?.from === 'string' && botAns.from.trim()
           ? botAns.from
           : null
-    const toHint =
-      typeof botReq?.for === 'string' && botReq.for.trim()
-        ? botReq.for
-        : typeof botAns?.for === 'string' && botAns.for.trim()
-          ? botAns.for
-          : typeof botReq?.to === 'string' && botReq.to.trim()
-            ? botReq.to
-            : typeof botAns?.to === 'string' && botAns.to.trim()
-              ? botAns.to
-              : null
 
     const rawThread =
       typeof msg.thread_id === 'string' && msg.thread_id.trim()
@@ -1189,11 +1214,15 @@ export function extractOrchestrationRecords(
               ? payloadObj.requestId.trim()
               : null
 
+    const rawFromHandle = msg.from_handle ?? msg.from
+    const rawToHandle = msg.to_handle ?? msg.to
     const explicitChatId =
       typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
+    const fromChatId = extractChatIdFromHandle(rawFromHandle, null, chatLookup)
+    const toChatId = extractChatIdFromHandle(rawToHandle, explicitChatId, chatLookup)
 
     const fromActor = resolveActor(
-      msg.from_handle ?? msg.from,
+      rawFromHandle,
       fromHint,
       null,
       botsById,
@@ -1201,8 +1230,8 @@ export function extractOrchestrationRecords(
       chatLookup
     )
     const toActor = resolveActor(
-      msg.to_handle ?? msg.to,
-      toHint,
+      rawToHandle,
+      null,
       explicitChatId,
       botsById,
       botsByNameLower,
@@ -1230,6 +1259,8 @@ export function extractOrchestrationRecords(
       timestamp,
       threadId: rawThread,
       taskKey,
+      fromChatId,
+      toChatId,
       fromActor,
       toActor,
       summary: summaryText || null,
@@ -1395,7 +1426,15 @@ function normalizeTerminalEntries(rawTerminals: readonly RawTerminalEntry[]): No
       active.push(entry)
     }
   }
-  return [...active, ...orphaned]
+  const ordered = [...active, ...orphaned]
+  const seenHandles = new Set<string>()
+  return ordered.filter((entry) => {
+    if (seenHandles.has(entry.handle)) {
+      return false
+    }
+    seenHandles.add(entry.handle)
+    return true
+  })
 }
 
 export function normalizeLocalWorktrees(
@@ -1561,17 +1600,34 @@ export function normalizeLocalWorktrees(
     }
   }
 
-  // Pass 2: Fallback bind by exact worktreeId (never cross-bind across worktrees)
+  // Pass 2: Fallback bind by exact worktreeId only when unambiguous
+  // (1 unbound agent and 1 unclaimed valid terminal in that worktreeId)
+  const unboundDraftsByWorktreeId = new Map<string, PendingPodDraft[]>()
   for (const draft of drafts) {
     if (draft.terminalHandle || !draft.worktreeId) {
       continue
     }
-    const wtMatch = validTerminals.find(
-      (t) => !claimedTerminalHandles.has(t.handle) && t.worktreeId === draft.worktreeId
-    )
-    if (wtMatch) {
-      claimedTerminalHandles.add(wtMatch.handle)
-      draft.terminalHandle = wtMatch.handle
+    const list = unboundDraftsByWorktreeId.get(draft.worktreeId) ?? []
+    list.push(draft)
+    unboundDraftsByWorktreeId.set(draft.worktreeId, list)
+  }
+
+  const unclaimedTerminalsByWorktreeId = new Map<string, NormalizedTerminalEntry[]>()
+  for (const term of validTerminals) {
+    if (claimedTerminalHandles.has(term.handle) || !term.worktreeId) {
+      continue
+    }
+    const list = unclaimedTerminalsByWorktreeId.get(term.worktreeId) ?? []
+    list.push(term)
+    unclaimedTerminalsByWorktreeId.set(term.worktreeId, list)
+  }
+
+  for (const [wtId, unboundDrafts] of unboundDraftsByWorktreeId.entries()) {
+    const unclaimedTerms = unclaimedTerminalsByWorktreeId.get(wtId) ?? []
+    if (unboundDrafts.length === 1 && unclaimedTerms.length === 1) {
+      const chosen = unclaimedTerms[0]
+      claimedTerminalHandles.add(chosen.handle)
+      unboundDrafts[0].terminalHandle = chosen.handle
     }
   }
 
@@ -1702,13 +1758,19 @@ export function buildRelayChain(params: {
     return next
   }
 
-  for (const ev of params.events) {
-    const isDispatch =
-      ev.type === 'handoff' ||
-      ev.type === 'question' ||
-      (ev.fromActor !== null && ev.toActor !== null && !sameActor(ev.fromActor, ev.toActor))
+  const currentActor: ActorRef = {
+    roleKind: 'bot',
+    botId: params.currentBot.id,
+    displayName: params.currentBot.name,
+    chatId: params.currentChatId
+  }
 
-    if (isDispatch && ev.fromActor && ev.toActor) {
+  for (const ev of params.events) {
+    const isExplicitDispatch = ev.type === 'handoff' || ev.type === 'question'
+    const isCrossActorDispatch =
+      ev.fromActor !== null && ev.toActor !== null && !sameActor(ev.fromActor, ev.toActor)
+
+    if ((isExplicitDispatch || isCrossActorDispatch) && ev.fromActor && ev.toActor) {
       pushOrRefreshHop(ev.fromActor, {
         handedOffAt: ev.timestamp,
         handoffSummary: ev.summary,
@@ -1717,6 +1779,17 @@ export function buildRelayChain(params: {
       pushOrRefreshHop(ev.toActor, {
         handedOffAt: ev.timestamp
       })
+      continue
+    }
+
+    if (isExplicitDispatch && ev.fromActor && !ev.toActor) {
+      if (hops.length > 0 || !sameActor(ev.fromActor, currentActor)) {
+        pushOrRefreshHop(ev.fromActor, {
+          handedOffAt: ev.timestamp,
+          handoffSummary: ev.summary,
+          links: ev.links
+        })
+      }
       continue
     }
 
@@ -1761,12 +1834,6 @@ export function buildRelayChain(params: {
     }
   }
 
-  const currentActor: ActorRef = {
-    roleKind: 'bot',
-    botId: params.currentBot.id,
-    displayName: params.currentBot.name,
-    chatId: params.currentChatId
-  }
   pushOrRefreshHop(currentActor, {
     handedOffAt: params.updatedAt,
     handoffSummary: params.currentSummary ?? null
@@ -1837,9 +1904,11 @@ function collectChainEvents(params: {
       if (resolvedTaskKey && ev.taskKey && ev.taskKey !== resolvedTaskKey) {
         continue
       }
+      const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
+      const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
       const matchesTask = Boolean(resolvedTaskKey && ev.taskKey === resolvedTaskKey)
       const matchesThread = Boolean(resolvedThreadId && ev.threadId === resolvedThreadId)
-      const matchesTargetChat = Boolean(ev.toActor?.chatId && ancestorChatIds.has(ev.toActor.chatId))
+      const matchesTargetChat = Boolean(evToChatId && ancestorChatIds.has(evToChatId))
       if (!matchesTask && !matchesThread && !matchesTargetChat) {
         continue
       }
@@ -1851,11 +1920,10 @@ function collectChainEvents(params: {
         resolvedThreadId = ev.threadId
         grew = true
       }
-      const fromChatId = ev.fromActor?.chatId
-      if (fromChatId && !ancestorChatIds.has(fromChatId)) {
-        const isHome = params.chatLookup.get(fromChatId)?.chat.home === true
+      if (evFromChatId && !ancestorChatIds.has(evFromChatId)) {
+        const isHome = params.chatLookup.get(evFromChatId)?.chat.home === true
         if (!isHome) {
-          ancestorChatIds.add(fromChatId)
+          ancestorChatIds.add(evFromChatId)
           grew = true
         }
       }
@@ -1866,6 +1934,8 @@ function collectChainEvents(params: {
   }
 
   const matched = params.allEvents.filter((ev) => {
+    const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
+    const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
     if (resolvedTaskKey) {
       if (ev.taskKey) {
         return ev.taskKey === resolvedTaskKey
@@ -1874,8 +1944,8 @@ function collectChainEvents(params: {
         return true
       }
       return Boolean(
-        (params.chatId && ev.toActor?.chatId === params.chatId) ||
-          (params.chatId && ev.fromActor?.chatId === params.chatId)
+        (evToChatId && ancestorChatIds.has(evToChatId)) ||
+          (params.chatId && evFromChatId === params.chatId)
       )
     }
     if (resolvedThreadId) {
@@ -1888,8 +1958,8 @@ function collectChainEvents(params: {
       return false
     }
     return Boolean(
-      (ev.toActor?.chatId && ancestorChatIds.has(ev.toActor.chatId)) ||
-        ev.fromActor?.chatId === params.chatId
+      (evToChatId && ancestorChatIds.has(evToChatId)) ||
+        evFromChatId === params.chatId
     )
   })
 

@@ -896,9 +896,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         for (let pass = 0; pass < 4; pass++) {
           let grew = false
           for (const ev of parsedPreview) {
-            const touchesTrackedChat = Boolean(
-              ev.toActor?.chatId && trackedChatIds.has(ev.toActor.chatId)
-            )
+            const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
+            const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+            const touchesTrackedChat = Boolean(evToChatId && trackedChatIds.has(evToChatId))
             const touchesActiveTask = Boolean(ev.taskKey && activeTaskKeys.has(ev.taskKey))
             const touchesUnanchoredBot =
               pass === 0 &&
@@ -914,8 +914,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               activeTaskKeys.add(ev.taskKey)
               grew = true
             }
-            if (ev.fromActor?.chatId && !trackedChatIds.has(ev.fromActor.chatId)) {
-              trackedChatIds.add(ev.fromActor.chatId)
+            if (evFromChatId && !trackedChatIds.has(evFromChatId)) {
+              trackedChatIds.add(evFromChatId)
               grew = true
             }
             if (ev.fromActor?.botId && botsByIdMap.has(ev.fromActor.botId)) {
