@@ -56,7 +56,17 @@ function bootstrapPanel() {
 
   const ctrl = createPanelController({
     orcaApi: globalThis.orca,
-    onRender: renderToDom
+    onRender: renderToDom,
+    onScrollToZone: (zone, info) => {
+      if (info.empty) {
+        window.scrollTo({ top: 0, behavior: 'smooth' })
+        return
+      }
+      const sectionEl = root.querySelector(`#zone-${CSS.escape(zone)}`)
+      if (sectionEl instanceof HTMLElement) {
+        sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    }
   })
 
   root.addEventListener('compositionstart', () => {
@@ -83,6 +93,11 @@ function bootstrapPanel() {
   })
 
   root.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && ctrl.getState().isIntervalMenuOpen) {
+      ev.preventDefault()
+      ctrl.toggleIntervalMenu(false)
+      return
+    }
     const target = ev.target
     if (
       target instanceof HTMLTextAreaElement &&
@@ -113,6 +128,17 @@ function bootstrapPanel() {
     }
   })
 
+  document.addEventListener('click', (ev) => {
+    if (!ctrl.getState().isIntervalMenuOpen) {
+      return
+    }
+    const rawTarget = ev.target
+    if (rawTarget instanceof Element && rawTarget.closest('.interval-control')) {
+      return
+    }
+    ctrl.toggleIntervalMenu(false)
+  })
+
   root.addEventListener('click', (ev) => {
     const rawTarget = ev.target
     if (!(rawTarget instanceof Element)) {
@@ -127,6 +153,39 @@ function bootstrapPanel() {
     if (action === 'refresh') {
       ev.preventDefault()
       void ctrl.refresh()
+      return
+    }
+
+    if (action === 'toggle-zone') {
+      ev.preventDefault()
+      const zone = actionEl.dataset.zone
+      if (zone === 'active' || zone === 'completed') {
+        ctrl.toggleZone(zone)
+      }
+      return
+    }
+
+    if (action === 'jump-zone') {
+      ev.preventDefault()
+      const zone = actionEl.dataset.zone
+      if (zone === 'needs' || zone === 'active' || zone === 'completed') {
+        ctrl.jumpToZone(zone)
+      }
+      return
+    }
+
+    if (action === 'toggle-interval-menu') {
+      ev.preventDefault()
+      ctrl.toggleIntervalMenu()
+      return
+    }
+
+    if (action === 'set-poll-interval') {
+      ev.preventDefault()
+      const sec = Number(actionEl.dataset.seconds)
+      if (Number.isInteger(sec)) {
+        void ctrl.setPollInterval(sec)
+      }
       return
     }
 

@@ -210,7 +210,7 @@
 | 范围类型 | 路径/模块 | 适用任务 | 说明 |
 |---|---|---|---|
 | 允许修改 | `src/protocol.ts`, `src/domain.ts`, `src/worker.ts`, `src/worker.test.ts`, `orca-plugin.json`, `tsconfig.json`, `AGENTS.md`, `README.md`, `docs/README.md` | T01-T05 | 核心协议、领域逻辑、Worker、配置与文档 |
-| 允许新增 | `panel/index.html`, `panel/styles.css`, `panel/markdown.js`, `panel/controller.js`, `panel/app.js`, `src/panel.test.ts`, `docs/plans/002-orca-needs-you-inbox-req-13.md` | T04-T05 | 沙盒 HTML 面板模块、测试与计划文档 |
+| 允许新增 | `panel/index.html`, `panel/styles.css`, `panel/markdown.mjs`, `panel/controller.mjs`, `panel/app.mjs`, `src/panel.test.ts`, `docs/plans/002-orca-needs-you-inbox-req-13.md` | T04-T05 | 沙盒 HTML 面板模块、测试与计划文档 |
 | 允许删除 | `src/panel.tsx`, `src/panel.check.ts`, `src/panel.test.tsx` | T04 | 迁移至 HTML 面板后清理废弃声明式组件死代码 |
 | 只读参考 | `.github/workflows/release.yml`, `src/cli.ts`, `docs/plans/001-dual-zone-chain-tracking.md` | 全部 | CI 门禁契约与 CLI 执行器保持稳定 |
 | 禁止修改 | `.orca/**`（除 `orca plugin types .` 自动生成外）、`assets/*.png`（严禁混入私人头像） | 全部 | 宿主生成目录与公开静态资源边界 |
@@ -230,7 +230,7 @@
 
 ### T01 升级 `src/protocol.ts` 三区快照、节点检视字段与 `inbox.getBotAvatars` 契约
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 3 分钟  
@@ -240,10 +240,10 @@
 **合并点：** 无  
 **是否可委派给 subagent：** 否  
 **建议 subagent 类型：** 不适用  
-**开始时间：** -  
-**完成时间：** -  
+**开始时间：** 2026-12-14 19:45  
+**完成时间：** 2026-12-14 19:49  
 **阻塞原因：** 无  
-**完成证据：** -  
+**完成证据：** `orca plugin types .` & `tsc --noEmit` 通过  
 
 **任务目标：**
 - 在 `src/protocol.ts` 定义 `CompletedPipelineStatus`（`'done' | 'canceled'`）、`CompletedPipelineItem`、`InboxSnapshot.completedPipelines`、保留窗口常量（`COMPLETED_RETENTION_MS = 7d`、`MAX_COMPLETED_PIPELINES = 20`）、细化后的 `RelayNodeVisualState`（`'completed' | 'working' | 'waiting' | 'waiting_owner' | 'canceled'`）、`RelayNode` 检视字段（`assignmentSummary`、`outputMarkdown`、`waitingNote`、`workerPods`）以及 `inbox.getBotAvatars` 请求/响应类型。
@@ -256,15 +256,15 @@
 - 禁止修改：`.github/workflows/release.yml`
 
 #### RED / GREEN / REFACTOR
-- [ ] 在 `src/worker.test.ts` 增加针对新三区契约与 `inbox.getBotAvatars` 类型及快照字段的断言（RED）
-- [ ] 更新 `src/protocol.ts` 完成类型与常量定义（GREEN）
-- [ ] 检查向后兼容默认值与缓存上限常量命名清晰度（REFACTOR）
+- [x] 在 `src/worker.test.ts` 增加针对新三区契约与 `inbox.getBotAvatars` 类型及快照字段的断言（RED）
+- [x] 更新 `src/protocol.ts` 完成类型与常量定义（GREEN）
+- [x] 检查向后兼容默认值与缓存上限常量命名清晰度（REFACTOR）
 
 ---
 
 ### T02 修复 `src/domain.ts` 三大底层缺陷并实现三区归并（含孤儿单归拢与节点产出映射）
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -274,10 +274,10 @@
 **合并点：** Gate-1  
 **是否可委派给 subagent：** 否  
 **建议 subagent 类型：** 不适用  
-**开始时间：** -  
-**完成时间：** -  
+**开始时间：** 2026-12-14 19:49  
+**完成时间：** 2026-12-14 20:01  
 **阻塞原因：** 无  
-**完成证据：** -  
+**完成证据：** `src/worker.test.ts` 三大缺陷回归与多轮同会话防误亮单测全绿  
 
 **任务目标：**
 - 修复缺陷 1：`extractTaskKey` 仅接受结构化标题字段与分支名解析（严禁扫 `body`、`description`、`context`、`prompt`），在 `collectChainEvents` 与 `matchPodsForTask` 中实施 Home 会话隔离、跨任务前缀防串台与上游异单严格截断。
@@ -292,15 +292,15 @@
 - 禁止修改：`src/cli.ts`
 
 #### RED / GREEN / REFACTOR
-- [ ] 在 `src/worker.test.ts` 先行编写覆盖三大缺陷（正文 `[TEAMB-4289]` 串台、`botHome` working 漏显、静态 `waiting` 假转圈与 `rawItem.wait` 读取、孤儿 `waiting` 归拢至 `completedPipelines`、每棒产出与专属 Worker 归属）的失败单测（RED）
-- [ ] 在 `src/domain.ts` 实现最小纯净领域函数并跑通单测（GREEN）
-- [ ] 整理缓存裁剪 `truncateSnapshotForCache`（支持 `completedPipelines` 与 `outputMarkdown` 段落安全裁剪）并回归全量领域测试（REFACTOR）
+- [x] 在 `src/worker.test.ts` 先行编写覆盖三大缺陷（正文 `[TEAMB-4289]` 串台、`botHome` working 漏显、静态 `waiting` 假转圈与 `rawItem.wait` 读取、孤儿 `waiting` 归拢至 `completedPipelines`、每棒产出与专属 Worker 归属）的失败单测（RED）
+- [x] 在 `src/domain.ts` 实现最小纯净领域函数并跑通单测（GREEN）
+- [x] 整理缓存裁剪 `truncateSnapshotForCache`（支持 `completedPipelines` 与 `outputMarkdown` 段落安全裁剪）并回归全量领域测试（REFACTOR）
 
 ---
 
 ### T03 在 `src/worker.ts` 接入 `done/canceled` 聚合、`botHome` 会话拉取与 `inbox.getBotAvatars` 缓存 RPC
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -310,10 +310,10 @@
 **合并点：** Gate-2  
 **是否可委派给 subagent：** 否  
 **建议 subagent 类型：** 不适用  
-**开始时间：** -  
-**完成时间：** -  
+**开始时间：** 2026-12-14 20:01  
+**完成时间：** 2026-12-14 20:09  
 **阻塞原因：** 无  
-**完成证据：** -  
+**完成证据：** `src/worker.test.ts` 21/21 通过，快照与缓存零 Base64 头像  
 
 **任务目标：**
 - 扩展 `src/worker.ts` 第一阶段拉取 `needs-you,in-progress,waiting,done,canceled`（当单页满 100 条存在 `nextCursor` 时补拉开放状态分页防止开放项漏检），修正 Phase 2 预检 `extractTaskKey` 不扫 `description` 且不因共享 Home 会话串台，按需为活跃/活跃 `botHome`/近期已完成链路关联 Bot 拉取 `bot chats --all`（纯闲置 Bot 仍 0 次拉取）。
@@ -327,15 +327,15 @@
 - 禁止修改：`.github/workflows/release.yml`
 
 #### RED / GREEN / REFACTOR
-- [ ] 在 `src/worker.test.ts` 新增 `inbox.getBotAvatars`（临时目录 `bot.json` + `avatar.png`、`botIds` 过滤、`mtimeMs` 缓存命中与失效更新、缺失头像容错、快照与存储零 `data:image/` 断言）及三区端到端轮询测试（RED）
-- [ ] 在 `src/worker.ts` 实现 `inbox.getBotAvatars` 与三区轮询聚合（GREEN）
-- [ ] 复核部分 Bot 失败时的 `completedPipelines` 保留逻辑与日志脱敏，回归 `src/worker.test.ts`（REFACTOR）
+- [x] 在 `src/worker.test.ts` 新增 `inbox.getBotAvatars`（临时目录 `bot.json` + `avatar.png`、`botIds` 过滤、`mtimeMs` 缓存命中与失效更新、缺失头像容错、快照与存储零 `data:image/` 断言）及三区端到端轮询测试（RED）
+- [x] 在 `src/worker.ts` 实现 `inbox.getBotAvatars` 与三区轮询聚合（GREEN）
+- [x] 复核部分 Bot 失败时的 `completedPipelines` 保留逻辑与日志脱敏，回归 `src/worker.test.ts`（REFACTOR）
 
 ---
 
 ### T04 实现 `panel/` 沙盒 HTML 三区面板、头像按需加载、Node Inspector 联动与 XSS 安全 Markdown 渲染并清理旧 TSX 死代码
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 5 分钟  
@@ -345,13 +345,13 @@
 **合并点：** Gate-3  
 **是否可委派给 subagent：** 否  
 **建议 subagent 类型：** 不适用  
-**开始时间：** -  
-**完成时间：** -  
+**开始时间：** 2026-12-14 20:09  
+**完成时间：** 2026-12-14 20:19  
 **阻塞原因：** 无  
-**完成证据：** -  
+**完成证据：** `src/panel.test.ts` 4/4 与 `tsc --noEmit`（含 `checkJs`）0 错误  
 
 **任务目标：**
-- 创建 `panel/index.html`、`panel/styles.css`、`panel/markdown.js`、`panel/controller.js`、`panel/app.js`：
+- 创建 `panel/index.html`、`panel/styles.css`、`panel/markdown.mjs`、`panel/controller.mjs`、`panel/app.mjs`：
   - 顶部单行三区态势栏（`🟠 N 待拍板 · 🔵 M 正在执行 · 🟢 K 已完成` + 刷新按钮）与三区卡片列表；
   - 按需单次调用 `inbox.getBotAvatars`（维护 `knownAvatarBotIds` 防无头像 Bot 重复轮询），展示真实头像或首字母/角色圆形徽章及四态角标；
   - 三层卡片与 Node Inspector 点击切换/收起联动（各区默认选中对应节点，右上角独立 `[↗ 打开该会话]` 按钮，彻底移除“展开每棒记录”与旧 4 行截断层）；
@@ -359,22 +359,22 @@
 - 更新 `orca-plugin.json`（`"entry": "panel/index.html"`）与 `tsconfig.json`（纳入 `panel` JS 类型检查），删除废弃 `src/panel.tsx`、`src/panel.check.ts`、`src/panel.test.tsx`，新增完整 `src/panel.test.ts`。
 
 **涉及文件：**
-- 创建：`panel/index.html`, `panel/styles.css`, `panel/markdown.js`, `panel/controller.js`, `panel/app.js`, `src/panel.test.ts`
+- 创建：`panel/index.html`, `panel/styles.css`, `panel/markdown.mjs`, `panel/controller.mjs`, `panel/app.mjs`, `src/panel.test.ts`
 - 修改：`orca-plugin.json`, `tsconfig.json`
 - 删除：`src/panel.tsx`, `src/panel.check.ts`, `src/panel.test.tsx`
 - 测试：`src/panel.test.ts`
 - 只读参考：`src/protocol.ts`, `src/domain.ts`
 
 #### RED / GREEN / REFACTOR
-- [ ] 编写 `src/panel.test.ts` 覆盖三区渲染、头像按需单次拉取与回退、Node Inspector 节点切换/收起与 `openChat` 解耦、安全 Markdown 防 XSS、审批草稿保留与防重入锁，确认初始失败（RED）
-- [ ] 实现 `panel/*` 模块、切换 `orca-plugin.json` 并清理旧 `src/panel.tsx` / `src/panel.check.ts`（GREEN）
-- [ ] 开启 `tsconfig.json` 对 `panel/` 的静态检查并消除全部类型与样式边界问题（REFACTOR）
+- [x] 编写 `src/panel.test.ts` 覆盖三区渲染、头像按需单次拉取与回退、Node Inspector 节点切换/收起与 `openChat` 解耦、安全 Markdown 防 XSS、审批草稿保留与防重入锁，确认初始失败（RED）
+- [x] 实现 `panel/*` 模块、切换 `orca-plugin.json` 并清理旧 `src/panel.tsx` / `src/panel.check.ts`（GREEN）
+- [x] 开启 `tsconfig.json` 对 `panel/` 的静态检查并消除全部类型与样式边界问题（REFACTOR）
 
 ---
 
 ### T05 升版 `0.3.0`、同步文档与护栏、执行全量门禁与 `orca plugin shot` 实机截图验收
 
-**状态：** 待开始  
+**状态：** 已完成  
 **负责人：** Developer  
 **优先级：** P0  
 **预估耗时：** 4 分钟  
@@ -384,10 +384,10 @@
 **合并点：** Gate-4  
 **是否可委派给 subagent：** 否  
 **建议 subagent 类型：** 不适用  
-**开始时间：** -  
-**完成时间：** -  
+**开始时间：** 2026-12-14 20:19  
+**完成时间：** 2026-12-14 20:25  
 **阻塞原因：** 无  
-**完成证据：** -  
+**完成证据：** `validate` / `test` (25/25) / `check` / `shot` 全绿，`AGENTS.md` (≤120 行) 已同步  
 
 **任务目标：**
 - 确认 `orca-plugin.json` `"version": "0.3.0"` 与 3 项最小权限。
@@ -402,9 +402,9 @@
 - 只读参考：`.github/workflows/release.yml`
 
 #### RED / GREEN / REFACTOR
-- [ ] 编写/运行版本与清单契约校验及全仓脱敏扫描检查（RED/Check）
-- [ ] 完成版本升级、文档同步、全量门禁与 `orca plugin shot` 实机渲染验证（GREEN）
-- [ ] 复查 `git diff origin/main` 与 `blast-radius` 影响证明，更新本计划全部任务状态至“已完成”（REFACTOR）
+- [x] 编写/运行版本与清单契约校验及全仓脱敏扫描检查（RED/Check）
+- [x] 完成版本升级、文档同步、全量门禁与 `orca plugin shot` 实机渲染验证（GREEN）
+- [x] 复查 `git diff origin/main` 与 `blast-radius` 影响证明，更新本计划全部任务状态至“已完成”（REFACTOR）
 
 ---
 
@@ -443,4 +443,4 @@ orca plugin shot . --panel needs-you-inbox --width 380 --out /tmp/req13-shots/pa
 | 日期 | 决策 | 原因 | 影响 |
 |---|---|---|---|
 | 2026-12-14 | 采用 `panel/index.html` + 原生 ES Module + `trusted-worker` `inbox.getBotAvatars` 按需缩略图缓存 | 突破 `ui: "components"` `<Image>` 禁止 `data:` URI 的宿主限制，同时保持 3 项最小权限零膨胀、零构建依赖与 256KiB 广播限额安全 | `orca-plugin.json`, `src/worker.ts`, `panel/*` |
-| 2026-12-14 | 在 `RelayNode` 上直接建模每棒 `assignmentSummary`、`outputMarkdown`、`waitingNote` 与专属 `workerPods` | 让 Node Inspector 拥有单一事实来源，消除 UI 层跨数组猜测拼接与 160 字截断破坏 Markdown 结构的根因 | `src/protocol.ts`, `src/domain.ts`, `panel/controller.js` |
+| 2026-12-14 | 在 `RelayNode` 上直接建模每棒 `assignmentSummary`、`outputMarkdown`、`waitingNote` 与专属 `workerPods` | 让 Node Inspector 拥有单一事实来源，消除 UI 层跨数组猜测拼接与 160 字截断破坏 Markdown 结构的根因 | `src/protocol.ts`, `src/domain.ts`, `panel/controller.mjs` |

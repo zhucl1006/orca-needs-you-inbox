@@ -14,6 +14,7 @@ import {
   extractTaskKey,
   findLatestAskEvent,
   formatReplySummary,
+  isValidPollInterval,
   mapRawItemToInboxItem,
   normalizeChatId,
   normalizeLocalWorktrees,
@@ -47,6 +48,7 @@ import {
   STORAGE_KEY_CACHED,
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
+  VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type CompletedPipelineItem,
   type FocusWorkerInput,
@@ -56,7 +58,10 @@ import {
   type InboxItem,
   type InboxSnapshot,
   type NotifiedKeysMap,
+  type RelayNode,
   type RepliedSnapshotsMap,
+  type SetPollIntervalInput,
+  type SetPollIntervalResult,
   type SubmitReplyInput,
   type SubmitReplyResult
 } from './protocol.ts'
@@ -157,6 +162,22 @@ function parseStoredRecord<T>(raw: JsonValue | null): Record<string, T> {
   return raw as Record<string, T>
 }
 
+function normalizeCachedRelayChain(rawChain: unknown): RelayNode[] | undefined {
+  if (!Array.isArray(rawChain)) {
+    return undefined
+  }
+  return rawChain.map((node) => {
+    if (!node || typeof node !== 'object') {
+      return node as RelayNode
+    }
+    const rec = node as Record<string, unknown>
+    if (rec.visualState === 'active') {
+      return { ...(rec as RelayNode), visualState: 'working' }
+    }
+    return node as RelayNode
+  })
+}
+
 function parseStoredSnapshot(
   raw: JsonValue | null,
   settings: PluginSettingsValues
@@ -168,14 +189,29 @@ function parseStoredSnapshot(
   if (!Array.isArray(obj.items)) {
     return null
   }
+  const items = (obj.items as InboxItem[]).map((item) =>
+    item && typeof item === 'object' && Array.isArray(item.relayChain)
+      ? { ...item, relayChain: normalizeCachedRelayChain(item.relayChain) }
+      : item
+  )
+  const activePipelines = Array.isArray(obj.activePipelines)
+    ? (obj.activePipelines as ActivePipelineItem[]).map((pipe) =>
+        pipe && typeof pipe === 'object'
+          ? { ...pipe, relayChain: normalizeCachedRelayChain(pipe.relayChain) ?? [] }
+          : pipe
+      )
+    : []
+  const completedPipelines = Array.isArray(obj.completedPipelines)
+    ? (obj.completedPipelines as CompletedPipelineItem[]).map((pipe) =>
+        pipe && typeof pipe === 'object'
+          ? { ...pipe, relayChain: normalizeCachedRelayChain(pipe.relayChain) ?? [] }
+          : pipe
+      )
+    : []
   return {
-    items: obj.items as InboxItem[],
-    activePipelines: Array.isArray(obj.activePipelines)
-      ? (obj.activePipelines as ActivePipelineItem[])
-      : [],
-    completedPipelines: Array.isArray(obj.completedPipelines)
-      ? (obj.completedPipelines as CompletedPipelineItem[])
-      : [],
+    items,
+    activePipelines,
+    completedPipelines,
     lastSyncedAt: typeof obj.lastSyncedAt === 'number' ? obj.lastSyncedAt : null,
     pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
     partialWarnings: Array.isArray(obj.partialWarnings)
@@ -2069,6 +2105,50 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   disposables.push(
     orca.panels.handle('inbox.getBotAvatars', async (input) => {
       return getBotAvatars(input)
+    })
+  )
+
+  const setPollInterval = async (input: SetPollIntervalInput): Promise<SetPollIntervalResult> => {
+    const nextSec = input?.pollIntervalSeconds
+    if (!isValidPollInterval(nextSec)) {
+      throw new InboxRpcError(
+        'invalid_params',
+        `不支持的刷新间隔：${String(nextSec)}（可选值：${VALID_POLL_INTERVALS.join(', ')} 秒）。`
+      )
+    }
+    await initializeState()
+    await orca.settings.set('pollIntervalSeconds', nextSec)
+    await withStateLock(async () => {
+      if (disposed) {
+        return
+      }
+      currentSettings = {
+        ...currentSettings,
+        pollIntervalSeconds: nextSec
+      }
+      currentSnapshot = {
+        ...currentSnapshot,
+        pollIntervalSeconds: nextSec
+      }
+      await safeStorageSet(
+        STORAGE_KEY_CACHED,
+        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
+      )
+      if (!disposed) {
+        orca.panels.post('inbox.updated', currentSnapshot)
+      }
+    })
+    scheduleNextPoll()
+    return {
+      ok: true,
+      pollIntervalSeconds: nextSec,
+      snapshot: currentSnapshot
+    }
+  }
+
+  disposables.push(
+    orca.panels.handle('inbox.setPollInterval', async (input) => {
+      return setPollInterval(input)
     })
   )
 

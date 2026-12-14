@@ -25,6 +25,13 @@ import {
  *     request: (name: any, input?: any) => Promise<any>
  *     on: (event: any, handler: (payload: any) => void) => { dispose: () => void }
  *   }
+ *   storage?: {
+ *     get: (key: string) => Promise<any>
+ *     set: (key: string, value: any) => Promise<void>
+ *   }
+ *   settings?: {
+ *     set: (key: string, value: any) => Promise<void>
+ *   }
  *   shell?: {
  *     openExternal: (url: string) => Promise<{ opened: boolean; reason?: 'cancelled' | 'consent-unavailable' }>
  *   }
@@ -40,12 +47,82 @@ import {
 
 /**
  * @typedef {{
- *   tone: 'success' | 'warning'
+ *   tone: 'success' | 'warning' | 'neutral'
  *   message: string
  * }} PanelNotice
  */
 
+const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
+const POLL_INTERVAL_OPTIONS = [5, 10, 15, 30, 60]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
+
+/**
+ * @param {unknown} raw
+ * @returns {{ active?: boolean; completed?: boolean } | null}
+ */
+function parseCollapsedZonesPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const obj = /** @type {Record<string, unknown>} */ (raw)
+  /** @type {{ active?: boolean; completed?: boolean }} */
+  const out = {}
+  if (typeof obj.active === 'boolean') {
+    out.active = obj.active
+  }
+  if (typeof obj.completed === 'boolean') {
+    out.completed = obj.completed
+  }
+  return out
+}
+
+/**
+ * @returns {Storage | null}
+ */
+function getBrowserLocalStorage() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return null
+  }
+  try {
+    return window.localStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * @returns {{ active?: boolean; completed?: boolean } | null}
+ */
+function readLocalCollapsedZones() {
+  try {
+    const ls = getBrowserLocalStorage()
+    if (!ls) {
+      return null
+    }
+    const raw = ls.getItem(STORAGE_KEY_COLLAPSED_ZONES)
+    if (!raw) {
+      return null
+    }
+    return parseCollapsedZonesPayload(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * @param {{ active: boolean; completed: boolean }} zones
+ */
+function writeLocalCollapsedZones(zones) {
+  try {
+    const ls = getBrowserLocalStorage()
+    if (!ls) {
+      return
+    }
+    ls.setItem(STORAGE_KEY_COLLAPSED_ZONES, JSON.stringify(zones))
+  } catch {
+    // Sandboxed frames without allow-same-origin may throw SecurityError; safely ignore.
+  }
+}
 
 /**
  * @param {string} seed
@@ -232,6 +309,15 @@ function ensureNeedsYouChain(item) {
 }
 
 /**
+ * Normalizes legacy cached `visualState: "active"` (from v0.2.0) to `"working"`.
+ * @param {RelayNode['visualState'] | 'active'} visualState
+ * @returns {RelayNode['visualState']}
+ */
+function normalizeVisualState(visualState) {
+  return visualState === 'active' ? 'working' : visualState
+}
+
+/**
  * @param {'needs' | 'active' | 'completed'} zone
  * @param {readonly RelayNode[]} chain
  * @returns {string | null}
@@ -242,7 +328,7 @@ function pickDefaultNodeId(zone, chain) {
   }
   if (zone === 'needs') {
     for (let i = chain.length - 1; i >= 0; i--) {
-      if (chain[i].visualState === 'waiting_owner') {
+      if (normalizeVisualState(chain[i].visualState) === 'waiting_owner') {
         return chain[i].nodeId
       }
     }
@@ -250,7 +336,7 @@ function pickDefaultNodeId(zone, chain) {
   }
   if (zone === 'active') {
     for (let i = chain.length - 1; i >= 0; i--) {
-      if (chain[i].visualState === 'working') {
+      if (normalizeVisualState(chain[i].visualState) === 'working') {
         return chain[i].nodeId
       }
     }
@@ -260,11 +346,11 @@ function pickDefaultNodeId(zone, chain) {
 }
 
 /**
- * @param {RelayNode['visualState']} visualState
+ * @param {RelayNode['visualState'] | 'active'} visualState
  * @returns {{ badgeHtml: string; stateLabel: string; nodeClass: string }}
  */
 function describeNodeState(visualState) {
-  switch (visualState) {
+  switch (normalizeVisualState(visualState)) {
     case 'working':
       return {
         badgeHtml: '<span class="node-status-icon spin-ring" aria-label="运行中"></span>',
@@ -325,6 +411,7 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
  * @param {{
  *   orcaApi: PanelBridgeLike
  *   onRender?: (html: string) => void
+ *   onScrollToZone?: (zone: 'needs' | 'active' | 'completed', info: { empty: boolean }) => void
  *   now?: () => number
  * }} options
  */
@@ -332,6 +419,7 @@ export function createPanelController(options) {
   const { orcaApi } = options
   const now = options.now ?? (() => Date.now())
   const onRender = options.onRender ?? (() => {})
+  const onScrollToZone = options.onScrollToZone ?? (() => {})
 
   /** @type {InboxSnapshot | null} */
   let snapshot = null
@@ -340,6 +428,33 @@ export function createPanelController(options) {
   let isRefreshing = false
   /** @type {PanelNotice | null} */
   let actionNotice = null
+  let isIntervalMenuOpen = false
+
+  const initialLocalZones = readLocalCollapsedZones()
+  /** @type {{ active: boolean; completed: boolean }} */
+  const collapsedZones = {
+    active: initialLocalZones?.active ?? false,
+    completed: initialLocalZones?.completed ?? false
+  }
+  /** @type {Set<'active' | 'completed'>} */
+  const userTouchedZones = new Set()
+
+  function persistCollapsedZones() {
+    const payload = {
+      active: Boolean(collapsedZones.active),
+      completed: Boolean(collapsedZones.completed)
+    }
+    writeLocalCollapsedZones(payload)
+    if (orcaApi.storage?.set) {
+      try {
+        void Promise.resolve(orcaApi.storage.set(STORAGE_KEY_COLLAPSED_ZONES, payload)).catch(
+          () => {}
+        )
+      } catch {
+        // Ignore host storage write errors to avoid disrupting panel UI.
+      }
+    }
+  }
 
   /** @type {Record<string, string>} */
   const avatarsByBotId = {}
@@ -523,27 +638,90 @@ export function createPanelController(options) {
    * @param {number} pendingCount
    * @param {number} activeCount
    * @param {number} completedCount
-   * @param {boolean} disableRefresh
+   * @param {number} pollIntervalSeconds
+   * @param {boolean} disableControls
    * @returns {string}
    */
-  function renderTelemetryBar(pendingCount, activeCount, completedCount, disableRefresh) {
+  function renderTelemetryBar(
+    pendingCount,
+    activeCount,
+    completedCount,
+    pollIntervalSeconds,
+    disableControls
+  ) {
+    const currentSec = POLL_INTERVAL_OPTIONS.includes(pollIntervalSeconds)
+      ? pollIntervalSeconds
+      : 15
+    const menuHtml =
+      isIntervalMenuOpen && !disableControls
+        ? `
+          <div class="interval-menu" role="listbox" aria-label="选择自动刷新间隔">
+            ${POLL_INTERVAL_OPTIONS.map((sec) => {
+              const isSelected = sec === currentSec
+              const label = sec === 15 ? '15s (默认)' : `${sec}s`
+              return `<button
+                type="button"
+                role="option"
+                class="interval-option ${isSelected ? 'is-selected' : ''}"
+                aria-selected="${isSelected ? 'true' : 'false'}"
+                data-action="set-poll-interval"
+                data-seconds="${sec}"
+              ><span>${label}</span><span class="interval-check" aria-hidden="true">${isSelected ? '✓' : ''}</span></button>`
+            }).join('')}
+          </div>
+        `
+        : ''
+
     return `
       <header class="telemetry-bar">
-        <div class="telemetry-counts">
-          <span class="telemetry-pill ${pendingCount > 0 ? 'tone-amber' : 'tone-muted'}">🟠 ${pendingCount} 待拍板</span>
-          <span class="telemetry-dot">·</span>
-          <span class="telemetry-pill ${activeCount > 0 ? 'tone-blue' : 'tone-muted'}">🔵 ${activeCount} 正在执行</span>
-          <span class="telemetry-dot">·</span>
-          <span class="telemetry-pill ${completedCount > 0 ? 'tone-green' : 'tone-muted'}">🟢 ${completedCount} 已完成</span>
+        <div class="telemetry-counts" role="navigation" aria-label="分区状态直达导航">
+          <button
+            type="button"
+            class="telemetry-pill ${pendingCount > 0 ? 'tone-amber' : 'tone-muted'}"
+            data-action="jump-zone"
+            data-zone="needs"
+            title="定位到待你拍板分组"
+          >🟠 ${pendingCount} 待拍板</button>
+          <span class="telemetry-dot" aria-hidden="true">·</span>
+          <button
+            type="button"
+            class="telemetry-pill ${activeCount > 0 ? 'tone-blue' : 'tone-muted'}"
+            data-action="jump-zone"
+            data-zone="active"
+            title="展开并定位到正在执行分组"
+          >🔵 ${activeCount} 正在执行</button>
+          <span class="telemetry-dot" aria-hidden="true">·</span>
+          <button
+            type="button"
+            class="telemetry-pill ${completedCount > 0 ? 'tone-green' : 'tone-muted'}"
+            data-action="jump-zone"
+            data-zone="completed"
+            title="展开并定位到已完成分组"
+          >🟢 ${completedCount} 已完成</button>
         </div>
-        <button
-          type="button"
-          class="icon-btn ${isRefreshing ? 'is-spinning' : ''}"
-          data-action="refresh"
-          title="立即刷新收件箱"
-          aria-label="手动刷新"
-          ${disableRefresh || isRefreshing ? 'disabled' : ''}
-        >↻</button>
+        <div class="telemetry-actions">
+          <div class="interval-control">
+            <button
+              type="button"
+              class="interval-btn ${isIntervalMenuOpen ? 'is-open' : ''}"
+              data-action="toggle-interval-menu"
+              aria-haspopup="listbox"
+              aria-expanded="${isIntervalMenuOpen ? 'true' : 'false'}"
+              aria-label="自动刷新间隔 ${currentSec} 秒"
+              title="调整后台自动刷新间隔（当前 ${currentSec}s）"
+              ${disableControls ? 'disabled' : ''}
+            >⏱ ${currentSec}s <span class="interval-caret" aria-hidden="true">▾</span></button>
+            ${menuHtml}
+          </div>
+          <button
+            type="button"
+            class="icon-btn ${isRefreshing ? 'is-spinning' : ''}"
+            data-action="refresh"
+            title="立即刷新收件箱"
+            aria-label="手动刷新"
+            ${disableControls || isRefreshing ? 'disabled' : ''}
+          >↻</button>
+        </div>
       </header>
     `
   }
@@ -971,7 +1149,7 @@ export function createPanelController(options) {
     const isTrulyRunning =
       pipe.status === 'working' ||
       pipe.status === 'worker_running' ||
-      chain.some((n) => n.visualState === 'working')
+      chain.some((n) => normalizeVisualState(n.visualState) === 'working')
     const statusText = isTrulyRunning ? '执行中' : '等待中'
     const statusTone = isTrulyRunning ? 'tone-blue' : 'tone-muted'
 
@@ -1061,10 +1239,12 @@ export function createPanelController(options) {
       (snapshot.activePipelines?.length ?? 0) === 0 &&
       (snapshot.completedPipelines?.length ?? 0) === 0
 
+    const currentSec = snapshot?.pollIntervalSeconds ?? 15
+
     if ((snapshot === null && loadError === null) || (isInitialUnsynced && loadError === null)) {
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, true)}
+          ${renderTelemetryBar(0, 0, 0, currentSec, true)}
           <div class="skeleton-card"><div class="sk-line sk-w60"></div><div class="sk-line sk-w90"></div><div class="sk-line sk-w75"></div></div>
           <div class="skeleton-card"><div class="sk-line sk-w50"></div><div class="sk-line sk-w85"></div></div>
         </div>
@@ -1075,7 +1255,7 @@ export function createPanelController(options) {
       const detail = loadError?.message ?? snapshot?.pollError ?? ''
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, false)}
+          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -1088,7 +1268,7 @@ export function createPanelController(options) {
     if (snapshot === null && loadError !== null) {
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, false)}
+          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
           <div class="callout tone-danger">
             <div class="callout-title">收件箱加载失败</div>
             <div class="callout-body">${escapeHtml(loadError.message)}</div>
@@ -1130,8 +1310,14 @@ export function createPanelController(options) {
         `
         : ''
 
+    const noticeToneClass =
+      actionNotice?.tone === 'success'
+        ? 'tone-success'
+        : actionNotice?.tone === 'neutral'
+          ? 'tone-neutral'
+          : 'tone-warning'
     const noticeBanner = actionNotice
-      ? `<div class="callout ${actionNotice.tone === 'success' ? 'tone-success' : 'tone-warning'}">${escapeHtml(actionNotice.message)}</div>`
+      ? `<div class="callout ${noticeToneClass}" role="status">${escapeHtml(actionNotice.message)}</div>`
       : ''
 
     const allZero =
@@ -1151,36 +1337,76 @@ export function createPanelController(options) {
     const needsSection =
       items.length > 0
         ? `
-          <section class="zone-section">
-            <h2 class="zone-heading">🟠 待你拍板 (${items.length})</h2>
-            <div class="zone-cards">${items.map((it) => renderNeedsYouCardHtml(it, nowMs)).join('')}</div>
+          <section class="zone-section" id="zone-needs" data-zone-section="needs">
+            <h2 class="zone-heading"><span class="zone-heading-static">🟠 待你拍板 (${items.length})</span></h2>
+            <div class="zone-cards" id="zone-cards-needs">${items.map((it) => renderNeedsYouCardHtml(it, nowMs)).join('')}</div>
           </section>
         `
         : ''
 
+    const isActiveCollapsed = Boolean(collapsedZones.active)
     const activeSection =
       activePipelines.length > 0
         ? `
-          <section class="zone-section">
-            <h2 class="zone-heading">🔵 正在执行 (${activePipelines.length})</h2>
-            <div class="zone-cards">${activePipelines.map((p) => renderActiveCardHtml(p, nowMs)).join('')}</div>
+          <section class="zone-section ${isActiveCollapsed ? 'is-collapsed' : ''}" id="zone-active" data-zone-section="active">
+            <h2 class="zone-heading">
+              <button
+                type="button"
+                class="zone-toggle-btn"
+                data-action="toggle-zone"
+                data-zone="active"
+                aria-expanded="${isActiveCollapsed ? 'false' : 'true'}"
+                aria-controls="zone-cards-active"
+              >
+                <span class="zone-chevron" aria-hidden="true">${isActiveCollapsed ? '▸' : '▾'}</span>
+                <span>🔵 正在执行 (${activePipelines.length})</span>
+              </button>
+            </h2>
+            ${
+              isActiveCollapsed
+                ? ''
+                : `<div class="zone-cards" id="zone-cards-active">${activePipelines.map((p) => renderActiveCardHtml(p, nowMs)).join('')}</div>`
+            }
           </section>
         `
         : ''
 
+    const isCompletedCollapsed = Boolean(collapsedZones.completed)
     const completedSection =
       completedPipelines.length > 0
         ? `
-          <section class="zone-section">
-            <h2 class="zone-heading">🟢 已完成 (${completedPipelines.length})</h2>
-            <div class="zone-cards">${completedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')}</div>
+          <section class="zone-section ${isCompletedCollapsed ? 'is-collapsed' : ''}" id="zone-completed" data-zone-section="completed">
+            <h2 class="zone-heading">
+              <button
+                type="button"
+                class="zone-toggle-btn"
+                data-action="toggle-zone"
+                data-zone="completed"
+                aria-expanded="${isCompletedCollapsed ? 'false' : 'true'}"
+                aria-controls="zone-cards-completed"
+              >
+                <span class="zone-chevron" aria-hidden="true">${isCompletedCollapsed ? '▸' : '▾'}</span>
+                <span>🟢 已完成 (${completedPipelines.length})</span>
+              </button>
+            </h2>
+            ${
+              isCompletedCollapsed
+                ? ''
+                : `<div class="zone-cards" id="zone-cards-completed">${completedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')}</div>`
+            }
           </section>
         `
         : ''
 
     return `
       <div class="panel-container">
-        ${renderTelemetryBar(items.length, activePipelines.length, completedPipelines.length, false)}
+        ${renderTelemetryBar(
+          items.length,
+          activePipelines.length,
+          completedPipelines.length,
+          snap.pollIntervalSeconds,
+          false
+        )}
         ${pollErrorBanner}
         ${partialBanner}
         ${noticeBanner}
@@ -1292,6 +1518,30 @@ export function createPanelController(options) {
           applySnapshot(next)
         })
       )
+      if (orcaApi.storage?.get) {
+        try {
+          const storedZones = parseCollapsedZonesPayload(
+            await orcaApi.storage.get(STORAGE_KEY_COLLAPSED_ZONES)
+          )
+          if (!disposed && storedZones) {
+            let changed = false
+            if (!userTouchedZones.has('active') && typeof storedZones.active === 'boolean') {
+              collapsedZones.active = storedZones.active
+              changed = true
+            }
+            if (!userTouchedZones.has('completed') && typeof storedZones.completed === 'boolean') {
+              collapsedZones.completed = storedZones.completed
+              changed = true
+            }
+            if (changed) {
+              writeLocalCollapsedZones(collapsedZones)
+              notifyRender()
+            }
+          }
+        } catch {
+          // Ignore optional storage hydration errors.
+        }
+      }
       try {
         const initial = await orcaApi.plugin.request('inbox.getState')
         if (disposed) return
@@ -1305,6 +1555,126 @@ export function createPanelController(options) {
 
     renderHtml,
     refresh,
+
+    /**
+     * @param {'active' | 'completed'} zone
+     */
+    toggleZone(zone) {
+      if (zone !== 'active' && zone !== 'completed') {
+        return
+      }
+      userTouchedZones.add(zone)
+      collapsedZones[zone] = !collapsedZones[zone]
+      persistCollapsedZones()
+      notifyRender()
+    },
+
+    /**
+     * @param {'needs' | 'active' | 'completed'} zone
+     */
+    jumpToZone(zone) {
+      isIntervalMenuOpen = false
+      const count =
+        zone === 'needs'
+          ? (snapshot?.items?.length ?? 0)
+          : zone === 'active'
+            ? (snapshot?.activePipelines?.length ?? 0)
+            : (snapshot?.completedPipelines?.length ?? 0)
+
+      if (count <= 0) {
+        const label =
+          zone === 'needs' ? '待你拍板' : zone === 'active' ? '正在执行' : '已完成'
+        actionNotice = {
+          tone: 'neutral',
+          message: `当前暂无「${label}」事项`
+        }
+        notifyRender()
+        onScrollToZone(zone, { empty: true })
+        return
+      }
+
+      if (actionNotice?.tone === 'neutral') {
+        actionNotice = null
+      }
+      if ((zone === 'active' || zone === 'completed') && collapsedZones[zone]) {
+        userTouchedZones.add(zone)
+        collapsedZones[zone] = false
+        persistCollapsedZones()
+      }
+      notifyRender()
+      onScrollToZone(zone, { empty: false })
+    },
+
+    /**
+     * @param {boolean} [forceOpen]
+     */
+    toggleIntervalMenu(forceOpen) {
+      const next = typeof forceOpen === 'boolean' ? forceOpen : !isIntervalMenuOpen
+      if (isIntervalMenuOpen === next) {
+        return
+      }
+      isIntervalMenuOpen = next
+      notifyRender()
+    },
+
+    /**
+     * @param {number} seconds
+     */
+    async setPollInterval(seconds) {
+      if (!POLL_INTERVAL_OPTIONS.includes(seconds)) {
+        actionNotice = {
+          tone: 'warning',
+          message: `不支持的刷新间隔：${seconds}s`
+        }
+        notifyRender()
+        return
+      }
+      isIntervalMenuOpen = false
+      const prevSec = snapshot?.pollIntervalSeconds ?? 15
+      if (snapshot && prevSec === seconds) {
+        notifyRender()
+        return
+      }
+      if (snapshot) {
+        snapshot = { ...snapshot, pollIntervalSeconds: seconds }
+      }
+      if (actionNotice?.tone === 'neutral') {
+        actionNotice = null
+      }
+      notifyRender()
+
+      try {
+        const res = await orcaApi.plugin.request('inbox.setPollInterval', {
+          pollIntervalSeconds: seconds
+        })
+        if (disposed) return
+        if (res?.snapshot) {
+          applySnapshot(res.snapshot)
+        }
+      } catch (err) {
+        if (disposed) return
+        const parsed = toPanelError(err)
+        if (parsed.code === 'unknown_method' && orcaApi.settings?.set) {
+          try {
+            await orcaApi.settings.set('pollIntervalSeconds', seconds)
+            return
+          } catch (setErr) {
+            if (disposed) return
+            if (snapshot) {
+              snapshot = { ...snapshot, pollIntervalSeconds: prevSec }
+            }
+            actionNotice = { tone: 'warning', message: toPanelError(setErr).message }
+            notifyRender()
+            return
+          }
+        }
+        if (snapshot) {
+          snapshot = { ...snapshot, pollIntervalSeconds: prevSec }
+        }
+        actionNotice = { tone: 'warning', message: parsed.message }
+        notifyRender()
+      }
+    },
 
     /**
      * @param {string} cardKey
@@ -1519,6 +1889,8 @@ export function createPanelController(options) {
         loadError,
         isRefreshing,
         actionNotice,
+        isIntervalMenuOpen,
+        collapsedZones: { ...collapsedZones },
         avatarsByBotId: { ...avatarsByBotId },
         draftsByUid: { ...draftsByUid },
         selectionsByUid: { ...selectionsByUid },

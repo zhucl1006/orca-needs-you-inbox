@@ -217,13 +217,18 @@ export type PluginSettingsValues = {
 export const STALE_REPLY_WARNING_TEXT =
   '已于 2 分钟前发送批复但 Bot 尚未推进状态，可点击打开原会话核查或重新发送'
 
+export function isValidPollInterval(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    (VALID_POLL_INTERVALS as readonly number[]).includes(value)
+  )
+}
+
 export function parseSettings(raw: Record<string, unknown> | null | undefined): PluginSettingsValues {
   const rawInterval = raw?.pollIntervalSeconds
-  const pollIntervalSeconds =
-    typeof rawInterval === 'number' &&
-    (VALID_POLL_INTERVALS as readonly number[]).includes(rawInterval)
-      ? rawInterval
-      : DEFAULT_POLL_INTERVAL_SECONDS
+  const pollIntervalSeconds = isValidPollInterval(rawInterval)
+    ? rawInterval
+    : DEFAULT_POLL_INTERVAL_SECONDS
 
   const rawNotifications = raw?.notificationsEnabled
   const notificationsEnabled =
@@ -543,6 +548,31 @@ export function mergeQuestionDetails(
   })
 }
 
+function normalizeContextBlock(raw: string): string {
+  return raw.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').trim()
+}
+
+export function stripAskContextPrefix(questionText: string, askContext?: string): string {
+  const cleanQ = normalizeContextBlock(questionText)
+  if (!cleanQ || !askContext) {
+    return cleanQ
+  }
+  const cleanAsk = normalizeContextBlock(askContext)
+  if (!cleanAsk || !cleanQ.startsWith(cleanAsk)) {
+    return cleanQ
+  }
+  const rest = cleanQ.slice(cleanAsk.length)
+  if (rest.length === 0) {
+    return ''
+  }
+  const hasWhitespaceBoundary = /^[\s\n]/.test(rest)
+  const endsWithSentencePunct = /[。！？；：.!?:;]$/.test(cleanAsk)
+  if (hasWhitespaceBoundary || endsWithSentencePunct) {
+    return rest.trim()
+  }
+  return cleanQ
+}
+
 export function buildItemContext(parts: {
   askContext?: string
   questionText?: string
@@ -552,7 +582,10 @@ export function buildItemContext(parts: {
   const chunks: string[] = []
   const seen = new Set<string>()
   const pushUnique = (raw?: string): void => {
-    const text = raw?.trim()
+    if (!raw) {
+      return
+    }
+    const text = normalizeContextBlock(raw)
     if (!text || seen.has(text)) {
       return
     }
@@ -561,8 +594,12 @@ export function buildItemContext(parts: {
   }
 
   pushUnique(parts.askContext)
-  if (parts.questionText && parts.questionText.trim() !== parts.firstPrompt?.trim()) {
-    pushUnique(parts.questionText)
+  if (parts.questionText) {
+    const strippedQuestion = stripAskContextPrefix(parts.questionText, parts.askContext)
+    const cleanFirstPrompt = parts.firstPrompt ? normalizeContextBlock(parts.firstPrompt) : ''
+    if (strippedQuestion && strippedQuestion !== cleanFirstPrompt) {
+      pushUnique(strippedQuestion)
+    }
   }
   if (chunks.length === 0) {
     pushUnique(parts.description)

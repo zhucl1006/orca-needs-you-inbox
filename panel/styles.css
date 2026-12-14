@@ -12,6 +12,10 @@
   --ny-pill-hover: rgba(255, 255, 255, 0.11);
   --ny-input-bg: rgba(0, 0, 0, 0.28);
   --ny-code-bg: rgba(255, 255, 255, 0.08);
+  --ny-sticky-bg: #191c22;
+  --ny-sticky-shadow: 0 6px 16px rgba(0, 0, 0, 0.34);
+  --ny-menu-bg: #1f232b;
+  --ny-menu-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
 
   --ny-amber: #f59e0b;
   --ny-amber-bg: rgba(245, 158, 11, 0.14);
@@ -44,6 +48,10 @@ html.light {
   --ny-pill-hover: rgba(15, 23, 42, 0.1);
   --ny-input-bg: #ffffff;
   --ny-code-bg: rgba(15, 23, 42, 0.07);
+  --ny-sticky-bg: #f8fafc;
+  --ny-sticky-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --ny-menu-bg: #ffffff;
+  --ny-menu-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
 
   --ny-amber: #d97706;
   --ny-amber-bg: rgba(217, 119, 6, 0.11);
@@ -85,30 +93,41 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 10px 12px 20px;
+  padding: 0 12px 20px;
   width: 100%;
   max-width: 100%;
 }
 
-/* Top single-line telemetry bar */
+/* Sticky top single-line telemetry bar */
 .telemetry-bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: var(--ny-card-bg);
-  border: 1px solid var(--ny-card-border);
+  gap: 6px;
+  margin: 0 -12px;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--ny-bg) 95%, #ffffff 5%);
+  background-color: var(--ny-sticky-bg);
+  border-bottom: 1px solid var(--ny-card-border);
+  box-shadow: var(--ny-sticky-shadow);
+}
+
+html.light .telemetry-bar {
+  background: color-mix(in srgb, var(--ny-bg) 97%, #0f172a 3%);
+  background-color: var(--ny-sticky-bg);
 }
 
 .telemetry-counts {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
   font-size: 11.5px;
   font-weight: 600;
+  min-width: 0;
 }
 
 .telemetry-dot {
@@ -120,8 +139,27 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.telemetry-pill:hover {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-card-border);
+}
+
+.telemetry-pill:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
 }
 
 .telemetry-pill.tone-amber {
@@ -129,9 +167,17 @@ body {
   background: var(--ny-amber-bg);
 }
 
+.telemetry-pill.tone-amber:hover {
+  border-color: var(--ny-amber-border);
+}
+
 .telemetry-pill.tone-blue {
   color: var(--ny-blue);
   background: var(--ny-blue-bg);
+}
+
+.telemetry-pill.tone-blue:hover {
+  border-color: var(--ny-blue-border);
 }
 
 .telemetry-pill.tone-green {
@@ -139,8 +185,111 @@ body {
   background: var(--ny-green-bg);
 }
 
+.telemetry-pill.tone-green:hover {
+  border-color: var(--ny-green-border);
+}
+
 .telemetry-pill.tone-muted {
   color: var(--ny-muted);
+}
+
+.telemetry-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.interval-control {
+  position: relative;
+}
+
+.interval-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-pill-bg);
+  color: var(--ny-fg);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.interval-btn:hover:not(:disabled),
+.interval-btn.is-open {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-blue-border);
+}
+
+.interval-btn:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
+}
+
+.interval-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.interval-caret {
+  font-size: 10px;
+  color: var(--ny-muted);
+}
+
+.interval-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 45;
+  min-width: 112px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--ny-menu-bg);
+  border: 1px solid var(--ny-card-border);
+  box-shadow: var(--ny-menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.interval-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--ny-fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+}
+
+.interval-option:hover {
+  background: var(--ny-pill-hover);
+}
+
+.interval-option.is-selected {
+  color: var(--ny-blue);
+  background: var(--ny-blue-bg);
+  font-weight: 650;
+}
+
+.interval-check {
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .icon-btn {
@@ -185,6 +334,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  scroll-margin-top: 52px;
 }
 
 .zone-heading {
@@ -193,6 +343,51 @@ body {
   font-weight: 700;
   letter-spacing: 0.01em;
   color: var(--ny-fg);
+}
+
+.zone-heading-static {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 2px;
+}
+
+.zone-toggle-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ny-fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.zone-toggle-btn:hover {
+  background: var(--ny-pill-bg);
+  border-color: var(--ny-card-border);
+}
+
+.zone-toggle-btn:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
+}
+
+.zone-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  font-size: 11px;
+  color: var(--ny-muted);
+  flex-shrink: 0;
 }
 
 .zone-cards {
@@ -874,6 +1069,12 @@ body {
 .callout.tone-success {
   border-color: var(--ny-green-border);
   background: var(--ny-green-bg);
+}
+
+.callout.tone-neutral {
+  border-color: var(--ny-card-border);
+  background: var(--ny-pill-bg);
+  color: var(--ny-muted);
 }
 
 .callout-title {
