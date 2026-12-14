@@ -2,7 +2,7 @@
 
 **Plan ID：** `004-orca-needs-you-inbox-req-15`  
 **创建时间：** 2026-12-14  
-**最后更新：** 2026-12-14 23:00  
+**最后更新：** 2026-12-15 00:10
 **当前状态：** 已完成  
 **负责人：** Developer  
 **目标：** 将 `Needs You Inbox` 升级至 `v0.5.0`，在不新增任何宿主权限的前提下彻底解决多 Bot 委托流水线中的三大痛点：通过共享规范化业务单外链 URL（Notion 页面 ID / GitHub·GitLab·Jira·Linear PR 与 Issue）及 Handoff `fromChatId ➔ toChatId` 双向派生链实现跨级无单号立项单与带单号执行单唯一合流；在每一棒 `RelayNode` 独立挂载其自身 `#Item`、状态、`Waits on` 与全部运行中/已完成 `WorkerPods[]`；落地横向胶囊四态微章（`✓` / `#Item ⏳` / `⚙️ N` + 旋转环 / 本尊旋转环）与详情区上下级委派关系及 `├─ / └─` 子 Worker 树；锁定前线焦点优先级并阻断上游补充说明引发的虚假 `R2` 倒退节点；同步刷新 4 张 100% 脱敏社区截图并通过全部 6 项门禁。  
@@ -32,6 +32,7 @@
 | T03 | 实现 `panel/*` 横向胶囊四态微章、前线默认焦点、上下级委派关系展示与 `├─ / └─` 子 Worker 树渲染（AC-03 / AC-04） | 串行 | T02 | 已完成 | Developer | 22:45 | 22:50 | 无 | `src/panel.test.ts` 四态微章、检视详情、默认焦点与 sticky 护栏全绿 |
 | T04 | 升级 `orca-plugin.json` 至 `0.5.0`、同步 `README.md` / `docs/README.md`，重制并逐张目视核验 4 张脱敏展示图（AC-05） | 串行 | T03 | 已完成 | Developer | 22:50 | 22:58 | 无 | `read_file` 4 张 PNG 逐张目视确认 `⚙️ N` 与 `#Item ⏳` 清晰、三区完整无截断且 0 敏感词 |
 | T05 | 执行 Chromium 沙盒实机渲染自检、`blast-radius` 影响证明、6 项全门禁校验并开具 Draft PR | 串行 | T04 | 已完成 | Developer | 22:58 | 23:00 | 无 | Chromium `380x500` sticky `top===0`、`v0.4.0` 缓存兼容验证、`tsc` + 31/31 单测 + `validate`/`test`/`check`/`release-entry` 全 0 |
+| T06 | 修复 QA-Reject Round 1 4 项阻断缺陷（测试脱敏、并查集实时归并+伞状父单隔离、双 `needs_you` 卡片焦点/批复归属、上游先结案防误收拢下游 `waiting`）并补齐回归单测与 `AGENTS.md` 护栏 | 串行 | T05 | 已完成 | Developer | 23:58 | 00:10 | 无 | 3 个 QA 对抗脚本全通过；新增 2 组端到端回归测试（33/33 全绿）；`git grep` 真实 Notion ID 0 命中；6 项硬门禁全 0 |
 
 ### 0.3 执行记录
 
@@ -42,6 +43,7 @@
 | 2026-12-14 22:50 | T03 | 完成横向胶囊四态微章、四层前线焦点选择、上下级委派关系展示与 `├─ / └─` 子 Worker 缩进树 | Developer | RED → GREEN 验证通过，`src/panel.test.ts` 7 项用例全绿，Chromium `380x500` sticky `top===0` |
 | 2026-12-14 22:58 | T04 | 升版 `v0.5.0`、同步文档并基于真实面板控制器与原创几何头像重制 4 张社区脱敏截图 | Developer | `read_file` 逐张目视确认排版清晰无截断，敏感词正则扫描 0 命中 |
 | 2026-12-14 23:00 | T05 | 完成 `v0.4.0` 持久化快照向后兼容审计与全量门禁校验 | Developer | `tsc --noEmit`、31/31 测试、`validate`、`test`、`check`、`release-entry` 全部退出码 0 |
+| 2026-12-15 00:10 | T06 | 完成 QA-Reject Round 1 4 项阻断（BLOCKER-01~04）修复、补写回归单测并写入 2 条 `AGENTS.md` 防复发护栏 | Developer | 替换测试夹具真实 Notion ID 为合成占位串；`tryUnion` 实时同步 `rootBotIds`/`rootTaskKey` 并按字典序遍历 URL 与两步隔离伞状无单号父单；面板新增 `doesNodeMatchApprovalItem` 严格绑定焦点与批复表单；孤儿 `waiting` 收拢按交接拓扑与单号阻断误收拢下游在途单 |
 
 ---
 

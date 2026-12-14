@@ -3624,6 +3624,23 @@ export function aggregateDualZoneState(params: {
   const rootTaskKey = new Map<number, string | null>(
     allCandidates.map((c, idx) => [idx, c.taskKey])
   )
+  const rootBotIds = new Map<number, Set<string>>(
+    allCandidates.map((c, idx) => {
+      const botsForCand = new Set<string>()
+      if (c.bot.id) {
+        botsForCand.add(c.bot.id)
+      }
+      for (const ev of c.events) {
+        if (ev.fromActor?.botId) {
+          botsForCand.add(ev.fromActor.botId)
+        }
+        if (ev.toActor?.botId) {
+          botsForCand.add(ev.toActor.botId)
+        }
+      }
+      return [idx, botsForCand]
+    })
+  )
   const tryUnion = (a: number, b: number): boolean => {
     const ra = findRoot(a)
     const rb = findRoot(b)
@@ -3637,6 +3654,16 @@ export function aggregateDualZoneState(params: {
     }
     parent[rb] = ra
     rootTaskKey.set(ra, tkA ?? tkB)
+    rootTaskKey.delete(rb)
+    const botsA = rootBotIds.get(ra) ?? new Set<string>()
+    const botsB = rootBotIds.get(rb)
+    if (botsB) {
+      for (const botId of botsB) {
+        botsA.add(botId)
+      }
+      rootBotIds.delete(rb)
+    }
+    rootBotIds.set(ra, botsA)
     return true
   }
 
@@ -3676,8 +3703,11 @@ export function aggregateDualZoneState(params: {
   }
 
   // Tier 3 union: shared canonical business ticket URL (Notion Backlog page ID, GitHub/GitLab PR/Issue, Jira/Linear)
-  // Guarded against umbrella/shared fixture URLs: skip any URL that spans >= 2 distinct TaskIDs OR
-  // collides on the same Bot across unconnected clusters with different chats.
+  // Guarded against:
+  // 1) Cross-TaskID shared URLs (spanning >= 2 distinct TaskIDs)
+  // 2) Cross-cluster same-Bot collisions (checked against live merged `rootBotIds` on every iteration)
+  // 3) Taskless umbrella parent items whose non-shared URLs bridge >= 2 distinct TaskIDs
+  // All URL keys are processed in deterministic lexicographical order for strict input-order independence.
   const candIndicesByUrlKey = new Map<string, number[]>()
   for (let i = 0; i < allCandidates.length; i++) {
     for (const uKey of allCandidates[i].urlKeys) {
@@ -3687,43 +3717,137 @@ export function aggregateDualZoneState(params: {
     }
   }
 
-  const buildTier2BotChatsByRoot = (): Map<number, Map<string, Set<string>>> => {
-    const map = new Map<number, Map<string, Set<string>>>()
-    for (let i = 0; i < allCandidates.length; i++) {
-      const r = findRoot(i)
-      const byBot = map.get(r) ?? new Map<string, Set<string>>()
-      const cand = allCandidates[i]
-      const addBotChat = (botId: string | null, chatId: string | null): void => {
-        if (!botId) return
-        const set = byBot.get(botId) ?? new Set<string>()
-        if (chatId && !isChatHome(chatId, undefined, chatLookup)) {
-          set.add(chatId)
-        } else {
-          set.add(`item:${cand.uid || i}`)
-        }
-        byBot.set(botId, set)
+  const sortedUrlKeys = Array.from(candIndicesByUrlKey.keys()).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0
+  )
+
+  const hasSameBotCollisionAcrossRoots = (roots: readonly number[]): boolean => {
+    const seenRootByBot = new Map<string, number>()
+    for (const r of roots) {
+      const botsForRoot = rootBotIds.get(r)
+      if (!botsForRoot) {
+        continue
       }
-      addBotChat(cand.bot.id, cand.chatId)
-      for (const ev of cand.events) {
-        if (ev.fromActor?.botId) {
-          addBotChat(ev.fromActor.botId, ev.fromChatId ?? ev.fromActor.chatId)
+      for (const botId of botsForRoot) {
+        const prevRoot = seenRootByBot.get(botId)
+        if (prevRoot !== undefined && prevRoot !== r) {
+          return true
         }
-        if (ev.toActor?.botId) {
-          addBotChat(ev.toActor.botId, ev.toChatId ?? ev.toActor.chatId)
-        }
+        seenRootByBot.set(botId, r)
       }
-      map.set(r, byBot)
     }
-    return map
+    return false
   }
 
-  const tier2BotChatsByRoot = buildTier2BotChatsByRoot()
-
-  for (const indices of candIndicesByUrlKey.values()) {
+  // Pre-detect taskless umbrella components before any Tier 3 union so they cannot arbitrarily attach
+  // to whichever TaskID happens to be iterated first.
+  const tier2Roots = new Set<number>()
+  for (let i = 0; i < allCandidates.length; i++) {
+    tier2Roots.add(findRoot(i))
+  }
+  const bridgeNeighborsByRoot = new Map<number, Set<number>>()
+  for (const uKey of sortedUrlKeys) {
+    const indices = candIndicesByUrlKey.get(uKey)!
     if (indices.length < 2) {
       continue
     }
     const distinctRoots = Array.from(new Set(indices.map((idx) => findRoot(idx))))
+    if (distinctRoots.length < 2) {
+      continue
+    }
+    const directTaskKeys = new Set<string>()
+    for (const r of distinctRoots) {
+      const tk = rootTaskKey.get(r)
+      if (tk) {
+        directTaskKeys.add(tk)
+      }
+    }
+    if (directTaskKeys.size > 1 || hasSameBotCollisionAcrossRoots(distinctRoots)) {
+      continue
+    }
+    for (const r of distinctRoots) {
+      let neighbors = bridgeNeighborsByRoot.get(r)
+      if (!neighbors) {
+        neighbors = new Set<number>()
+        bridgeNeighborsByRoot.set(r, neighbors)
+      }
+      for (const other of distinctRoots) {
+        if (other !== r) {
+          neighbors.add(other)
+        }
+      }
+    }
+  }
+
+  // Step 1: Identify taskless roots that directly bridge >= 2 distinct TaskIDs via 1-hop URLs
+  // so umbrella parents cannot contaminate innocent sibling taskless nodes on the same URL.
+  const umbrellaTasklessRoots = new Set<number>()
+  for (const r of tier2Roots) {
+    if ((rootTaskKey.get(r) ?? null) !== null) {
+      continue
+    }
+    const neighbors = bridgeNeighborsByRoot.get(r)
+    if (!neighbors || neighbors.size === 0) {
+      continue
+    }
+    const directReachableTasks = new Set<string>()
+    for (const nb of neighbors) {
+      const nbTask = rootTaskKey.get(nb)
+      if (nbTask) {
+        directReachableTasks.add(nbTask)
+      }
+    }
+    if (directReachableTasks.size >= 2) {
+      umbrellaTasklessRoots.add(r)
+    }
+  }
+
+  // Step 2: Among remaining non-umbrella taskless roots, detect multi-hop taskless chains
+  // that bridge >= 2 distinct TaskIDs without passing through already-excluded umbrella roots.
+  const visitedTaskless = new Set<number>()
+  for (const r of tier2Roots) {
+    if ((rootTaskKey.get(r) ?? null) !== null || umbrellaTasklessRoots.has(r) || visitedTaskless.has(r)) {
+      continue
+    }
+    const componentTaskless: number[] = []
+    const touchedTaskKeys = new Set<string>()
+    const queue: number[] = [r]
+    visitedTaskless.add(r)
+    while (queue.length > 0) {
+      const curr = queue.shift()!
+      componentTaskless.push(curr)
+      const neighbors = bridgeNeighborsByRoot.get(curr)
+      if (!neighbors) {
+        continue
+      }
+      for (const nb of neighbors) {
+        if (umbrellaTasklessRoots.has(nb)) {
+          continue
+        }
+        const nbTask = rootTaskKey.get(nb) ?? null
+        if (nbTask !== null) {
+          touchedTaskKeys.add(nbTask)
+        } else if (!visitedTaskless.has(nb)) {
+          visitedTaskless.add(nb)
+          queue.push(nb)
+        }
+      }
+    }
+    if (touchedTaskKeys.size >= 2) {
+      for (const node of componentTaskless) {
+        umbrellaTasklessRoots.add(node)
+      }
+    }
+  }
+
+  for (const uKey of sortedUrlKeys) {
+    const indices = candIndicesByUrlKey.get(uKey)!
+    if (indices.length < 2) {
+      continue
+    }
+    const distinctRoots = Array.from(new Set(indices.map((idx) => findRoot(idx)))).filter(
+      (r) => !umbrellaTasklessRoots.has(r)
+    )
     if (distinctRoots.length < 2) {
       continue
     }
@@ -3737,25 +3861,7 @@ export function aggregateDualZoneState(params: {
     if (distinctTaskKeys.size > 1) {
       continue
     }
-    // Check cross-cluster same-Bot collision (prevents merging unrelated solo tasks that share a generic/fixture PR)
-    const seenRootByBot = new Map<string, number>()
-    let hasSameBotCollision = false
-    for (const r of distinctRoots) {
-      const byBot = tier2BotChatsByRoot.get(r)
-      if (!byBot) continue
-      for (const botId of byBot.keys()) {
-        const prevRoot = seenRootByBot.get(botId)
-        if (prevRoot !== undefined && prevRoot !== r) {
-          hasSameBotCollision = true
-          break
-        }
-        seenRootByBot.set(botId, r)
-      }
-      if (hasSameBotCollision) {
-        break
-      }
-    }
-    if (hasSameBotCollision) {
+    if (hasSameBotCollisionAcrossRoots(distinctRoots)) {
       continue
     }
 
@@ -3795,12 +3901,28 @@ export function aggregateDualZoneState(params: {
         seedChatIds.add(e.chatId)
       }
     }
+    const primarySeed = [...entries].sort((a, b) => {
+      const numA = a.number ?? Number.POSITIVE_INFINITY
+      const numB = b.number ?? Number.POSITIVE_INFINITY
+      if (numA !== numB) {
+        return numA - numB
+      }
+      if (a.uid !== b.uid) {
+        return a.uid < b.uid ? -1 : 1
+      }
+      if (a.bot.id !== b.bot.id) {
+        return a.bot.id < b.bot.id ? -1 : 1
+      }
+      const chatA = a.chatId ?? ''
+      const chatB = b.chatId ?? ''
+      return chatA < chatB ? -1 : chatA > chatB ? 1 : 0
+    })[0]
     const initialTk = rootTaskKey.get(r) ?? entries.find((e) => e.taskKey)?.taskKey ?? null
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTk,
       seedChatIds,
-      chatId: entries[0].chatId,
-      isHomeChat: entries[0].isHome,
+      chatId: primarySeed.chatId,
+      isHomeChat: primarySeed.isHome,
       allEvents,
       chatLookup,
       chatTaskKeyByChatId
@@ -3818,7 +3940,6 @@ export function aggregateDualZoneState(params: {
       }
     }
     const threadId = events.find((ev) => ev.threadId)?.threadId ?? null
-    const primarySeed = entries[0]
     const pipelineKey = extractPipelineKey({
       taskKey,
       threadId,
@@ -3956,22 +4077,73 @@ export function aggregateDualZoneState(params: {
     if (hasOpenInProgress) {
       continue
     }
-    const allOpenAreOlderOrUpstreamWaiting = cluster.openEntries.every((o) => {
-      if (o.timestamp <= latestClosed.timestamp) {
-        return true
+    const transferEvents = cluster.events.filter(
+      (ev) =>
+        ev.type !== 'status' &&
+        ev.type !== 'worker_done' &&
+        Boolean(ev.fromActor?.botId) &&
+        Boolean(ev.toActor?.botId) &&
+        ev.fromActor?.botId !== ev.toActor?.botId
+    )
+    const closedBotIds = new Set(cluster.closedEntries.map((c) => c.bot.id))
+    const canReachClosedBot = (startBotId: string): boolean => {
+      const visited = new Set<string>([startBotId])
+      const queue: string[] = [startBotId]
+      while (queue.length > 0) {
+        const curr = queue.shift()!
+        for (const ev of transferEvents) {
+          if (ev.fromActor?.botId === curr && ev.toActor?.botId) {
+            const nextBot = ev.toActor.botId
+            if (closedBotIds.has(nextBot)) {
+              return true
+            }
+            if (!visited.has(nextBot)) {
+              visited.add(nextBot)
+              queue.push(nextBot)
+            }
+          }
+        }
       }
+      return false
+    }
+
+    const allOpenAreUpstreamOrphanWaiting = cluster.openEntries.every((o) => {
       if (o.rawItem.status !== 'waiting') {
         return false
       }
-      const handedOffDownstream = cluster.events.some(
-        (ev) => ev.fromActor?.botId === o.bot.id && ev.toActor?.botId !== o.bot.id
-      )
-      const receivedAfterClose = cluster.events.some(
+      let lastOutgoingIdx = -1
+      let lastIncomingIdx = -1
+      for (let i = 0; i < transferEvents.length; i++) {
+        const ev = transferEvents[i]
+        if (ev.fromActor?.botId === o.bot.id) {
+          lastOutgoingIdx = i
+        }
+        if (ev.toActor?.botId === o.bot.id) {
+          lastIncomingIdx = i
+        }
+      }
+      // Downstream recipient (e.g. `latestClosed -> o` dispatch or rework rejection back to `o`)
+      // that has not handed off further downstream MUST stay in activePipelines.
+      if (lastIncomingIdx > lastOutgoingIdx) {
+        return false
+      }
+      const receivedAfterClose = transferEvents.some(
         (ev) => ev.toActor?.botId === o.bot.id && ev.timestamp > latestClosed.timestamp
       )
-      return handedOffDownstream && !receivedAfterClose
+      if (receivedAfterClose) {
+        return false
+      }
+      if (lastOutgoingIdx >= 0) {
+        return canReachClosedBot(o.bot.id)
+      }
+      // Without cross-Bot transfer events, only roll up strictly older upstream waiting items
+      // (never a newer downstream item with higher number).
+      if (o.number !== null && latestClosed.number !== null) {
+        return o.number < latestClosed.number && o.timestamp <= latestClosed.timestamp
+      }
+      return o.timestamp < latestClosed.timestamp
     })
-    if (allOpenAreOlderOrUpstreamWaiting) {
+    if (allOpenAreUpstreamOrphanWaiting) {
       rolledUpCompletedKeys.add(cluster.pipelineKey)
     }
   }

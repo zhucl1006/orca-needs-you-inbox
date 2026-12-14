@@ -1424,4 +1424,225 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-15 QA-Round-1 Regression (BLOCKER-03): dual needs_you items in the same merged chain lock default focus and approval form strictly to each card own node', async () => {
+    const sharedChain = [
+      {
+        nodeId: 'origin:0',
+        roleKind: 'owner' as const,
+        botId: null,
+        displayName: '你',
+        visualState: 'completed' as const,
+        round: 1,
+        chatId: null,
+        chatAvailable: false,
+        handedOffAt: NOW - 120_000,
+        handoffSummary: '发起需求',
+        links: []
+      },
+      {
+        nodeId: 'bot-pm:1',
+        roleKind: 'bot' as const,
+        botId: 'bot-pm',
+        displayName: '项目经理',
+        visualState: 'waiting_owner' as const,
+        round: 1,
+        chatId: 'chat-pm-159',
+        chatAvailable: true,
+        handedOffAt: NOW - 10_000,
+        handoffSummary: '确认产品范围',
+        outputMarkdown: 'PM #159 范围评估结论',
+        links: [],
+        itemNumber: 159,
+        itemStatus: 'needs_you' as const
+      },
+      {
+        nodeId: 'bot-dev:2',
+        roleKind: 'bot' as const,
+        botId: 'bot-dev',
+        displayName: 'Developer',
+        visualState: 'waiting_owner' as const,
+        round: 1,
+        chatId: 'chat-dev-160',
+        chatAvailable: true,
+        handedOffAt: NOW - 5_000,
+        handoffSummary: '确认超时阈值',
+        outputMarkdown: 'Developer #160 技术方案说明',
+        links: [],
+        itemNumber: 160,
+        itemStatus: 'needs_you' as const
+      }
+    ]
+
+    const item159 = makeItem({
+      uid: 'uid-159',
+      number: 159,
+      botId: 'bot-pm',
+      botName: '项目经理',
+      chatId: 'chat-pm-159',
+      taskKey: 'PROJ-15',
+      title: '[PROJ-15] PM 请确认产品范围',
+      context: 'PM #159 范围评估结论',
+      questions: [
+        {
+          prompt: '是否砍掉次要特性？',
+          recommended: 0,
+          multi: false,
+          options: [{ label: '同意砍掉', detail: '仅保留核心能力' }]
+        }
+      ],
+      relayChain: sharedChain
+    })
+
+    const item160 = makeItem({
+      uid: 'uid-160',
+      number: 160,
+      botId: 'bot-dev',
+      botName: 'Developer',
+      chatId: 'chat-dev-160',
+      taskKey: 'PROJ-15',
+      title: '[PROJ-15] Dev 请确认接口超时阈值',
+      context: 'Developer #160 技术方案说明',
+      questions: [
+        {
+          prompt: '超时设为多少？',
+          recommended: 0,
+          multi: false,
+          options: [{ label: '15秒', detail: '默认值' }]
+        }
+      ],
+      relayChain: sharedChain
+    })
+
+    // Also include a legacy v0.4.0 cached Needs You item (no itemNumber/itemStatus on RelayNodes)
+    // to prove `doesNodeMatchApprovalItem` falls back cleanly to `botId + chatId`.
+    const legacyV040Item = makeItem({
+      uid: 'uid-legacy-170',
+      number: 170,
+      botId: 'bot-pm',
+      botName: '项目经理',
+      chatId: 'chat-legacy-pm-170',
+      taskKey: 'PROJ-17',
+      title: '[PROJ-17] 旧缓存兼容验证',
+      questions: [
+        {
+          prompt: '是否沿用旧版配置？',
+          recommended: 0,
+          multi: false,
+          options: [{ label: '沿用' }]
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'bot-pm:0',
+          roleKind: 'bot' as const,
+          botId: 'bot-pm',
+          displayName: '项目经理',
+          visualState: 'waiting_owner' as const,
+          round: 1,
+          chatId: 'chat-legacy-pm-170',
+          chatAvailable: true,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: '等待确认',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot' as const,
+          botId: 'bot-dev',
+          displayName: 'Developer',
+          visualState: 'waiting_owner' as const,
+          round: 1,
+          chatId: 'chat-legacy-dev-171',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '另一挂起节点',
+          links: []
+        }
+      ]
+    })
+
+    let html = ''
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [item159, item160, legacyV040Item],
+            activePipelines: [],
+            completedPipelines: []
+          })
+      }
+    })
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    const getCardHtml = (uid: string): string => {
+      const m = new RegExp(`data-card-key="needs:${uid}"[\\s\\S]*?<\\/article>`).exec(html)
+      assert.ok(m, `card needs:${uid} must exist`)
+      return m[0]
+    }
+
+    // 1. Default render: Card #159 selects PM #159 and shows #159's question; Card #160 selects Developer #160 and shows #160's question
+    const card159Default = getCardHtml('uid-159')
+    assert.ok(
+      card159Default.includes('class="inspector-name">项目经理 <span class="inspector-item-num">#159</span>'),
+      'Card #159 must default-focus PM #159, not chain-tail Developer #160'
+    )
+    assert.ok(card159Default.includes('是否砍掉次要特性？'), 'Card #159 must render #159 approval form on PM #159 node')
+    assert.equal(card159Default.includes('超时设为多少？'), false)
+
+    const card160Default = getCardHtml('uid-160')
+    assert.ok(
+      card160Default.includes('class="inspector-name">Developer <span class="inspector-item-num">#160</span>'),
+      'Card #160 must default-focus Developer #160'
+    )
+    assert.ok(card160Default.includes('超时设为多少？'), 'Card #160 must render #160 approval form on Developer #160 node')
+    assert.equal(card160Default.includes('是否砍掉次要特性？'), false)
+
+    // 2. Switching Card #159 inspector to sibling waiting_owner node Developer #160 must NOT mount #159's approval form and must keep draft
+    ctrl.setDraft('uid-159', 'PM 批复草稿保留验证')
+    ctrl.selectNode('needs:uid-159', 'bot-dev:2')
+    const card159InspectingDev = getCardHtml('uid-159')
+    assert.ok(
+      card159InspectingDev.includes('class="inspector-name">Developer <span class="inspector-item-num">#160</span>'),
+      'Card #159 inspector must switch to Developer #160'
+    )
+    assert.equal(
+      card159InspectingDev.includes('是否砍掉次要特性？'),
+      false,
+      'Card #159 MUST NOT render #159 approval form when inspecting sibling waiting_owner node #160'
+    )
+    assert.equal(card159InspectingDev.includes('data-action="submit-reply"'), false)
+
+    // 3. Switching Card #159 back to PM #159 restores approval form + draft, and clicking PM #159 again collapses inspector
+    ctrl.selectNode('needs:uid-159', 'bot-pm:1')
+    const card159Back = getCardHtml('uid-159')
+    assert.ok(card159Back.includes('是否砍掉次要特性？'))
+    assert.ok(card159Back.includes('PM 批复草稿保留验证'))
+
+    ctrl.selectNode('needs:uid-159', 'bot-pm:1')
+    const card159Collapsed = getCardHtml('uid-159')
+    assert.equal(card159Collapsed.includes('class="node-inspector"'), false, 'clicking active own node toggles inspector closed')
+
+    // 4. Switching Card #160 inspector to sibling waiting_owner node PM #159 must NOT mount #160's approval form
+    ctrl.selectNode('needs:uid-160', 'bot-pm:1')
+    const card160InspectingPm = getCardHtml('uid-160')
+    assert.ok(card160InspectingPm.includes('class="inspector-name">项目经理 <span class="inspector-item-num">#159</span>'))
+    assert.equal(card160InspectingPm.includes('超时设为多少？'), false)
+    assert.equal(card160InspectingPm.includes('data-action="submit-reply"'), false)
+
+    // 5. Legacy v0.4.0 cache compatibility (nodes lack itemNumber): fallback botId+chatId selects PM node and renders approval form
+    const cardLegacy = getCardHtml('uid-legacy-170')
+    assert.ok(cardLegacy.includes('class="inspector-name">项目经理</div>'))
+    assert.ok(cardLegacy.includes('是否沿用旧版配置？'))
+
+    ctrl.dispose()
+  })
 })

@@ -340,18 +340,60 @@ function countWorkerPods(pods) {
 }
 
 /**
+ * Checks whether a RelayNode represents the card's own Needs You approvalItem.
+ * Prefers exact `itemNumber` matching; falls back to `botId` + `chatId` for legacy v0.4.0 caches.
+ * @param {RelayNode | null | undefined} node
+ * @param {InboxItem | null | undefined} approvalItem
+ * @returns {boolean}
+ */
+function doesNodeMatchApprovalItem(node, approvalItem) {
+  if (!node || !approvalItem || node.roleKind !== 'bot') {
+    return false
+  }
+  if (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)) {
+    return node.itemNumber === approvalItem.number
+  }
+  if (node.botId !== approvalItem.botId) {
+    return false
+  }
+  if (node.chatId && approvalItem.chatId && node.chatId !== approvalItem.chatId) {
+    return false
+  }
+  return true
+}
+
+/**
  * AC-04 Frontline Focus Priority:
+ * For `needs` cards: card's own approvalItem node first; otherwise
  * waiting_owner (needs_you) > working / active child Worker > in_progress > most downstream waiting > tail
  * @param {'needs' | 'active' | 'completed'} zone
  * @param {readonly RelayNode[]} chain
+ * @param {InboxItem | null} [approvalItem]
  * @returns {string | null}
  */
-function pickDefaultNodeId(zone, chain) {
+function pickDefaultNodeId(zone, chain, approvalItem) {
   if (!chain || chain.length === 0) {
     return null
   }
   if (zone === 'completed') {
     return chain[chain.length - 1].nodeId
+  }
+
+  if (zone === 'needs' && approvalItem) {
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const n = chain[i]
+      if (
+        (normalizeVisualState(n.visualState) === 'waiting_owner' || n.itemStatus === 'needs_you') &&
+        doesNodeMatchApprovalItem(n, approvalItem)
+      ) {
+        return n.nodeId
+      }
+    }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      if (doesNodeMatchApprovalItem(chain[i], approvalItem)) {
+        return chain[i].nodeId
+      }
+    }
   }
 
   /** @type {Array<(n: RelayNode) => boolean>} */
@@ -626,9 +668,10 @@ export function createPanelController(options) {
    * @param {'needs' | 'active' | 'completed'} zone
    * @param {string} cardKey
    * @param {readonly RelayNode[]} chain
+   * @param {InboxItem | null} [approvalItem]
    * @returns {{ selectedNode: RelayNode | null; selectedIdx: number }}
    */
-  function resolveSelectedNode(zone, cardKey, chain) {
+  function resolveSelectedNode(zone, cardKey, chain, approvalItem) {
     const recorded = selectedNodeByCardKey[cardKey]
     if (recorded === null) {
       return { selectedNode: null, selectedIdx: -1 }
@@ -639,7 +682,7 @@ export function createPanelController(options) {
         return { selectedNode: chain[idx], selectedIdx: idx }
       }
     }
-    const defaultId = pickDefaultNodeId(zone, chain)
+    const defaultId = pickDefaultNodeId(zone, chain, approvalItem)
     if (!defaultId) {
       return { selectedNode: null, selectedIdx: -1 }
     }
@@ -1094,7 +1137,11 @@ export function createPanelController(options) {
    */
   function renderNodeInspectorHtml(params) {
     const { node, chain, hopIndex, nowMs, approvalItem } = params
-    const isApprovalNode = Boolean(approvalItem && normalizeVisualState(node.visualState) === 'waiting_owner')
+    const isApprovalNode = Boolean(
+      approvalItem &&
+      normalizeVisualState(node.visualState) === 'waiting_owner' &&
+      doesNodeMatchApprovalItem(node, approvalItem)
+    )
     const fromName =
       node.delegatedFrom !== undefined
         ? node.delegatedFrom
@@ -1211,7 +1258,7 @@ export function createPanelController(options) {
   function renderNeedsYouCardHtml(item, nowMs) {
     const cardKey = `needs:${item.uid}`
     const chain = ensureNeedsYouChain(item)
-    const { selectedNode, selectedIdx } = resolveSelectedNode('needs', cardKey, chain)
+    const { selectedNode, selectedIdx } = resolveSelectedNode('needs', cardKey, chain, item)
     const cleanTitle = cleanDisplayTitle(item.title, item.taskKey)
     const taskBadge = item.taskKey
       ? `<span class="task-badge tone-amber">${escapeHtml(item.taskKey)}</span>`
@@ -1808,10 +1855,13 @@ export function createPanelController(options) {
       let zone = 'active'
       /** @type {readonly RelayNode[]} */
       let chain = []
+      /** @type {InboxItem | null} */
+      let approvalItem = null
       if (cardKey.startsWith('needs:')) {
         zone = 'needs'
         const uid = cardKey.slice('needs:'.length)
-        const item = snapshot.items.find((it) => it.uid === uid)
+        const item = snapshot.items.find((it) => it.uid === uid) ?? null
+        approvalItem = item
         chain = item ? ensureNeedsYouChain(item) : []
       } else if (cardKey.startsWith('active:')) {
         zone = 'active'
@@ -1823,7 +1873,7 @@ export function createPanelController(options) {
         chain = (snapshot.completedPipelines ?? []).find((p) => p.pipelineKey === pKey)?.relayChain ?? []
       }
 
-      const { selectedNode } = resolveSelectedNode(zone, cardKey, chain)
+      const { selectedNode } = resolveSelectedNode(zone, cardKey, chain, approvalItem)
       if (selectedNode && selectedNode.nodeId === nodeId) {
         selectedNodeByCardKey[cardKey] = null
       } else {
