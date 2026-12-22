@@ -110,6 +110,7 @@ declare module 'node:fs/promises' {
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function readFile(path: string): Promise<NodeBuffer>
   export function writeFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
+  export function appendFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
   export function stat(path: string): Promise<FileStats>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function mkdtemp(prefix: string): Promise<string>
@@ -128,4 +129,5 @@ declare module 'node:path' {
   export function resolve(...paths: string[]): string
   export function dirname(p: string): string
   export function basename(p: string): string
+  export function isAbsolute(p: string): boolean
 }

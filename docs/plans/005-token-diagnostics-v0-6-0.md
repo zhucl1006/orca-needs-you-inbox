@@ -74,3 +74,4 @@
 | [x] | T04 | 已完成 | 23:56 | 23:58 | `src/worker.test.ts` `AC-07` 脱敏截断、剪贴板 RPC、`orca agent launch --surface chat --focus` 与已清理工作区省略 `--worktree` 全绿 |
 | [x] | T05 | 已完成 | 23:58 | 00:02 | `src/panel.test.ts` `REQ-22 AC-04..AC-07` 三区微章、抽屉五态、5 要素说明、双动作闭环、草稿保留与 `overflow-x: clip` 全绿（38/38） |
 | [x] | T06 | 已完成 | 00:02 | 00:05 | `orca-plugin.json` 升至 `0.6.0`，`AGENTS.md` 同步 4 条护栏（43 行），`tsc`/`validate`/`test`/`check`/`release-entry` 全退出码 0 |
+| [x] | T07 | 已完成 | 00:19 | 00:30 | QA-Reject Round 1 返修闭环：修复活跃 Home 稳定缓存键零重复 I/O（P1-1）、Antigravity 损坏 Protobuf 整会话降级 `estimated`（P1-2）、`classifyModelTier` 词边界分词（P2-1）、全量凭据/邮箱/跨用户主目录脱敏（P2-2）、`--worktree path:<dir>` 与失败无 `--worktree` 重试兜底（P2-3），补齐回归单测并更新 `AGENTS.md` 护栏 |

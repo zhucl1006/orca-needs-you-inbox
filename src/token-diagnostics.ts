@@ -89,6 +89,8 @@ export type TokenDiagnosticsMetrics = {
 type TimeWindow = {
   startMs: number
   endMs: number
+  isOpenEnded: boolean
+  stableKey: string
 }
 
 type SessionCandidate = {
@@ -142,6 +144,17 @@ export function resolveOrcaDataDir(override?: string): string {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'orca')
 }
 
+const LIGHT_MODEL_TOKENS = new Set(['flash', 'mini', 'haiku', 'lite', 'nano'])
+const HEAVY_MODEL_TOKENS = new Set([
+  'opus',
+  'pro',
+  'o1',
+  'o3',
+  'neon',
+  'orchestrator',
+  'ultra'
+])
+
 export function classifyModelTier(
   model: string | null | undefined,
   effort?: string | null
@@ -150,12 +163,16 @@ export function classifyModelTier(
   if (!m || m === 'unknown') {
     return 'unknown'
   }
+  const tokens = m.split(/[^a-z0-9]+/).filter(Boolean)
+  if (tokens.length === 0) {
+    return 'unknown'
+  }
   const eff = (effort ?? '').trim().toLowerCase()
-  if (/\b(?:flash|mini|haiku|lite|nano)\b/.test(m) || /(?:flash|mini|haiku|lite|nano)/.test(m)) {
+  if (tokens.some((t) => LIGHT_MODEL_TOKENS.has(t))) {
     return 'light'
   }
   if (
-    /(?:opus|pro|o1|o3|neon|orchestrator|ultra)/.test(m) ||
+    tokens.some((t) => HEAVY_MODEL_TOKENS.has(t)) ||
     eff === 'high' ||
     eff === 'xhigh' ||
     eff === 'max'
@@ -187,13 +204,36 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
   }
 
   cleaned = cleaned
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
+    .replace(/\/Users\/[^/\s"';,)}]+/g, '~')
+    .replace(/\/home\/[^/\s"';,)}]+/g, '~')
+    .replace(/[A-Za-z]:\\\\Users\\\\[^\\\s"';,)}]+/g, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"';,)}]+/g, '~')
+    .replace(/\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
     .replace(
-      /((?:token|api[_-]?key|password|secret|authorization|auth)\s*[:=]\s*["']?)(?:Bearer\s+)?[^"',;\s}]{3,}/gi,
+      /\b(Authorization\s*[:=]\s*)(?:"(?:(?:Bearer|Basic|Digest|Token)\s+)?[^"]*"|'(?:(?:Bearer|Basic|Digest|Token)\s+)?[^']*'|(?:(?:Bearer|Basic|Digest|Token)\s+)?[^\s"';,&}]+)/gi,
       '$1[REDACTED]'
     )
-    .replace(/("(?:token|api[_-]?key|password|secret|auth)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2')
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(
+      /("(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)/gi,
+      '$1"[REDACTED]"'
+    )
+    .replace(
+      /(^|[\s(;])(--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)))(?:(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&)]+)|(\s+)(?:"[^"]*"|'[^']*'|(?!--)[^\s"';,&)]+))/gi,
+      (_m, pre: string, flag: string, eqSep?: string, wsSep?: string) =>
+        `${pre}${flag}${eqSep ?? wsSep ?? ' '}[REDACTED]`
+    )
+    .replace(
+      /\b([A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&}]+)/gi,
+      '$1$2[REDACTED]'
+    )
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\b/g, '[REDACTED]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED]')
 
   if (cleaned.length <= MAX_TOOL_ARGS_CHARS) {
     return cleaned
@@ -210,12 +250,15 @@ function readProtoVarint(
   let pos = offset
   while (pos < buf.length) {
     const b = buf[pos++]
+    if (shift === 63n && b > 0x01) {
+      return null
+    }
     val |= BigInt(b & 0x7f) << shift
     if ((b & 0x80) === 0) {
       return { val, next: pos }
     }
     shift += 7n
-    if (shift > 70n) {
+    if (shift >= 64n) {
       return null
     }
   }
@@ -273,45 +316,62 @@ function parseProtoFields(buf: Uint8Array): ProtoField[] | null {
   return fields
 }
 
-export function parseAntigravityMetadataBlob(blob: Uint8Array): TokenStep | null {
-  if (!(blob instanceof Uint8Array) || blob.length === 0) {
-    return null
+export type AntigravityMetadataParseResult =
+  | ({ kind: 'step' } & TokenStep)
+  | { kind: 'empty' }
+  | { kind: 'corrupt'; reason: string }
+
+export function parseAntigravityMetadataBlob(blob: Uint8Array): AntigravityMetadataParseResult {
+  if (!(blob instanceof Uint8Array)) {
+    return { kind: 'corrupt', reason: 'not_uint8array' }
+  }
+  if (blob.length === 0) {
+    return { kind: 'empty' }
   }
   const top = parseProtoFields(blob)
   if (!top) {
-    return null
+    return { kind: 'corrupt', reason: 'invalid_top_wire' }
   }
 
   let timestampMs: number | null = null
   const f1 = top.find((x): x is { fn: 1; wt: 2; buf: Uint8Array } => x.fn === 1 && x.wt === 2)
   if (f1) {
     const tsFields = parseProtoFields(f1.buf)
-    if (tsFields) {
-      const secField = tsFields.find((x) => x.fn === 1 && x.wt === 0)
-      const nanosField = tsFields.find((x) => x.fn === 2 && x.wt === 0)
-      const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
-      const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
-      if (Number.isFinite(sec) && sec > 0) {
-        timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
-      }
+    if (!tsFields) {
+      return { kind: 'corrupt', reason: 'invalid_timestamp_wire' }
+    }
+    const secField = tsFields.find((x) => x.fn === 1 && x.wt === 0)
+    const nanosField = tsFields.find((x) => x.fn === 2 && x.wt === 0)
+    const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
+    const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
+    if (Number.isFinite(sec) && sec > 0) {
+      timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
     }
   }
 
+  if (top.some((x) => x.fn === 9 && x.wt !== 2)) {
+    return { kind: 'corrupt', reason: 'invalid_usage_wire_type' }
+  }
   const f9 = top.find((x): x is { fn: 9; wt: 2; buf: Uint8Array } => x.fn === 9 && x.wt === 2)
   if (!f9) {
-    return null
+    return { kind: 'empty' }
   }
   const usageFields = parseProtoFields(f9.buf)
   if (!usageFields) {
-    return null
+    return { kind: 'corrupt', reason: 'invalid_usage_wire' }
   }
+
+  let invalidNumber = false
   const readNum = (fn: number): number => {
     const hit = usageFields.find((x) => x.fn === fn && x.wt === 0)
     if (!hit || hit.wt !== 0) {
       return 0
     }
-    const n = Number(hit.val)
-    return Number.isFinite(n) && n >= 0 ? n : 0
+    if (hit.val < 0n || hit.val > BigInt(Number.MAX_SAFE_INTEGER)) {
+      invalidNumber = true
+      return 0
+    }
+    return Number(hit.val)
   }
 
   const uncachedInputTokens = readNum(2)
@@ -320,14 +380,26 @@ export function parseAntigravityMetadataBlob(blob: Uint8Array): TokenStep | null
   const cacheReadInputTokens = readNum(5)
   const thinkingTokens = readNum(9)
   const visibleOutputTokens = readNum(10)
+  if (invalidNumber) {
+    return { kind: 'corrupt', reason: 'unsafe_token_varint' }
+  }
+
+  if (
+    totalOutputTokens > 0 &&
+    thinkingTokens + visibleOutputTokens !== totalOutputTokens
+  ) {
+    return { kind: 'corrupt', reason: 'output_tokens_mismatch' }
+  }
+
   const totalInputTokens =
     uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
 
   if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
-    return null
+    return { kind: 'empty' }
   }
 
   return {
+    kind: 'step',
     timestampMs,
     uncachedInputTokens,
     cacheWriteInputTokens,
@@ -867,7 +939,26 @@ function buildHomeWindowSignature(windows: readonly TimeWindow[]): string {
   if (windows.length === 0) {
     return 'empty'
   }
-  return windows.map((w) => `${w.startMs}-${w.endMs}`).join(',')
+  return windows.map((w) => w.stableKey).join(',')
+}
+
+function extractDirFromWorkspaceSelector(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null
+  }
+  const s = raw.trim()
+  if (s.includes('::')) {
+    const after = s.slice(s.indexOf('::') + 2).trim()
+    return after || null
+  }
+  if (s.startsWith('path:')) {
+    const after = s.slice(5).trim()
+    return after || null
+  }
+  if (path.isAbsolute(s)) {
+    return s
+  }
+  return null
 }
 
 export function createTokenDiagnosticsEngine(deps: {
@@ -1210,11 +1301,29 @@ export function createTokenDiagnosticsEngine(deps: {
             node.visualState === 'working' ||
             node.visualState === 'waiting_owner' ||
             node.visualState === 'waiting'
-          const endRaw =
-            dbInfo?.closedAt ?? (isActiveNode ? nowMs : nextHopTime ?? dbInfo?.updatedAt ?? nowMs)
-          window = {
-            startMs: startRaw - HOME_WINDOW_PRE_PAD_MS,
-            endMs: Math.max(startRaw, endRaw)
+          const fixedEndRaw =
+            dbInfo?.closedAt ?? (!isActiveNode ? (nextHopTime ?? dbInfo?.updatedAt ?? null) : null)
+          const windowStartMs = startRaw - HOME_WINDOW_PRE_PAD_MS
+          if (fixedEndRaw !== null) {
+            const fixedEndMs = Math.max(startRaw, fixedEndRaw)
+            window = {
+              startMs: windowStartMs,
+              endMs: fixedEndMs,
+              isOpenEnded: false,
+              stableKey: `${windowStartMs}-${fixedEndMs}`
+            }
+          } else {
+            const anchor =
+              dbInfo?.uid ||
+              (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+                ? `item:${node.itemNumber}`
+                : `${target.pipelineKey}:${node.nodeId}`)
+            window = {
+              startMs: windowStartMs,
+              endMs: Math.max(startRaw, nowMs),
+              isOpenEnded: true,
+              stableKey: `${windowStartMs}-open:${anchor}`
+            }
           }
         }
       }
@@ -1248,9 +1357,27 @@ export function createTokenDiagnosticsEngine(deps: {
           if (row) {
             const sessId = stripSessionPrefix(row.assignee_orca_session_id as string | undefined)
             const startMs = parseIsoOrEpochMs(row.dispatched_at ?? row.created_at)
-            const endMs = parseIsoOrEpochMs(row.completed_at) ?? nowMs
-            const win =
-              startMs !== null ? { startMs: startMs - HOME_WINDOW_PRE_PAD_MS, endMs: Math.max(startMs, endMs) } : null
+            const completedMs = parseIsoOrEpochMs(row.completed_at)
+            let win: TimeWindow | null = null
+            if (startMs !== null) {
+              const windowStartMs = startMs - HOME_WINDOW_PRE_PAD_MS
+              if (completedMs !== null) {
+                const fixedEndMs = Math.max(startMs, completedMs)
+                win = {
+                  startMs: windowStartMs,
+                  endMs: fixedEndMs,
+                  isOpenEnded: false,
+                  stableKey: `${windowStartMs}-${fixedEndMs}`
+                }
+              } else {
+                win = {
+                  startMs: windowStartMs,
+                  endMs: Math.max(startMs, nowMs),
+                  isOpenEnded: true,
+                  stableKey: `${windowStartMs}-open:dispatch:${dispatchId}`
+                }
+              }
+            }
             if (sessId) {
               const isHome = Boolean(target.homeChatIds?.has(sessId))
               addCandidate(sessId, ownerLabel, isHome, isHome ? win : null)
@@ -1369,14 +1496,8 @@ export function createTokenDiagnosticsEngine(deps: {
             ? rec.launchDirectory.trim()
             : null
 
-        let localWorkspacePath: string | null = rawLaunchDir
-        if (!localWorkspacePath && rawWsId && rawWsId.includes('::')) {
-          const idx = rawWsId.indexOf('::')
-          const after = rawWsId.slice(idx + 2).trim()
-          if (after) {
-            localWorkspacePath = after
-          }
-        }
+        const localWorkspacePath: string | null =
+          rawLaunchDir ?? extractDirFromWorkspaceSelector(rawWsId)
 
         map.set(sid, {
           sessionId: sid,
@@ -1396,7 +1517,7 @@ export function createTokenDiagnosticsEngine(deps: {
               ? options.effort.trim()
               : null,
           isSettled: lastTurn?.state === 'settled',
-          workspaceSelector: rawWsId ?? (localWorkspacePath ? `path:${localWorkspacePath}` : null),
+          workspaceSelector: localWorkspacePath ? `path:${localWorkspacePath}` : rawWsId,
           localWorkspacePath
         })
       }
@@ -1509,21 +1630,19 @@ export function createTokenDiagnosticsEngine(deps: {
             for (const r of rows) {
               const rawBlob = r.metadata
               if (!(rawBlob instanceof Uint8Array)) {
-                continue
-              }
-              const parsed = parseAntigravityMetadataBlob(rawBlob)
-              if (!parsed) {
-                continue
-              }
-              if (
-                parsed.totalOutputTokens > 0 &&
-                (parsed.thinkingTokens ?? 0) + (parsed.visibleOutputTokens ?? 0) !==
-                  parsed.totalOutputTokens
-              ) {
                 selfCheckOk = false
                 break
               }
-              steps.push(parsed)
+              const parsed = parseAntigravityMetadataBlob(rawBlob)
+              if (parsed.kind === 'empty') {
+                continue
+              }
+              if (parsed.kind === 'corrupt') {
+                selfCheckOk = false
+                break
+              }
+              const { kind: _kind, ...step } = parsed
+              steps.push(step)
             }
             return true
           })
@@ -1749,6 +1868,21 @@ export function createTokenDiagnosticsEngine(deps: {
     return st ? { path: p, stat: st } : null
   }
 
+  const rememberActiveMemoryCache = (key: string, entry: TokenSummaryCacheEntry): void => {
+    if (activeMemoryCache.has(key)) {
+      activeMemoryCache.delete(key)
+    }
+    activeMemoryCache.set(key, entry)
+    const maxMemEntries = MAX_TOKEN_CACHE_SESSIONS * 2
+    while (activeMemoryCache.size > maxMemEntries) {
+      const oldestKey = activeMemoryCache.keys().next().value
+      if (oldestKey === undefined) {
+        break
+      }
+      activeMemoryCache.delete(oldestKey)
+    }
+  }
+
   const evaluateSession = async (
     candidate: SessionCandidate,
     meta: SessionRecordMeta | null,
@@ -1757,6 +1891,10 @@ export function createTokenDiagnosticsEngine(deps: {
   ): Promise<{ evaluation: SessionEvaluation; cacheUpdatedEntry?: TokenSummaryCacheEntry }> => {
     const winSig = candidate.isHomeChat ? buildHomeWindowSignature(candidate.timeWindows) : ''
     const cacheKey = candidate.isHomeChat ? `${candidate.sessionId}#${winSig}` : candidate.sessionId
+    const hasOpenEndedWindow =
+      candidate.isHomeChat && candidate.timeWindows.some((w) => w.isOpenEnded)
+    const canPersist =
+      !hasOpenEndedWindow && Boolean(meta?.isSettled || options.isPipelineCompleted)
     const nowMs = now()
 
     if (options.allowCache && !options.includeSteps) {
@@ -1777,6 +1915,7 @@ export function createTokenDiagnosticsEngine(deps: {
             ...existingCached,
             lastAccessedAt: nowMs
           }
+          rememberActiveMemoryCache(cacheKey, touched)
           const providerLabel = formatProviderDisplayName(touched.provider, touched.quality)
           return {
             evaluation: {
@@ -1794,8 +1933,7 @@ export function createTokenDiagnosticsEngine(deps: {
                   : null
               )
             },
-            cacheUpdatedEntry:
-              meta?.isSettled || options.isPipelineCompleted ? touched : undefined
+            cacheUpdatedEntry: canPersist ? touched : undefined
           }
         }
       }
@@ -1877,7 +2015,7 @@ export function createTokenDiagnosticsEngine(deps: {
     }
 
     if (summary.billFilePath && summary.fingerprint) {
-      activeMemoryCache.set(cacheKey, summary)
+      rememberActiveMemoryCache(cacheKey, summary)
     }
 
     const thinkingRatioPct =
@@ -1895,11 +2033,7 @@ export function createTokenDiagnosticsEngine(deps: {
         tierHint: computeTierHint(tier, steps.length, totalOutputTokens, thinkingRatioPct)
       },
       cacheUpdatedEntry:
-        (meta?.isSettled || options.isPipelineCompleted) &&
-        summary.billFilePath &&
-        summary.fingerprint
-          ? summary
-          : undefined
+        canPersist && summary.billFilePath && summary.fingerprint ? summary : undefined
     }
   }
 
@@ -2042,7 +2176,8 @@ export function createTokenDiagnosticsEngine(deps: {
         }
       }
 
-      // Check candidate local paths from session metas first, then worktreeSelectors
+      // Check candidate local paths from session metas first, then worktreeSelectors.
+      // Always prefer stable `path:<dir>` selector once verified as an existing directory on disk.
       for (let i = candidates.length - 1; i >= 0; i--) {
         const m = metas.get(candidates[i].sessionId)
         if (m?.localWorkspacePath) {
@@ -2050,7 +2185,7 @@ export function createTokenDiagnosticsEngine(deps: {
             const st = await fs.stat(m.localWorkspacePath)
             if (st.isDirectory()) {
               return {
-                worktreeSelector: m.workspaceSelector ?? `path:${m.localWorkspacePath}`,
+                worktreeSelector: `path:${m.localWorkspacePath}`,
                 primaryProvider
               }
             }
@@ -2061,16 +2196,12 @@ export function createTokenDiagnosticsEngine(deps: {
       }
 
       for (const sel of worktreeSelectors) {
-        const pathCandidate = sel.includes('::')
-          ? sel.slice(sel.indexOf('::') + 2)
-          : sel.startsWith('path:')
-            ? sel.slice(5)
-            : null
+        const pathCandidate = extractDirFromWorkspaceSelector(sel)
         if (pathCandidate) {
           try {
             const st = await fs.stat(pathCandidate)
             if (st.isDirectory()) {
-              return { worktreeSelector: sel, primaryProvider }
+              return { worktreeSelector: `path:${pathCandidate}`, primaryProvider }
             }
           } catch {
             // cleaned up

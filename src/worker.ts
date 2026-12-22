@@ -2549,26 +2549,62 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       selectedAgentId = launchCtx.primaryProvider || 'antigravity'
     }
 
-    const args: string[] = ['agent', 'launch', '--agent', selectedAgentId]
-    if (launchCtx.worktreeSelector) {
-      args.push('--worktree', launchCtx.worktreeSelector)
+    const buildLaunchArgs = (worktreeSel: string | null): string[] => {
+      const a: string[] = ['agent', 'launch', '--agent', selectedAgentId]
+      if (worktreeSel) {
+        a.push('--worktree', worktreeSel)
+      }
+      a.push('--surface', 'chat', '--focus', '--prompt', detail.optimizationPrompt, '--json')
+      return a
     }
-    args.push('--surface', 'chat', '--focus', '--prompt', detail.optimizationPrompt, '--json')
 
-    const launchEnv = await runOrcaJson<unknown>(cliRunner, args, {
-      timeoutMs: SEND_CLI_TIMEOUT_MS,
-      signal
-    })
-    if (!launchEnv.ok) {
+    let finalWorktreeSelector: string | null = launchCtx.worktreeSelector
+    let lastErrorMsg = ''
+
+    const tryLaunchOnce = async (worktreeSel: string | null): Promise<boolean> => {
+      try {
+        const launchEnv = await runOrcaJson<unknown>(cliRunner, buildLaunchArgs(worktreeSel), {
+          timeoutMs: SEND_CLI_TIMEOUT_MS,
+          signal
+        })
+        if (launchEnv.ok) {
+          finalWorktreeSelector = worktreeSel
+          return true
+        }
+        lastErrorMsg = launchEnv.error.message || launchEnv.error.code || ''
+        return false
+      } catch (err) {
+        if (
+          disposed ||
+          lifecycleController.signal.aborted ||
+          signal.aborted ||
+          (err instanceof InboxRpcError && err.code === 'unavailable')
+        ) {
+          throw err
+        }
+        lastErrorMsg = err instanceof Error ? err.message : String(err)
+        return false
+      }
+    }
+
+    let launched = await tryLaunchOnce(launchCtx.worktreeSelector)
+    if (!launched && launchCtx.worktreeSelector) {
+      orca.log(
+        `needs-you-inbox: launchOptimizationChat with --worktree failed (${lastErrorMsg || 'unknown'}), retrying without --worktree`
+      )
+      launched = await tryLaunchOnce(null)
+    }
+
+    if (!launched) {
       throw new InboxRpcError(
         'action_failed',
-        launchEnv.error.message || '启动独立分析 Chat 失败，请点击「复制优化 Prompt」手动分析。'
+        lastErrorMsg || '启动独立分析 Chat 失败，请点击「复制优化 Prompt」手动分析。'
       )
     }
     return {
       ok: true,
       agentId: selectedAgentId,
-      worktreeSelector: launchCtx.worktreeSelector
+      worktreeSelector: finalWorktreeSelector
     }
   }
 

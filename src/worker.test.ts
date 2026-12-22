@@ -45,7 +45,8 @@ import {
   parseAntigravityMetadataBlob,
   parseClaudeJsonlContent,
   parseCodexJsonlContent,
-  sanitizeToolArgsForPrompt
+  sanitizeToolArgsForPrompt,
+  type TokenSummaryCacheEntry
 } from './token-diagnostics.ts'
 import * as workerModule from './worker.ts'
 
@@ -4783,7 +4784,10 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       visible: 200
     })
     const parsedValid = parseAntigravityMetadataBlob(validBlob)
-    assert.ok(parsedValid)
+    assert.equal(parsedValid.kind, 'step')
+    if (parsedValid.kind !== 'step') {
+      assert.fail('expected valid step parse result')
+    }
     assert.equal(parsedValid.timestampMs, 1_700_000_000_000)
     assert.equal(parsedValid.uncachedInputTokens, 12_000)
     assert.equal(parsedValid.cacheReadInputTokens, 28_000)
@@ -5351,7 +5355,7 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         })
         assert.equal(launchRes.ok, true)
         assert.equal(launchRes.agentId, 'antigravity')
-        assert.ok(launchRes.worktreeSelector?.includes(env.workspaceDir))
+        assert.equal(launchRes.worktreeSelector, `path:${env.workspaceDir}`)
 
         const launchCall = calls.find((c) => c.args[0] === 'agent' && c.args[1] === 'launch')
         assert.ok(launchCall)
@@ -5537,6 +5541,544 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         const launchCall = calls.find((c) => c.args[0] === 'agent' && c.args[1] === 'launch')
         assert.ok(launchCall)
         assert.equal(launchCall.args.includes('--worktree'), false, 'must omit --worktree when path deleted')
+      } finally {
+        await worker.deactivate()
+      }
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-22 QA-Round-1 Regression (P1-1): active reused Home Chat keeps stable cache key without dynamic nowMs, zero repeat billReads or storage writes across polls, and re-reads on file append', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const homeNativeId = '77777777-7777-4777-8777-777777777777'
+      const homeJsonlPath = path.join(env.claudeProjectsDir, 'proj-demo', `${homeNativeId}.jsonl`)
+      const baseTime = 1_700_000_100_000
+
+      const makeClaudeLine = (id: string, tsMs: number, input: number, output: number) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: input,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 4_000,
+              output_tokens: output
+            }
+          }
+        })
+
+      await fs.writeFile(
+        homeJsonlPath,
+        [
+          makeClaudeLine('m-home-1', baseTime + 1_000, 6_000, 120),
+          makeClaudeLine('m-home-2', baseTime + 2_000, 8_000, 180)
+        ].join('\n'),
+        'utf8'
+      )
+
+      const settledNativeId = '88888888-8888-4888-8888-888888888888'
+      const settledJsonlPath = path.join(env.claudeProjectsDir, 'proj-demo', `${settledNativeId}.jsonl`)
+      await fs.writeFile(
+        settledJsonlPath,
+        makeClaudeLine('m-settled-1', baseTime + 500, 5_000, 100),
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      // Note: lastTurn.state is 'settled' (e.g. reused Home Chat between turns while item/node is still active),
+      // which previously triggered per-poll persisted storage key bloat when endMs=nowMs drifted.
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-active-home',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: homeNativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-settled-task',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: settledNativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb.close()
+
+      let clock = baseTime + 10_000
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => clock
+      })
+
+      const pollTargets = [
+        {
+          pipelineKey: 'task:PROJ-SETTLED',
+          taskKey: 'PROJ-SETTLED',
+          title: '已完结任务',
+          isCompleted: true,
+          relayChain: [
+            {
+              nodeId: 'dev:1',
+              roleKind: 'bot' as const,
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'completed' as const,
+              round: 1,
+              chatId: 'sess-settled-task',
+              chatAvailable: true,
+              handedOffAt: baseTime,
+              handoffSummary: null,
+              links: []
+            }
+          ],
+          workerPods: [],
+          updatedAt: baseTime + 5_000
+        },
+        {
+          pipelineKey: 'task:PROJ-ACTIVE-HOME',
+          taskKey: 'PROJ-ACTIVE-HOME',
+          title: '活跃复用 Home Chat 任务',
+          isCompleted: false,
+          homeChatIds: new Set(['sess-active-home']),
+          relayChain: [
+            {
+              nodeId: 'pm:1',
+              roleKind: 'bot' as const,
+              botId: 'bot-pm',
+              displayName: 'pm-bot',
+              visualState: 'working' as const,
+              round: 1,
+              chatId: 'sess-active-home',
+              chatAvailable: true,
+              handedOffAt: baseTime,
+              handoffSummary: null,
+              links: []
+            }
+          ],
+          workerPods: [],
+          updatedAt: baseTime + 5_000
+        }
+      ]
+
+      let persisted: Record<string, TokenSummaryCacheEntry> = {}
+      let storageWriteCount = 0
+
+      // Poll 1: initial parse of both files (billReads === 2), only settled non-open session persisted (1 key)
+      const m0 = engine.getMetrics()
+      const p1 = await engine.collectPipelineBadges(pollTargets, persisted)
+      const m1 = engine.getMetrics()
+      if (p1.cacheChanged) {
+        persisted = p1.nextPersistedCache
+        storageWriteCount++
+      }
+      assert.equal(m1.billReads - m0.billReads, 2, 'first poll parses settled + active Home once')
+      assert.equal(storageWriteCount, 1)
+      const initialPersistedKeyCount = Object.keys(persisted).length
+      assert.equal(initialPersistedKeyCount, 1, 'open-ended active Home window must not pollute persisted cache')
+      assert.equal(p1.badgesByPipelineKey.get('task:PROJ-ACTIVE-HOME')?.llmCalls, 2)
+
+      // Polls 2..4: clock advances +5s each poll, bill file mtime+size unchanged -> 0 billReads, 0 storage writes, 0 persistedKeys growth
+      for (let pollIdx = 2; pollIdx <= 4; pollIdx++) {
+        clock += 5_000
+        const before = engine.getMetrics()
+        const res = await engine.collectPipelineBadges(pollTargets, persisted)
+        const after = engine.getMetrics()
+        if (res.cacheChanged) {
+          persisted = res.nextPersistedCache
+          storageWriteCount++
+        }
+        assert.equal(after.billReads - before.billReads, 0, `poll #${pollIdx} must perform zero bill file reads`)
+        assert.equal(after.cacheHits - before.cacheHits, 2, `poll #${pollIdx} must hit cache for both pipelines`)
+        assert.equal(res.cacheChanged, false, `poll #${pollIdx} must not flag cacheChanged`)
+        assert.equal(storageWriteCount, 1, `poll #${pollIdx} must not write storage again`)
+        assert.equal(Object.keys(res.nextPersistedCache).length, initialPersistedKeyCount)
+      }
+
+      // Append new step to active Home Chat JSONL -> size/mtime changes -> Poll 5 re-reads incrementally
+      clock += 5_000
+      await fs.appendFile(
+        homeJsonlPath,
+        '\n' + makeClaudeLine('m-home-3', clock - 1_000, 10_000, 220),
+        'utf8'
+      )
+      const beforeAppendPoll = engine.getMetrics()
+      const p5 = await engine.collectPipelineBadges(pollTargets, persisted)
+      const afterAppendPoll = engine.getMetrics()
+      assert.equal(afterAppendPoll.billReads - beforeAppendPoll.billReads, 1, 'changed Home file must trigger incremental re-read')
+      assert.equal(p5.badgesByPipelineKey.get('task:PROJ-ACTIVE-HOME')?.llmCalls, 3)
+      assert.equal(p5.cacheChanged, false, 'still-active open Home window remains memory-cached without writing persisted storage')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-22 QA-Round-1 Regression (P1-2): distinguishes empty vs corrupt Antigravity protobuf steps and degrades whole session to estimated on corrupt middle blob', async () => {
+    // 1. Direct protobuf classification: step vs empty vs corrupt
+    const step1 = makeAgyStepBlob({
+      tsMs: 1_700_000_000_000,
+      uncached: 20_000,
+      totalOutput: 100,
+      thinking: 40,
+      visible: 60
+    })
+    assert.equal(parseAntigravityMetadataBlob(step1).kind, 'step')
+    assert.equal(parseAntigravityMetadataBlob(new Uint8Array()).kind, 'empty')
+
+    // Valid protobuf with only field 1 timestamp (no field 9 usage) -> 'empty'
+    const noField9 = Uint8Array.from([0x0a, 0x02, 0x08, 0x01])
+    assert.equal(parseAntigravityMetadataBlob(noField9).kind, 'empty')
+
+    // Truncated protobuf -> 'corrupt'
+    const truncated = step1.subarray(0, step1.length - 3)
+    assert.equal(parseAntigravityMetadataBlob(truncated).kind, 'corrupt')
+
+    // Illegal wire type (field 1, wire type 3 start-group) -> 'corrupt'
+    const badWireType = Uint8Array.from([0x0b, ...step1])
+    assert.equal(parseAntigravityMetadataBlob(badWireType).kind, 'corrupt')
+
+    // Varint > 64-bit overflow -> 'corrupt'
+    const varintOverflow = Uint8Array.from([0x48, ...Array(11).fill(0xff), 0x01])
+    assert.equal(parseAntigravityMetadataBlob(varintOverflow).kind, 'corrupt')
+
+    // Self-check mismatch (thinking + visible !== totalOutput) -> 'corrupt'
+    const mismatchBlob = makeAgyStepBlob({
+      tsMs: 1_700_000_000_000,
+      uncached: 5_000,
+      totalOutput: 100,
+      thinking: 30,
+      visible: 30
+    })
+    assert.equal(parseAntigravityMetadataBlob(mismatchBlob).kind, 'corrupt')
+
+    // 2. End-to-end 3-step session: steps 0 & 2 valid with field 9, step 1 truncated corrupt blob -> MUST degrade to 'estimated'
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const corruptConvId = '99999999-9999-4999-8999-999999999999'
+      const agyDb = new DatabaseSync(
+        path.join(env.agyAccountHome, 'conversations', `${corruptConvId}.db`)
+      )
+      agyDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const middleFull = makeAgyStepBlob({
+        tsMs: 1_700_000_002_000,
+        uncached: 99_999,
+        cacheRead: 20_000,
+        totalOutput: 200,
+        thinking: 80,
+        visible: 120
+      })
+      const insert = agyDb.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+      insert.run(0, step1)
+      insert.run(1, middleFull.subarray(0, middleFull.length - 3))
+      insert.run(
+        2,
+        makeAgyStepBlob({
+          tsMs: 1_700_000_004_000,
+          uncached: 500,
+          cacheRead: 20_000,
+          totalOutput: 100,
+          thinking: 40,
+          visible: 60
+        })
+      )
+      agyDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-agy-corrupt-mid',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            options: { model: 'gemini-3-pro' },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: corruptConvId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'sess-agy-corrupt-mid',
+          'e1',
+          'turn-est-1',
+          1,
+          'turn',
+          1_700_000_005_000,
+          JSON.stringify({
+            observedAt: 1_700_000_005_000,
+            body: {
+              kind: 'turn',
+              contextUsage: {
+                used: {
+                  kind: 'estimate',
+                  usage: {
+                    inputTokens: 120_500,
+                    cacheReadInputTokens: 40_000,
+                    cacheCreationInputTokens: 0,
+                    outputTokens: 400
+                  }
+                }
+              }
+            }
+          })
+        )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const detail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-CORRUPT',
+        taskKey: 'PROJ-CORRUPT',
+        title: '中间坏帧降级测试',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-agy-corrupt-mid',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_006_000
+      })
+
+      assert.notEqual(detail.nodeModels[0].quality, 'exact', 'must never mark session with corrupt step as exact')
+      assert.equal(detail.nodeModels[0].quality, 'estimated')
+      assert.equal(detail.badge.isEstimated, true)
+      assert.equal(detail.badge.totalInputTokens, 160_500, 'must fall back to journal_items contextUsage')
+      assert.equal(detail.nodeModels[0].tier, 'heavy', 'gemini-3-pro must classify as heavy')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-22 QA-Round-1 Regression (P2-1 & P2-2): tokenized classifyModelTier word boundaries and comprehensive sanitizeToolArgsForPrompt redaction', () => {
+    // P2-1: Model tier word-boundary matching (gemini-3-pro must NOT match mini -> light)
+    assert.equal(classifyModelTier('gemini-3-pro', null), 'heavy')
+    assert.equal(classifyModelTier('gemini-2.5-pro', null), 'heavy')
+    assert.equal(classifyModelTier('gemini-2.5-flash', null), 'light')
+    assert.equal(classifyModelTier('gemini-2.5-flash-lite', null), 'light')
+    assert.equal(classifyModelTier('gpt-4o-mini', null), 'light')
+    assert.equal(classifyModelTier('claude-3-5-haiku', null), 'light')
+    assert.equal(classifyModelTier('claude-opus-4-6', null), 'heavy')
+    assert.equal(classifyModelTier('gemini-4-carbon', 'medium'), 'standard')
+    assert.equal(classifyModelTier('gemini-4-carbon', 'high'), 'heavy')
+
+    // P2-2: Comprehensive credential, token prefix, email, and cross-user home directory sanitization
+    const fakeHome = ['', 'Users', 'owner-box'].join('/')
+    const otherMacHome = ['', 'Users', 'alice', 'secret', 'id_rsa'].join('/')
+    const otherLinuxHome = ['', 'home', 'bob', '.config', 'creds.json'].join('/')
+    const otherWinHome = 'C:\\Users\\charlie\\secrets.txt'
+    const fakeGhp = `${'ghp'}_${'a1B2'.repeat(9)}`
+    const fakePat = `${'github_pat'}_${'c3D4'.repeat(7)}`
+    const fakeSk = `${'sk'}-${'e5F6'.repeat(6)}`
+    const fakeAkia = `${'AKIA'}${'0123456789ABCDEF'}`
+    const fakeAsia = `${'ASIA'}${'FEDCBA9876543210'}`
+    const fakeSlack = `${'xoxb'}-123456789012-abcdefABCDEF`
+    const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'sigXYZ123'].join('.')
+    const basicCred = 'dXNlcjpwYXNz'
+
+    const sBasic = sanitizeToolArgsForPrompt(
+      `curl -H "Authorization: Basic ${basicCred}" https://api.example.com`,
+      fakeHome
+    )
+    assert.equal(sBasic.includes(basicCred), false, 'Basic auth base64 credential must be redacted')
+    assert.ok(sBasic.includes('[REDACTED]'))
+
+    const sCliAndEmail = sanitizeToolArgsForPrompt(
+      'cli --password hunter2 --api-key="topsecret99" --user alice.dev@example.org',
+      fakeHome
+    )
+    assert.equal(sCliAndEmail.includes('hunter2'), false)
+    assert.equal(sCliAndEmail.includes('topsecret99'), false)
+    assert.equal(sCliAndEmail.includes('alice.dev@example.org'), false)
+
+    const sQuotedPass = sanitizeToolArgsForPrompt('password: "p@ss w0rd" secret=ab', fakeHome)
+    assert.equal(sQuotedPass.includes('p@ss'), false)
+    assert.equal(sQuotedPass.includes('w0rd'), false)
+    assert.equal(sQuotedPass.includes('=ab'), false)
+
+    const sUrlCred = sanitizeToolArgsForPrompt(
+      'git clone https://deploy:s3cr3tPass@github.com/example/repo.git',
+      fakeHome
+    )
+    assert.equal(sUrlCred.includes('s3cr3tPass'), false)
+    assert.ok(sUrlCred.includes('https://[REDACTED]@github.com'))
+
+    for (const tok of [fakeGhp, fakePat, fakeSk, fakeAkia, fakeAsia, fakeSlack, fakeJwt]) {
+      const out = sanitizeToolArgsForPrompt(`run_with ${tok}`, fakeHome)
+      assert.equal(out.includes(tok), false, `token ${tok.slice(0, 6)}... must be redacted`)
+      assert.ok(out.includes('[REDACTED]'))
+    }
+
+    const sPaths = sanitizeToolArgsForPrompt(
+      `cat ${otherMacHome} ${otherLinuxHome} ${otherWinHome}`,
+      fakeHome
+    )
+    assert.equal(sPaths.includes('alice'), false)
+    assert.equal(sPaths.includes('bob'), false)
+    assert.equal(sPaths.includes('charlie'), false)
+    assert.ok(sPaths.includes('~/secret/id_rsa'))
+    assert.ok(sPaths.includes('~/.config/creds.json'))
+    assert.ok(sPaths.includes('~\\secrets.txt'))
+  })
+
+  test('REQ-22 QA-Round-1 Regression (P2-3): launchOptimizationChat prefers path:<dir> selector, retries once without --worktree on selector_not_found, and surfaces error when both fail', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const agyId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa'
+      const agyDb = new DatabaseSync(path.join(env.agyAccountHome, 'conversations', `${agyId}.db`))
+      agyDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      agyDb
+        .prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+        .run(
+          0,
+          makeAgyStepBlob({
+            tsMs: 1_700_000_000_000,
+            uncached: 15_000,
+            totalOutput: 200,
+            thinking: 80,
+            visible: 120
+          })
+        )
+      agyDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-wt-retry',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            options: { model: 'gemini-3-pro' },
+            location: {
+              workspaceId: `stale-repo-id::${env.workspaceDir}`,
+              workspaceKind: 'git-worktree'
+            },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: agyId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb.close()
+
+      let launchMode: 'succeed_first' | 'fail_with_worktree_succeed_without' | 'fail_both' =
+        'succeed_first'
+      const launchCallsArgs: string[][] = []
+
+      const { runner } = createFakeRunner(async (args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots: [{ id: 'bot-dev', name: 'dev-bot', paused: false }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return okJson({
+            items: [
+              {
+                uid: 'u-wt-retry-1',
+                number: 42,
+                title: '[PROJ-42] Worktree 选择器兼容与重试验证',
+                status: 'in_progress',
+                chat: { id: 'sess-wt-retry', kind: 'chat', title: '[PROJ-42] Worktree 选择器' },
+                updatedAt: Date.now() - 5_000
+              }
+            ]
+          })
+        }
+        if (args[0] === 'orchestration') return okJson({ messages: [] })
+        if (args[0] === 'worktree') return okJson({ worktrees: [] })
+        if (args[0] === 'bot' && args[1] === 'chats') return okJson({ chats: [] })
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          return okJson({ agents: [{ id: 'antigravity', default: true }] })
+        }
+        if (args[0] === 'agent' && args[1] === 'launch') {
+          launchCallsArgs.push([...args])
+          const hasWorktree = args.includes('--worktree')
+          if (launchMode === 'succeed_first') {
+            return okJson({ outcome: { kind: 'chat' } })
+          }
+          if (launchMode === 'fail_with_worktree_succeed_without') {
+            if (hasWorktree) {
+              return errJson('selector_not_found', 'Worktree selector could not be resolved')
+            }
+            return okJson({ outcome: { kind: 'chat' } })
+          }
+          return errJson('action_failed', 'Agent runtime unavailable')
+        }
+        throw new Error(`unexpected: ${args.join(' ')}`)
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        isCheckMode: false,
+        orcaDataDir: env.orcaDataDir,
+        claudeProjectsDir: env.claudeProjectsDir,
+        codexSessionsDir: env.codexSessionsDir
+      })
+
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        const snap = await worker.request('inbox.refresh')
+        const pipeKey = snap.activePipelines[0].pipelineKey
+
+        // 1. Prefers stable `path:<dir>` selector rather than raw `stale-repo-id::<dir>`
+        launchCallsArgs.length = 0
+        launchMode = 'succeed_first'
+        const res1 = await worker.request('inbox.launchOptimizationChat', { pipelineKey: pipeKey })
+        assert.equal(res1.ok, true)
+        assert.equal(res1.worktreeSelector, `path:${env.workspaceDir}`)
+        assert.equal(launchCallsArgs.length, 1)
+        const wtFlagIdx = launchCallsArgs[0].indexOf('--worktree')
+        assert.notEqual(wtFlagIdx, -1)
+        assert.equal(launchCallsArgs[0][wtFlagIdx + 1], `path:${env.workspaceDir}`)
+
+        // 2. First attempt with `--worktree` fails (`selector_not_found`) -> automatically retries once without `--worktree` and succeeds
+        launchCallsArgs.length = 0
+        launchMode = 'fail_with_worktree_succeed_without'
+        const res2 = await worker.request('inbox.launchOptimizationChat', { pipelineKey: pipeKey })
+        assert.equal(res2.ok, true)
+        assert.equal(res2.worktreeSelector, null)
+        assert.equal(launchCallsArgs.length, 2)
+        assert.equal(launchCallsArgs[0].includes('--worktree'), true)
+        assert.equal(launchCallsArgs[1].includes('--worktree'), false)
+
+        // 3. Both attempts fail -> throws action_failed so panel renders amber copy-prompt fallback banner
+        launchCallsArgs.length = 0
+        launchMode = 'fail_both'
+        await assert.rejects(
+          () => worker.request('inbox.launchOptimizationChat', { pipelineKey: pipeKey }),
+          (err: unknown) => (err as { code?: string }).code === 'action_failed'
+        )
+        assert.equal(launchCallsArgs.length, 2)
       } finally {
         await worker.deactivate()
       }
