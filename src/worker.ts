@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -48,16 +48,24 @@ import {
   STORAGE_KEY_CACHED,
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
+  STORAGE_KEY_TOKEN_CACHE,
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type CompletedPipelineItem,
+  type CopyDiagnosticPromptInput,
+  type CopyDiagnosticPromptResult,
   type FocusWorkerInput,
   type FocusWorkerResult,
   type GetBotAvatarsInput,
   type GetBotAvatarsResult,
+  type GetTokenDiagnosisInput,
   type InboxItem,
   type InboxSnapshot,
+  type LaunchOptimizationChatInput,
+  type LaunchOptimizationChatResult,
   type NotifiedKeysMap,
+  type PipelineTokenBadgeSummary,
+  type PipelineTokenDiagnosisDetail,
   type RelayNode,
   type RepliedSnapshotsMap,
   type SetPollIntervalInput,
@@ -65,6 +73,12 @@ import {
   type SubmitReplyInput,
   type SubmitReplyResult
 } from './protocol.ts'
+import {
+  createTokenDiagnosticsEngine,
+  type TokenDiagnosticsMetrics,
+  type TokenPipelineTarget,
+  type TokenSummaryCacheEntry
+} from './token-diagnostics.ts'
 
 export const POLL_CONCURRENCY = 4
 export const POLL_CLI_TIMEOUT_MS = 10_000
@@ -113,13 +127,99 @@ export type WorkerDeps = {
   pollCliTimeoutMs?: number
   botsRootDir?: string
   avatarThumbnailer?: (srcPath: string, destPath: string) => Promise<void>
+  orcaDataDir?: string
+  claudeProjectsDir?: string
+  codexSessionsDir?: string
+  tokenSoftBudgetMs?: number
+  clipboardWriter?: (text: string) => Promise<void>
 }
 
 const activeTeardowns = new Set<() => void>()
 let testDepsOverride: WorkerDeps | undefined
+let lastDiagnosticsMetricsGetter: (() => TokenDiagnosticsMetrics) | null = null
 
 export function setWorkerTestDeps(deps?: WorkerDeps): void {
   testDepsOverride = deps
+}
+
+export function getLastWorkerDiagnosticsMetrics(): TokenDiagnosticsMetrics | null {
+  return lastDiagnosticsMetricsGetter ? lastDiagnosticsMetricsGetter() : null
+}
+
+function writeClipboardViaCommand(
+  command: string,
+  args: readonly string[],
+  text: string
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (err?: Error) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      if (err) {
+        reject(err)
+      } else {
+        resolve()
+      }
+    }
+
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(command, args, { shell: false, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      finish(new InboxRpcError('timeout', '写入系统剪贴板超时，请手动复制预览框内容。'))
+    }, 5_000)
+
+    child.on('error', (err) => {
+      finish(err)
+    })
+    child.on('close', (code) => {
+      if (code === 0) {
+        finish()
+      } else {
+        finish(new InboxRpcError('action_failed', `系统剪贴板命令退出码 ${String(code)}`))
+      }
+    })
+
+    if (child.stdin) {
+      child.stdin.on?.('error', () => {
+        // handled via child error/close
+      })
+      child.stdin.write(text)
+      child.stdin.end()
+    } else {
+      finish(new InboxRpcError('action_failed', '无法写入系统剪贴板 stdin'))
+    }
+  })
+}
+
+async function defaultClipboardWriter(text: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    await writeClipboardViaCommand('pbcopy', [], text)
+    return
+  }
+  if (process.platform === 'win32') {
+    await writeClipboardViaCommand('clip', [], text)
+    return
+  }
+  try {
+    await writeClipboardViaCommand('wl-copy', [], text)
+  } catch {
+    await writeClipboardViaCommand('xclip', ['-selection', 'clipboard'], text)
+  }
 }
 
 function detectPluginCheckRuntime(): boolean {
@@ -335,6 +435,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const avatarThumbnailer =
     deps.avatarThumbnailer ??
     (process.platform === 'darwin' ? defaultMacSipsThumbnailer : undefined)
+  const clipboardWriter = deps.clipboardWriter ?? defaultClipboardWriter
+  const tokenDiagnosticsEnabled = !(deps.cliRunner && !deps.orcaDataDir)
+  const tokenEngine = createTokenDiagnosticsEngine({
+    sources: {
+      orcaDataDir: deps.orcaDataDir,
+      claudeProjectsDir: deps.claudeProjectsDir,
+      codexSessionsDir: deps.codexSessionsDir
+    },
+    now,
+    softBudgetMs: deps.tokenSoftBudgetMs
+  })
+  lastDiagnosticsMetricsGetter = () => tokenEngine.getMetrics()
 
   let disposed = false
   const lifecycleController = new AbortController()
@@ -374,6 +486,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     string,
     { mtimeMs: number; size: number; dataUri: string }
   >()
+  const pipelineTargetsByKey = new Map<string, TokenPipelineTarget>()
+  const diagnosedDetailByKey = new Map<string, PipelineTokenDiagnosisDetail>()
   const inFlightSubmissionsByUid = new Map<
     string,
     { submissionId: string; promise: Promise<SubmitReplyResult> }
@@ -1364,6 +1478,135 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
           notificationsEnabled: currentSettings.notificationsEnabled
         }
+
+        // Phase 2b: Lightweight Token Health Badge aggregation (mtime+size cached, 1500ms soft budget, never blocks snapshot)
+        if (tokenDiagnosticsEnabled) try {
+          const homeChatIds = new Set<string>()
+          for (const pair of [...botRawPairs, ...botActivePairs, ...botClosedPairs]) {
+            if (pair.rawItem.chat?.kind === 'home' && typeof pair.rawItem.chat.id === 'string') {
+              const cid = normalizeChatId(pair.rawItem.chat.id)
+              if (cid) homeChatIds.add(cid)
+            }
+          }
+          for (const chats of chatsByBotId.values()) {
+            for (const c of chats) {
+              if (c.home === true && typeof c.id === 'string') {
+                const cid = normalizeChatId(c.id)
+                if (cid) homeChatIds.add(cid)
+              }
+            }
+          }
+
+          const worktreePathById = new Map<string, string>()
+          for (const wt of rawWorktrees) {
+            const wtId = typeof wt.worktreeId === 'string' ? wt.worktreeId.trim() : ''
+            if (wtId && wtId.includes('::')) {
+              const p = wtId.slice(wtId.indexOf('::') + 2).trim()
+              if (p) {
+                worktreePathById.set(wtId, `path:${p}`)
+              }
+            }
+          }
+
+          const collectSelectors = (pods: readonly { worktreeId: string | null }[] | undefined): string[] => {
+            const out: string[] = []
+            for (const pod of pods ?? []) {
+              if (pod.worktreeId) {
+                const pathSel = worktreePathById.get(pod.worktreeId)
+                out.push(pathSel ?? pod.worktreeId)
+              }
+            }
+            return out
+          }
+
+          const targets: TokenPipelineTarget[] = []
+          for (const item of nextSnapshot.items) {
+            const pKey = item.pipelineKey ?? `needs:${item.uid}`
+            const target: TokenPipelineTarget = {
+              pipelineKey: pKey,
+              taskKey: item.taskKey ?? null,
+              title: item.title,
+              isCompleted: false,
+              relayChain: item.relayChain ?? [],
+              workerPods: item.workerPods ?? [],
+              homeChatIds,
+              worktreeSelectors: collectSelectors(item.workerPods),
+              updatedAt: item.updatedAt
+            }
+            targets.push(target)
+            pipelineTargetsByKey.set(pKey, target)
+          }
+          for (const pipe of nextSnapshot.activePipelines) {
+            const target: TokenPipelineTarget = {
+              pipelineKey: pipe.pipelineKey,
+              taskKey: pipe.taskKey,
+              title: pipe.title,
+              isCompleted: false,
+              relayChain: pipe.relayChain ?? [],
+              workerPods: pipe.workerPods ?? [],
+              homeChatIds,
+              worktreeSelectors: collectSelectors(pipe.workerPods),
+              updatedAt: pipe.updatedAt
+            }
+            targets.push(target)
+            pipelineTargetsByKey.set(pipe.pipelineKey, target)
+          }
+          for (const pipe of nextSnapshot.completedPipelines ?? []) {
+            const target: TokenPipelineTarget = {
+              pipelineKey: pipe.pipelineKey,
+              taskKey: pipe.taskKey,
+              title: pipe.title,
+              isCompleted: true,
+              relayChain: pipe.relayChain ?? [],
+              workerPods: [],
+              homeChatIds,
+              worktreeSelectors: [],
+              updatedAt: pipe.updatedAt
+            }
+            targets.push(target)
+            pipelineTargetsByKey.set(pipe.pipelineKey, target)
+          }
+
+          const prevBadges = new Map<string, PipelineTokenBadgeSummary>()
+          for (const it of currentSnapshot.items) {
+            if (it.tokenBadge) prevBadges.set(it.tokenBadge.pipelineKey, it.tokenBadge)
+          }
+          for (const p of currentSnapshot.activePipelines ?? []) {
+            if (p.tokenBadge) prevBadges.set(p.pipelineKey, p.tokenBadge)
+          }
+          for (const p of currentSnapshot.completedPipelines ?? []) {
+            if (p.tokenBadge) prevBadges.set(p.pipelineKey, p.tokenBadge)
+          }
+
+          const storedTokenCache = parseStoredRecord<TokenSummaryCacheEntry>(
+            await safeStorageGet(STORAGE_KEY_TOKEN_CACHE)
+          )
+          const { badgesByPipelineKey, nextPersistedCache, cacheChanged } =
+            await tokenEngine.collectPipelineBadges(targets, storedTokenCache, signal)
+
+          if (cacheChanged) {
+            await safeStorageSet(STORAGE_KEY_TOKEN_CACHE, nextPersistedCache as unknown as JsonValue)
+          }
+
+          nextSnapshot.items = nextSnapshot.items.map((item) => {
+            const pKey = item.pipelineKey ?? `needs:${item.uid}`
+            const badge = badgesByPipelineKey.get(pKey) ?? prevBadges.get(pKey) ?? null
+            return badge ? { ...item, tokenBadge: badge } : item
+          })
+          nextSnapshot.activePipelines = nextSnapshot.activePipelines.map((pipe) => {
+            const badge =
+              badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
+            return badge ? { ...pipe, tokenBadge: badge } : pipe
+          })
+          nextSnapshot.completedPipelines = (nextSnapshot.completedPipelines ?? []).map((pipe) => {
+            const badge =
+              badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
+            return badge ? { ...pipe, tokenBadge: badge } : pipe
+          })
+        } catch (tokErr) {
+          orca.log(`needs-you-inbox: token badge aggregation skipped (${shortErrorForLog(tokErr)})`)
+        }
+
         currentSnapshot = nextSnapshot
         await safeStorageSet(
           STORAGE_KEY_CACHED,
@@ -2164,6 +2407,224 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       snapshot: currentSnapshot
     }
   }
+
+  const findTargetByPipelineKey = (pipelineKey: string): TokenPipelineTarget | null => {
+    const cached = pipelineTargetsByKey.get(pipelineKey)
+    if (cached) {
+      return cached
+    }
+    const item = currentSnapshot.items.find(
+      (it) => (it.pipelineKey ?? `needs:${it.uid}`) === pipelineKey
+    )
+    if (item) {
+      return {
+        pipelineKey,
+        taskKey: item.taskKey ?? null,
+        title: item.title,
+        isCompleted: false,
+        relayChain: item.relayChain ?? [],
+        workerPods: item.workerPods ?? [],
+        updatedAt: item.updatedAt
+      }
+    }
+    const active = currentSnapshot.activePipelines.find((p) => p.pipelineKey === pipelineKey)
+    if (active) {
+      return {
+        pipelineKey,
+        taskKey: active.taskKey,
+        title: active.title,
+        isCompleted: false,
+        relayChain: active.relayChain ?? [],
+        workerPods: active.workerPods ?? [],
+        updatedAt: active.updatedAt
+      }
+    }
+    const completed = (currentSnapshot.completedPipelines ?? []).find(
+      (p) => p.pipelineKey === pipelineKey
+    )
+    if (completed) {
+      return {
+        pipelineKey,
+        taskKey: completed.taskKey,
+        title: completed.title,
+        isCompleted: true,
+        relayChain: completed.relayChain ?? [],
+        workerPods: [],
+        updatedAt: completed.updatedAt
+      }
+    }
+    return null
+  }
+
+  const getTokenDiagnosis = async (
+    input: GetTokenDiagnosisInput
+  ): Promise<PipelineTokenDiagnosisDetail> => {
+    const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
+    if (!pKey) {
+      throw new InboxRpcError('invalid_params', '缺少有效的任务链标识 pipelineKey。')
+    }
+    await initializeState()
+    const target = findTargetByPipelineKey(pKey)
+    if (!target) {
+      throw new InboxRpcError('unavailable', '未找到该任务链上下文，请刷新收件箱后重试。')
+    }
+    const detail = await tokenEngine.diagnosePipeline(target)
+    diagnosedDetailByKey.set(pKey, detail)
+    return detail
+  }
+
+  const copyDiagnosticPrompt = async (
+    input: CopyDiagnosticPromptInput
+  ): Promise<CopyDiagnosticPromptResult> => {
+    const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
+    if (!pKey) {
+      throw new InboxRpcError('invalid_params', '缺少有效的任务链标识 pipelineKey。')
+    }
+    let promptText = typeof input?.text === 'string' ? input.text.trim() : ''
+    if (!promptText) {
+      const existing = diagnosedDetailByKey.get(pKey)
+      if (existing) {
+        promptText = existing.optimizationPrompt
+      } else {
+        const detail = await getTokenDiagnosis({ pipelineKey: pKey })
+        promptText = detail.optimizationPrompt
+      }
+    }
+    if (promptText.length > 6000) {
+      promptText = promptText.slice(0, 6000)
+    }
+    if (!promptText) {
+      throw new InboxRpcError('unavailable', '暂无可复制的诊断优化 Prompt。')
+    }
+    await clipboardWriter(promptText)
+    return { ok: true }
+  }
+
+  const launchOptimizationChat = async (
+    input: LaunchOptimizationChatInput,
+    signal: AbortSignal
+  ): Promise<LaunchOptimizationChatResult> => {
+    const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
+    if (!pKey) {
+      throw new InboxRpcError('invalid_params', '缺少有效的任务链标识 pipelineKey。')
+    }
+    await initializeState()
+    const target = findTargetByPipelineKey(pKey)
+    if (!target) {
+      throw new InboxRpcError('unavailable', '未找到该任务链上下文，请刷新后重试。')
+    }
+
+    const detail = diagnosedDetailByKey.get(pKey) ?? (await getTokenDiagnosis({ pipelineKey: pKey }))
+    const launchCtx = await tokenEngine.resolveLaunchContext(target)
+
+    let selectedAgentId = ''
+    try {
+      const installedEnv = await runOrcaJson<{
+        agents?: Array<{ id?: unknown; default?: unknown }>
+      }>(cliRunner, ['agent', 'installed', '--json'], { timeoutMs: pollCliTimeoutMs, signal })
+      if (installedEnv.ok && Array.isArray(installedEnv.result?.agents)) {
+        const validAgents = installedEnv.result.agents.filter(
+          (a): a is { id: string; default?: unknown } =>
+            Boolean(a && typeof a.id === 'string' && a.id.trim())
+        )
+        const defaultAgent = validAgents.find((a) => a.default === true)
+        if (defaultAgent) {
+          selectedAgentId = defaultAgent.id.trim()
+        } else if (launchCtx.primaryProvider) {
+          const matched = validAgents.find(
+            (a) => a.id.trim().toLowerCase() === launchCtx.primaryProvider!.toLowerCase()
+          )
+          if (matched) {
+            selectedAgentId = matched.id.trim()
+          }
+        }
+        if (!selectedAgentId && validAgents[0]) {
+          selectedAgentId = validAgents[0].id.trim()
+        }
+      }
+    } catch {
+      // Fallback safely below
+    }
+    if (!selectedAgentId) {
+      selectedAgentId = launchCtx.primaryProvider || 'antigravity'
+    }
+
+    const buildLaunchArgs = (worktreeSel: string | null): string[] => {
+      const a: string[] = ['agent', 'launch', '--agent', selectedAgentId]
+      if (worktreeSel) {
+        a.push('--worktree', worktreeSel)
+      }
+      a.push('--surface', 'chat', '--focus', '--prompt', detail.optimizationPrompt, '--json')
+      return a
+    }
+
+    let finalWorktreeSelector: string | null = launchCtx.worktreeSelector
+    let lastErrorMsg = ''
+
+    const tryLaunchOnce = async (worktreeSel: string | null): Promise<boolean> => {
+      try {
+        const launchEnv = await runOrcaJson<unknown>(cliRunner, buildLaunchArgs(worktreeSel), {
+          timeoutMs: SEND_CLI_TIMEOUT_MS,
+          signal
+        })
+        if (launchEnv.ok) {
+          finalWorktreeSelector = worktreeSel
+          return true
+        }
+        lastErrorMsg = launchEnv.error.message || launchEnv.error.code || ''
+        return false
+      } catch (err) {
+        if (
+          disposed ||
+          lifecycleController.signal.aborted ||
+          signal.aborted ||
+          (err instanceof InboxRpcError && err.code === 'unavailable')
+        ) {
+          throw err
+        }
+        lastErrorMsg = err instanceof Error ? err.message : String(err)
+        return false
+      }
+    }
+
+    let launched = await tryLaunchOnce(launchCtx.worktreeSelector)
+    if (!launched && launchCtx.worktreeSelector) {
+      orca.log(
+        `needs-you-inbox: launchOptimizationChat with --worktree failed (${lastErrorMsg || 'unknown'}), retrying without --worktree`
+      )
+      launched = await tryLaunchOnce(null)
+    }
+
+    if (!launched) {
+      throw new InboxRpcError(
+        'action_failed',
+        lastErrorMsg || '启动独立分析 Chat 失败，请点击「复制优化 Prompt」手动分析。'
+      )
+    }
+    return {
+      ok: true,
+      agentId: selectedAgentId,
+      worktreeSelector: finalWorktreeSelector
+    }
+  }
+
+  disposables.push(
+    orca.panels.handle('inbox.getTokenDiagnosis', async (input) => {
+      return getTokenDiagnosis(input)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.copyDiagnosticPrompt', async (input) => {
+      return copyDiagnosticPrompt(input)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.launchOptimizationChat', async (input, context) => {
+      return launchOptimizationChat(input, context.signal)
+    })
+  )
 
   disposables.push(
     orca.panels.handle('inbox.setPollInterval', async (input) => {

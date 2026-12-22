@@ -1645,4 +1645,318 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-22 AC-04, AC-05, AC-06 & AC-07: renders risk micro-badges across 3 zones, lazy-loads 5-metric drawer without clobbering drafts/inspector, renders 5-element explainers, and runs copy + launch actions with fallback', async () => {
+    const needsItem = makeItem({
+      uid: 'uid-22-needs',
+      number: 220,
+      taskKey: 'PROJ-22',
+      pipelineKey: 'task:PROJ-22',
+      title: '[PROJ-22] 网关流控阈值确认',
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-22',
+        tone: 'danger',
+        llmCalls: 34,
+        totalInputTokens: 1_420_000,
+        totalOutputTokens: 48_600,
+        peakContextTokens: 238_400,
+        over200kCalls: 4,
+        cacheHitRate: 51.8,
+        spikeCount: 3,
+        isEstimated: false,
+        alerts: ['over_200k', 'high_calls', 'low_cache', 'context_spike']
+      }
+    })
+
+    const activeHealthy: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-25',
+      taskKey: 'PROJ-25',
+      title: '登录态幂等锁单测',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-25',
+      itemNumber: 25,
+      relayChain: [
+        {
+          nodeId: 'dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-25',
+          chatAvailable: true,
+          handedOffAt: NOW - 5_000,
+          handoffSummary: '执行单测',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 5_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-25',
+        tone: 'healthy',
+        llmCalls: 11,
+        totalInputTokens: 214_000,
+        totalOutputTokens: 9_200,
+        peakContextTokens: 68_200,
+        over200kCalls: 0,
+        cacheHitRate: 86.4,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    const activeEstimated: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-26',
+      taskKey: 'PROJ-26',
+      title: 'Webhook 签名回归',
+      status: 'working',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-26',
+      itemNumber: 26,
+      relayChain: [
+        {
+          nodeId: 'qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-26',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '回归验证',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 10_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-26',
+        tone: 'estimated',
+        llmCalls: 8,
+        totalInputTokens: 156_500,
+        totalOutputTokens: 6_400,
+        peakContextTokens: 54_000,
+        over200kCalls: 0,
+        cacheHitRate: 74.2,
+        spikeCount: 0,
+        isEstimated: true,
+        alerts: []
+      }
+    }
+
+    const completedUnavailable: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-19',
+      taskKey: 'PROJ-19',
+      title: '已归档任务（无账单）',
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: null,
+      itemNumber: 19,
+      relayChain: [],
+      closeNote: '已完成',
+      externalLinks: [],
+      completedAt: NOW - 3600_000,
+      updatedAt: NOW - 3600_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-19',
+        tone: 'unavailable',
+        llmCalls: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        peakContextTokens: 0,
+        over200kCalls: 0,
+        cacheHitRate: null,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    let resolveDiag!: (v: unknown) => void
+    let launchShouldFail = false
+    const copyCalls: unknown[] = []
+    const launchCalls: unknown[] = []
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [needsItem],
+            activePipelines: [activeHealthy, activeEstimated],
+            completedPipelines: [completedUnavailable]
+          }),
+        'inbox.getTokenDiagnosis': () =>
+          new Promise((resolve) => {
+            resolveDiag = resolve
+          }),
+        'inbox.copyDiagnosticPrompt': (input) => {
+          copyCalls.push(input)
+          return { ok: true }
+        },
+        'inbox.launchOptimizationChat': (input) => {
+          launchCalls.push(input)
+          if (launchShouldFail) {
+            throw hostError('action_failed', '启动独立分析会话超时')
+          }
+          return { ok: true, agentId: 'antigravity', worktreeSelector: 'path:~/demo' }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // AC-04: Verify risk micro-badges rendered in all 3 zones and zero currency symbols
+    assert.ok(html.includes('token-health-badge is-danger'))
+    assert.ok(html.includes('token-health-badge is-healthy'))
+    assert.ok(html.includes('token-health-badge is-estimated'))
+    assert.ok(html.includes('≈ 估算'))
+    assert.ok(html.includes('暂无账单'))
+
+    // Preserve draft and selected node while toggling token drawer
+    ctrl.setDraft('uid-22-needs', '保留批复草稿文本')
+    ctrl.selectNode('needs:uid-22-needs', 'bot-dev:1')
+    assert.ok(html.includes('class="node-inspector"'))
+
+    // Click badge on needs card -> Loading state in drawer without losing node inspector
+    const togglePromise = ctrl.toggleTokenDrawer('needs:uid-22-needs', 'task:PROJ-22')
+    await flushMicrotasks()
+    assert.ok(html.includes('token-diag-drawer'))
+    assert.ok(html.includes('token-diag-loading'))
+    assert.ok(html.includes('class="node-inspector"'))
+
+    // Resolve lazy detail load (AC-05)
+    resolveDiag({
+      pipelineKey: 'task:PROJ-22',
+      taskKey: 'PROJ-22',
+      title: '网关流控阈值确认',
+      badge: needsItem.tokenBadge,
+      sources: ['Antigravity', 'Claude Code'],
+      cacheHitCount: 1,
+      totalSessionsCount: 2,
+      degradedNodes: [],
+      nodeCallsBreakdown: [
+        { nodeLabel: 'dev-bot', llmCalls: 22 },
+        { nodeLabel: 'pm-bot', llmCalls: 12 }
+      ],
+      cacheBreakpoints: [
+        {
+          nodeLabel: 'dev-bot',
+          stepLabel: 'Step #9',
+          prevHitRatePct: 89,
+          currHitRatePct: 0,
+          coldInputTokens: 42_600,
+          pauseSeconds: 462,
+          reason: '停顿 7m42s 超出缓存存活窗口（约 5 分钟）'
+        }
+      ],
+      spikes: [
+        {
+          nodeLabel: 'dev-bot',
+          toolName: 'read_file',
+          argsSummary: 'path: ~/demo/dist/stats.json token=[REDACTED]',
+          deltaTokens: 64_200,
+          stepTokens: 64_200,
+          timestampMs: NOW - 30_000
+        }
+      ],
+      nodeModels: [
+        {
+          nodeLabel: 'dev-bot',
+          provider: 'antigravity',
+          model: 'gemini-4-hydrogen',
+          tier: 'heavy',
+          llmCalls: 22,
+          totalInputTokens: 1_000_000,
+          totalOutputTokens: 35_000,
+          thinkingTokens: 21_000,
+          thinkingRatioPct: 60,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'qa-bot',
+          provider: 'antigravity',
+          model: 'Unknown',
+          tier: 'unknown',
+          llmCalls: 12,
+          totalInputTokens: 420_000,
+          totalOutputTokens: 13_600,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'estimated',
+          sourceHint: 'contextUsage 估算',
+          tierHint: null
+        }
+      ],
+      optimizationPrompt: '# 任务链 Token 健康度复盘\n- PROJ-22\n- read_file +64.2k'
+    })
+    await togglePromise
+    await flushMicrotasks()
+
+    assert.ok(html.includes('238.4k'))
+    assert.ok(html.includes('Step #9'))
+    assert.ok(html.includes('read_file'))
+    assert.ok(html.includes('[REDACTED]'))
+    assert.ok(html.includes('gemini-4-hydrogen'))
+    assert.ok(html.includes('N/A'), 'null thinkingRatioPct must render N/A instead of 0%')
+    assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, 'UI must contain zero currency symbols')
+
+    // Draft is still intact when switching back to approval node
+    ctrl.selectNode('needs:uid-22-needs', 'bot-release:2')
+    assert.ok(html.includes('保留批复草稿文本'))
+
+    // AC-06: Toggle 5-element plain-Chinese explainer for each of the 5 metrics
+    for (const metricKey of ['over200k', 'llmCalls', 'cacheHit', 'spikes', 'modelThinking']) {
+      ctrl.toggleMetricExplainer('needs:uid-22-needs', metricKey)
+      assert.ok(html.includes('explainer-popover'), `${metricKey} explainer must render`)
+      assert.ok(html.includes('① 指标含义'))
+      assert.ok(html.includes('② 理想阈值'))
+      assert.ok(html.includes('③ 放大原理'))
+      assert.ok(html.includes('④ 常见诱因'))
+      assert.ok(html.includes('⑤ 优化方法'))
+    }
+    ctrl.closeMetricExplainer()
+    assert.equal(html.includes('class="explainer-popover"'), false)
+
+    // AC-07: Copy prompt + Launch optimization chat + Failure fallback
+    await ctrl.copyDiagnosticPrompt('task:PROJ-22')
+    assert.equal(copyCalls.length, 1)
+    assert.ok(html.includes('已复制 Prompt'))
+
+    await ctrl.launchOptimizationChat('task:PROJ-22')
+    assert.equal(launchCalls.length, 1)
+    assert.ok(html.includes('antigravity'))
+
+    launchShouldFail = true
+    await ctrl.launchOptimizationChat('task:PROJ-22')
+    assert.ok(html.includes('复制优化 Prompt'), 'failure fallback must guide user to copy prompt')
+
+    // Verify overflow-x: clip preserved in panel/styles.css
+    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const css = await fs.readFile(cssPath, 'utf8')
+    assert.match(css, /overflow-x:\s*clip/)
+
+    ctrl.dispose()
+  })
 })

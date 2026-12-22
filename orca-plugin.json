@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
-  "version": "0.5.0",
-  "description": "跨 Bot 协同指挥塔与统一审批收件箱：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势，四态微章胶囊一眼识别 #Item ⏳ 上游督办与 ⚙️ N 并行子 Worker，点击节点就地查看委派关系、交付详情与 ├─/└─ 子 Worker 树，支持分区折叠、顶栏秒级调频与一键安全批复。",
+  "version": "0.6.0",
+  "description": "跨 Bot 协同指挥塔与统一审批收件箱：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势，提供跨 Antigravity / Claude Code / Codex 三源的任务链 Token 健康度诊断、5 要素通俗说明浮层与「复制优化 Prompt + 启动独立分析 Chat」一键优化闭环。",
   "author": {
     "name": "zhucl1006",
     "url": "https://github.com/zhucl1006"

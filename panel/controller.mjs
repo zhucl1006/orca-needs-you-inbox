@@ -17,6 +17,8 @@ import {
  * @typedef {import('../src/protocol.ts').WorkerPod} WorkerPod
  * @typedef {import('../src/protocol.ts').SubmitAnswer} SubmitAnswer
  * @typedef {import('../src/protocol.ts').FocusWorkerInput} FocusWorkerInput
+ * @typedef {import('../src/protocol.ts').PipelineTokenBadgeSummary} PipelineTokenBadgeSummary
+ * @typedef {import('../src/protocol.ts').PipelineTokenDiagnosisDetail} PipelineTokenDiagnosisDetail
  */
 
 /**
@@ -55,6 +57,101 @@ import {
 const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 const POLL_INTERVAL_OPTIONS = [5, 10, 15, 30, 60]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
+
+/**
+ * @type {Record<string, {
+ *   title: string
+ *   what: string
+ *   threshold: string
+ *   whyAmplify: string
+ *   causes: string
+ *   howToFix: string
+ * }>}
+ */
+const METRIC_EXPLAINERS = {
+  over200k: {
+    title: '指标 ①：>200k tokens 超长上下文调用',
+    what: '单次请求发给模型的总输入（含历史对话与缓存读取）跨过 200,000 tokens 水位线的调用次数与最高峰值。',
+    threshold: '理想为 0 次（常规研发单棒上下文建议控制在 60k~150k 以内）。',
+    whyAmplify:
+      '主流大模型一旦跨过 200k 线，单次计费/配额权重会直接跳档翻倍，且后续每一次工具调用都会携带这团庞大历史重复计入！',
+    causes: '长会话一直不拆分、一次性读入完整大文件/长日志、多轮返修全部堆在同一个会话里。',
+    howToFix:
+      '将纯检索/扫描拆给轻量独立子代理（只回传摘要）；长对话适时执行 /compact 或按阶段拆棒交接。'
+  },
+  llmCalls: {
+    title: '指标 ②：LLM 呼叫次数（工具往返轮数）',
+    what: '整条任务链（及各接力节点/子 Worker）向大模型发起推理请求的总次数。',
+    threshold: '简单问答 1~5 次；常规编码/设计任务单节点 < 20 次（30~50+ 次需重点排查）。',
+    whyAmplify:
+      'Agent 每调一次工具就是一次新呼叫并重传此前全部上下文，总输入消耗近似按「呼叫次数的平方」加速膨胀。',
+    causes: '一次只读一个文件/跑一条小命令（未并行批处理），或遇到报错盲目死循环重试。',
+    howToFix:
+      '在 SKILL.md / AGENTS.md 约束同轮并行调用独立搜索与文件读取；Shell 用 && 合并校验链；设 2 轮返修熔断。'
+  },
+  cacheHit: {
+    title: '指标 ③：Prompt Cache 缓存命中率',
+    what: '所有输入 Token 中直接复用前序上下文前缀缓存（Cache Read）的比例，以及缓存突然失效的具体断层步骤。',
+    threshold: '连续多轮会话（>=3 次呼叫）理想命中率 > 70%。',
+    whyAmplify:
+      '命中缓存的输入开销仅为冷输入的约 1/10；一旦缓存断层，几十上百 k 的历史上下文瞬间全部退化为昂贵的冷输入重算。',
+    causes:
+      '会话中途停顿超过缓存存活窗口（通常约 5 分钟）后继续追问，或中途切换模型/动态增删工具定义导致前缀变化。',
+    howToFix:
+      '任务执行保持紧凑连贯；长等待（如等外部 CI 或人工隔夜审批）后若上下文已很重，优先交接给干净新会话。'
+  },
+  spikes: {
+    title: '指标 ④：单步上下文“突刺”（>=10k 注入）',
+    what: '某一步工具调用或命令输出瞬间往对话历史里塞入 >=10,000 tokens 巨量数据的异常步骤。',
+    threshold: '单次工具返回理想 < 10k tokens。',
+    whyAmplify:
+      '第 3 步塞进一段 60k 的未过滤日志，后面如果还有 20 轮工具调用，这段脏数据就会在历史里被反复重传 20 遍（累计多烧 120 万 tokens）。',
+    causes:
+      '全量 cat/read 大体积 JSON 或构建产物、git diff 无路径限制、抓取完整网页 DOM、查询数据库未加 LIMIT 分页。',
+    howToFix:
+      '改用 grep / head / StartLine-EndLine 按需切片读取；CLI 输出加 --limit 或交由子脚本过滤摘要后再返回主会话。'
+  },
+  modelThinking: {
+    title: '指标 ⑤：模型档位 & 输出/思考 Token 占比',
+    what: '各接力节点实际运行的模型档位（轻量/标准/重型），以及总输出中隐藏推理（Thinking）所占比例。',
+    threshold:
+      '高复杂度架构/排障用主力推理模型；确定性检索、文档整理与归档优先用轻量模型（如 flash / haiku / mini）。',
+    whyAmplify:
+      '输出 Token（包括看不见的 Thinking 推理过程）开销权重远高于输入，且重型旗舰模型与轻量模型档位差距可达数倍至十余倍。',
+    causes:
+      '所有子代理与常规搬运节点一律默认继承重型高推理档位（杀鸡用牛刀），简单格式转换也耗费大量隐藏思考。',
+    howToFix:
+      '在子代理派发与 Bot 配置中分层：代码检索、文件扫描、格式归档显式指定 flash/mini 轻量模型或调低 reasoning effort。'
+  }
+}
+
+/**
+ * @param {number} n
+ * @returns {string}
+ */
+function formatCompactTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+    return '0'
+  }
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)}M`
+  }
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(1)}k`
+  }
+  return String(Math.round(n))
+}
+
+/**
+ * @param {'light' | 'standard' | 'heavy' | 'unknown'} tier
+ * @returns {{ label: string; cls: string }}
+ */
+function describeModelTier(tier) {
+  if (tier === 'heavy') return { label: '重型', cls: 'tier-heavy' }
+  if (tier === 'light') return { label: '轻量', cls: 'tier-light' }
+  if (tier === 'standard') return { label: '标准', cls: 'tier-standard' }
+  return { label: '未知', cls: 'tier-unknown' }
+}
 
 /**
  * @param {unknown} raw
@@ -565,6 +662,26 @@ export function createPanelController(options) {
   const submitErrorsByUid = {}
   /** @type {Set<string>} */
   const inFlightSubmitUids = new Set()
+
+  // v0.6.0 Token Diagnostics UI state (kept strictly independent of node inspector & approval drafts)
+  /** @type {Record<string, string | null>} */
+  const openTokenDrawerByCardKey = {}
+  /** @type {Record<string, boolean>} */
+  const tokenLoadingByPipelineKey = {}
+  /** @type {Record<string, string>} */
+  const tokenErrorByPipelineKey = {}
+  /** @type {Record<string, PipelineTokenDiagnosisDetail>} */
+  const tokenDetailByPipelineKey = {}
+  /** @type {Record<string, string | null>} */
+  const openExplainerByCardKey = {}
+  /** @type {Record<string, boolean>} */
+  const promptPreviewOpenByCardKey = {}
+  /** @type {Record<string, boolean>} */
+  const copiedPromptByPipelineKey = {}
+  /** @type {Record<string, boolean>} */
+  const launchingChatByPipelineKey = {}
+  /** @type {Record<string, { ok: boolean; msg: string }>} */
+  const optFeedbackByPipelineKey = {}
 
   /** @type {Array<{ dispose: () => void }>} */
   const subscriptions = []
@@ -1251,6 +1368,437 @@ export function createPanelController(options) {
   }
 
   /**
+   * @param {string} cardKey
+   * @param {string} pipelineKey
+   * @param {PipelineTokenBadgeSummary | null | undefined} badge
+   * @returns {string}
+   */
+  function renderTokenHealthBadgeHtml(cardKey, pipelineKey, badge) {
+    if (!badge) {
+      return ''
+    }
+    const isOpen = Boolean(openTokenDrawerByCardKey[cardKey])
+    const toneClass = `is-${badge.tone || 'unavailable'}`
+    let label = '⚪ 暂无账单'
+    if (badge.tone === 'danger') {
+      const peakStr = formatCompactTokens(badge.peakContextTokens)
+      label =
+        badge.alerts.length > 0
+          ? `🔴 Token 高耗 · ${badge.alerts.length} 项异常 (${peakStr} 峰)`
+          : `🔴 Token 高耗 (${peakStr} 峰)`
+    } else if (badge.tone === 'warning') {
+      const spikeHint =
+        badge.spikeCount > 0
+          ? `${badge.spikeCount} 突刺`
+          : badge.cacheHitRate !== null && badge.cacheHitRate < 70
+            ? `${badge.cacheHitRate}% 缓存`
+            : `${badge.alerts.length} 项关注`
+      label = `🟠 ${badge.llmCalls} 呼 · ${spikeHint}`
+    } else if (badge.tone === 'estimated') {
+      label = `🔵 ${badge.llmCalls} 呼 · ≈ 估算`
+    } else if (badge.tone === 'healthy') {
+      const cachePart =
+        badge.cacheHitRate !== null ? ` · ${badge.cacheHitRate}% 缓存` : ' · 健康'
+      label = `🟢 ${badge.llmCalls} 呼${cachePart}`
+    }
+
+    return `
+      <button
+        type="button"
+        class="token-health-badge ${escapeHtml(toneClass)} ${isOpen ? 'is-open' : ''}"
+        data-action="toggle-token-drawer"
+        data-card-key="${escapeHtml(cardKey)}"
+        data-pipeline-key="${escapeHtml(pipelineKey)}"
+        aria-expanded="${isOpen ? 'true' : 'false'}"
+        title="点击展开/收起 Token 健康度诊断详情"
+      >
+        <span>${escapeHtml(label)}</span>
+        <span class="badge-caret" aria-hidden="true">▾</span>
+      </button>
+    `
+  }
+
+  /**
+   * @param {string} cardKey
+   * @param {string} metricKey
+   * @returns {string}
+   */
+  function renderExplainerPopoverHtml(cardKey, metricKey) {
+    const info = METRIC_EXPLAINERS[metricKey]
+    if (!info) {
+      return ''
+    }
+    return `
+      <div class="explainer-popover" role="region" aria-label="${escapeHtml(info.title)}">
+        <div class="explainer-head">
+          <span>💡 ${escapeHtml(info.title)}</span>
+          <button
+            type="button"
+            class="btn btn-xs btn-ghost"
+            data-action="close-metric-explainer"
+            data-card-key="${escapeHtml(cardKey)}"
+          >收起 ✕</button>
+        </div>
+        <div class="explainer-item"><span class="explainer-key">① 指标含义</span><span class="explainer-desc">${escapeHtml(info.what)}</span></div>
+        <div class="explainer-item"><span class="explainer-key">② 理想阈值</span><span class="explainer-desc"><strong>${escapeHtml(info.threshold)}</strong></span></div>
+        <div class="explainer-item"><span class="explainer-key">③ 放大原理</span><span class="explainer-desc">${escapeHtml(info.whyAmplify)}</span></div>
+        <div class="explainer-item"><span class="explainer-key">④ 常见诱因</span><span class="explainer-desc">${escapeHtml(info.causes)}</span></div>
+        <div class="explainer-item"><span class="explainer-key">⑤ 优化方法</span><span class="explainer-desc"><strong>${escapeHtml(info.howToFix)}</strong></span></div>
+      </div>
+    `
+  }
+
+  /**
+   * @param {string} cardKey
+   * @param {string} pipelineKey
+   * @param {PipelineTokenBadgeSummary | null | undefined} badge
+   * @returns {string}
+   */
+  function renderTokenDrawerHtml(cardKey, pipelineKey, badge) {
+    const isLoading = Boolean(tokenLoadingByPipelineKey[pipelineKey])
+    const errMsg = tokenErrorByPipelineKey[pipelineKey]
+    const detail = tokenDetailByPipelineKey[pipelineKey]
+
+    if (isLoading && !detail) {
+      return `
+        <section class="token-diag-drawer" aria-label="Token 诊断详情加载中">
+          <div class="drawer-head">
+            <div class="drawer-title">🔬 Token 健康度诊断加载中…</div>
+            <button
+              type="button"
+              class="btn btn-xs btn-outline"
+              data-action="toggle-token-drawer"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >收起 ▴</button>
+          </div>
+          <div class="token-diag-loading">
+            <div class="sk-line sk-w85"></div>
+            <div class="sk-line sk-w60"></div>
+          </div>
+        </section>
+      `
+    }
+
+    if (errMsg && !detail) {
+      return `
+        <section class="token-diag-drawer" aria-label="Token 诊断加载异常">
+          <div class="drawer-head">
+            <div class="drawer-title">🔬 Token 健康度诊断</div>
+            <button
+              type="button"
+              class="btn btn-xs btn-outline"
+              data-action="toggle-token-drawer"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >收起 ▴</button>
+          </div>
+          <div class="callout tone-warning">
+            <div class="callout-body">${escapeHtml(errMsg)}</div>
+            <button
+              type="button"
+              class="btn btn-xs btn-outline"
+              data-action="retry-token-diagnosis"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >重试诊断</button>
+          </div>
+        </section>
+      `
+    }
+
+    if (!detail) {
+      return ''
+    }
+
+    const b = detail.badge || badge
+    const isEst = Boolean(b?.isEstimated)
+    const approx = isEst ? '≈ ' : ''
+    const openMetric = openExplainerByCardKey[cardKey] ?? null
+    const isCopied = Boolean(copiedPromptByPipelineKey[pipelineKey])
+    const isLaunching = Boolean(launchingChatByPipelineKey[pipelineKey])
+    const isPreviewOpen = Boolean(promptPreviewOpenByCardKey[cardKey])
+    const feedback = optFeedbackByPipelineKey[pipelineKey]
+
+    const over200kValTone = (b?.over200kCalls ?? 0) > 0 ? 'is-danger' : 'is-healthy'
+    const over200kBoxTone = (b?.over200kCalls ?? 0) > 0 ? 'tone-danger' : ''
+
+    const calls = b?.llmCalls ?? 0
+    const callsValTone = calls >= 40 ? 'is-danger' : calls >= 20 ? 'is-warning' : 'is-healthy'
+    const callsBoxTone = calls >= 40 ? 'tone-danger' : calls >= 20 ? 'tone-warning' : ''
+    const callsBreakdownHtml =
+      detail.nodeCallsBreakdown && detail.nodeCallsBreakdown.length > 0
+        ? detail.nodeCallsBreakdown
+            .map((nc) => {
+              const mark = nc.llmCalls >= 30 ? ' 🔴' : nc.llmCalls >= 20 ? ' 🟠' : ''
+              return `${escapeHtml(nc.nodeLabel)} (${nc.llmCalls} 次${mark})`
+            })
+            .join(' · ')
+        : '暂无节点分布'
+
+    const hasLowCache = (b?.alerts ?? []).includes('low_cache')
+    const cacheValTone = hasLowCache
+      ? 'is-warning'
+      : b?.cacheHitRate !== null && b?.cacheHitRate !== undefined && b.cacheHitRate >= 70
+        ? 'is-healthy'
+        : ''
+    const cacheBoxTone = hasLowCache ? 'tone-warning' : ''
+    const cacheValText =
+      b?.cacheHitRate !== null && b?.cacheHitRate !== undefined
+        ? `${approx}${b.cacheHitRate}%`
+        : 'N/A'
+
+    const bpListHtml =
+      detail.cacheBreakpoints && detail.cacheBreakpoints.length > 0
+        ? `<div class="detail-list">${detail.cacheBreakpoints
+            .slice(0, 5)
+            .map(
+              (bp) => `
+              <div class="detail-chip-row">
+                <div class="detail-row-head">
+                  <span><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel)}</strong></span>
+                  <span class="spike-delta">${bp.prevHitRatePct}% → ${bp.currHitRatePct}% (+${escapeHtml(formatCompactTokens(bp.coldInputTokens))} 冷输入)</span>
+                </div>
+                <span class="arg-snippet">断层诱因：${escapeHtml(bp.reason)}</span>
+              </div>
+            `
+            )
+            .join('')}</div>`
+        : ''
+
+    const spikeCount = b?.spikeCount ?? 0
+    const spikesValTone =
+      (b?.alerts ?? []).includes('context_spike') && b?.tone === 'danger'
+        ? 'is-danger'
+        : spikeCount > 0
+          ? 'is-warning'
+          : 'is-healthy'
+    const spikesBoxTone =
+      spikesValTone === 'is-danger'
+        ? 'tone-danger'
+        : spikesValTone === 'is-warning'
+          ? 'tone-warning'
+          : ''
+    const spikesListHtml =
+      detail.spikes && detail.spikes.length > 0
+        ? `<div class="detail-list">${detail.spikes
+            .map(
+              (sp) => `
+              <div class="detail-chip-row">
+                <div class="detail-row-head">
+                  <span><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> → <span class="mono-tag">${escapeHtml(sp.toolName)}</span></span>
+                  <span class="spike-delta">+${escapeHtml(formatCompactTokens(sp.deltaTokens))} tokens</span>
+                </div>
+                <span class="arg-snippet">${escapeHtml(sp.argsSummary)}</span>
+              </div>
+            `
+            )
+            .join('')}</div>`
+        : ''
+
+    const modelsHtml =
+      detail.nodeModels && detail.nodeModels.length > 0
+        ? `<div class="detail-list">${detail.nodeModels
+            .map((nm) => {
+              const tierInfo = describeModelTier(nm.tier)
+              const thinkStr = nm.thinkingRatioPct !== null ? `${nm.thinkingRatioPct}%` : 'N/A'
+              return `
+                <div class="detail-chip-row">
+                  <div class="detail-row-head">
+                    <span><strong>${escapeHtml(nm.nodeLabel)}</strong> · <span class="mono-tag">${escapeHtml(nm.model)}</span></span>
+                    <span class="tier-badge ${tierInfo.cls}">${tierInfo.label}</span>
+                  </div>
+                  <div class="detail-row-head">
+                    <span class="arg-snippet">总输出 ${nm.quality === 'estimated' ? '≈' : ''}${escapeHtml(formatCompactTokens(nm.totalOutputTokens))}</span>
+                    <span class="arg-snippet">Thinking 占比 ${escapeHtml(thinkStr)}</span>
+                  </div>
+                  ${
+                    nm.thinkingRatioPct !== null && nm.thinkingRatioPct > 0
+                      ? `<div class="thinking-bar-track"><div class="thinking-bar-fill" style="width:${Math.min(100, nm.thinkingRatioPct)}%"></div></div>`
+                      : ''
+                  }
+                  ${
+                    nm.tierHint
+                      ? `<span class="arg-snippet opt-hint-text">💡 ${escapeHtml(nm.tierHint)}</span>`
+                      : ''
+                  }
+                </div>
+              `
+            })
+            .join('')}</div>`
+        : ''
+
+    const degradeBannerHtml =
+      isEst || (detail.degradedNodes && detail.degradedNodes.length > 0)
+        ? `<div class="degrade-banner">ℹ️ ${escapeHtml(
+            detail.degradedNodes[0] ||
+              '部分节点底层账单缺失或自校验未通过，已自动降级为 contextUsage 估算值，不影响主流程。'
+          )}</div>`
+        : ''
+
+    const metricRows = [
+      {
+        key: 'over200k',
+        idx: '1',
+        name: '>200k 调用次数',
+        boxTone: over200kBoxTone,
+        valTone: over200kValTone,
+        val: `${b?.over200kCalls ?? 0} 次 · 峰值 ${approx}${formatCompactTokens(b?.peakContextTokens ?? 0)}`,
+        sub:
+          (b?.over200kCalls ?? 0) > 0
+            ? '单次请求跨过 200k 输入水位线，建议拆棒或使用 /compact 隔离上下文'
+            : '全程控制在 200k 水位线以下（安全裕度充足）',
+        extra: ''
+      },
+      {
+        key: 'llmCalls',
+        idx: '2',
+        name: 'LLM 呼叫次数',
+        boxTone: callsBoxTone,
+        valTone: callsValTone,
+        val: `${calls} 次${calls >= 20 ? '（偏高 >=20）' : '（健康 <20）'}`,
+        sub: `节点分布：${callsBreakdownHtml}`,
+        extra: ''
+      },
+      {
+        key: 'cacheHit',
+        idx: '3',
+        name: 'Prompt Cache 命中率',
+        boxTone: cacheBoxTone,
+        valTone: cacheValTone,
+        val: cacheValText,
+        sub:
+          detail.cacheBreakpoints.length > 0
+            ? `定位到 ${detail.cacheBreakpoints.length} 处缓存断层：`
+            : b?.cacheHitRate !== null && b?.cacheHitRate !== undefined
+              ? '缓存连续命中良好，无显著断层'
+              : '暂无缓存命中数据',
+        extra: bpListHtml
+      },
+      {
+        key: 'spikes',
+        idx: '4',
+        name: '单步上下文“突刺”',
+        boxTone: spikesBoxTone,
+        valTone: spikesValTone,
+        val: `${spikeCount} 处突刺`,
+        sub:
+          detail.spikes.length > 0
+            ? '懒加载关联 journal_items 定位到 Top 单步异常注入：'
+            : spikeCount > 0
+              ? '检测到上下文跃升，未定位到大体积工具调用记录'
+              : '未检测到 >=10k 单步异常注入',
+        extra: spikesListHtml
+      },
+      {
+        key: 'modelThinking',
+        idx: '5',
+        name: '模型档位 & 输出/思考',
+        boxTone: '',
+        valTone: '',
+        val: `${approx}${formatCompactTokens(b?.totalOutputTokens ?? 0)} 输出`,
+        sub: '三级模型回退解析（resumeCursor → options → 日志）：',
+        extra: modelsHtml
+      }
+    ]
+
+    const cachePillHtml =
+      detail.cacheHitCount > 0
+        ? `<span class="source-pill is-cache-hit">⚡ 指纹缓存命中 (${detail.cacheHitCount})</span>`
+        : ''
+
+    return `
+      <section class="token-diag-drawer" aria-label="Token 诊断详情抽屉">
+        <div class="drawer-head">
+          <div class="drawer-title-group">
+            <div class="drawer-title">
+              <span>🔬 Token 健康度全景归因</span>
+              <span class="mono-tag">输入 ${escapeHtml(approx + formatCompactTokens(b?.totalInputTokens ?? 0))} · 输出 ${escapeHtml(approx + formatCompactTokens(b?.totalOutputTokens ?? 0))}</span>
+            </div>
+            <div class="source-pills">
+              ${(detail.sources ?? []).map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join('')}
+              ${cachePillHtml}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-xs btn-outline"
+            data-action="toggle-token-drawer"
+            data-card-key="${escapeHtml(cardKey)}"
+            data-pipeline-key="${escapeHtml(pipelineKey)}"
+          >收起 ▴</button>
+        </div>
+
+        ${degradeBannerHtml}
+
+        <div class="metrics-list">
+          ${metricRows
+            .map(
+              (m) => `
+            <div class="metric-box ${m.boxTone}">
+              <div class="metric-row-top">
+                <div class="metric-label-wrap">
+                  <span class="metric-index">${m.idx}</span>
+                  <span class="metric-name">${escapeHtml(m.name)}</span>
+                  <button
+                    type="button"
+                    class="info-trigger ${openMetric === m.key ? 'is-active' : ''}"
+                    data-action="toggle-metric-explainer"
+                    data-card-key="${escapeHtml(cardKey)}"
+                    data-metric-key="${m.key}"
+                    aria-expanded="${openMetric === m.key ? 'true' : 'false'}"
+                    title="查看 5 要素通俗说明"
+                  >? 说明</button>
+                </div>
+                <span class="metric-val ${m.valTone}">${escapeHtml(m.val)}</span>
+              </div>
+              <div class="metric-sub">${m.key === 'llmCalls' ? m.sub : escapeHtml(m.sub)}</div>
+              ${m.extra}
+              ${openMetric === m.key ? renderExplainerPopoverHtml(cardKey, m.key) : ''}
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+
+        <div class="opt-action-bar">
+          <div class="opt-btn-row">
+            <button
+              type="button"
+              class="opt-btn opt-btn-copy ${isCopied ? 'is-copied' : ''}"
+              data-action="copy-token-prompt"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >${isCopied ? '✓ 已复制 Prompt' : '📋 复制优化 Prompt'}</button>
+            <button
+              type="button"
+              class="opt-btn opt-btn-launch"
+              data-action="launch-opt-chat"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+              ${isLaunching ? 'disabled' : ''}
+            >${isLaunching ? '启动中…' : '🚀 启动独立分析 Chat'}</button>
+          </div>
+          <button
+            type="button"
+            class="prompt-preview-toggle"
+            data-action="toggle-prompt-preview"
+            data-card-key="${escapeHtml(cardKey)}"
+          >${isPreviewOpen ? '▾ 隐藏结构化诊断 Prompt 预览' : '▸ 预览将发送/复制的结构化诊断 Prompt 全文'}</button>
+          ${
+            isPreviewOpen
+              ? `<pre class="prompt-preview-box">${escapeHtml(detail.optimizationPrompt)}</pre>`
+              : ''
+          }
+          ${
+            feedback
+              ? `<div class="opt-feedback ${feedback.ok ? 'is-ok' : 'is-err'}">${escapeHtml(feedback.msg)}</div>`
+              : ''
+          }
+        </div>
+      </section>
+    `
+  }
+
+  /**
    * @param {InboxItem} item
    * @param {number} nowMs
    * @returns {string}
@@ -1263,6 +1811,11 @@ export function createPanelController(options) {
     const taskBadge = item.taskKey
       ? `<span class="task-badge tone-amber">${escapeHtml(item.taskKey)}</span>`
       : ''
+    const pipelineKey = item.pipelineKey ?? item.tokenBadge?.pipelineKey ?? cardKey
+    const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipelineKey, item.tokenBadge)
+    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
+      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], item.tokenBadge)
+      : ''
 
     return `
       <article class="inbox-card card-needs" data-card-key="${escapeHtml(cardKey)}">
@@ -1271,8 +1824,9 @@ export function createPanelController(options) {
             <div class="card-badges">
               ${taskBadge}
               <span class="item-num">#${item.number}</span>
+              <span class="card-status-meta tone-amber">待拍板 · ${escapeHtml(formatRelativeTime(item.askedAt, nowMs))}</span>
             </div>
-            <span class="card-status-meta tone-amber">待拍板 · ${escapeHtml(formatRelativeTime(item.askedAt, nowMs))}</span>
+            ${tokenBadgeHtml}
           </div>
           <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
         </div>
@@ -1291,6 +1845,7 @@ export function createPanelController(options) {
               })
             : ''
         }
+        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -1317,6 +1872,10 @@ export function createPanelController(options) {
       chain.some((n) => normalizeVisualState(n.visualState) === 'working')
     const statusText = isTrulyRunning ? '执行中' : '等待中'
     const statusTone = isTrulyRunning ? 'tone-blue' : 'tone-muted'
+    const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
+    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
+      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
+      : ''
 
     return `
       <article class="inbox-card card-active" data-card-key="${escapeHtml(cardKey)}">
@@ -1325,8 +1884,9 @@ export function createPanelController(options) {
             <div class="card-badges">
               ${taskBadge}
               ${numHtml}
+              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.updatedAt, nowMs))}</span>
             </div>
-            <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.updatedAt, nowMs))}</span>
+            ${tokenBadgeHtml}
           </div>
           <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
         </div>
@@ -1342,6 +1902,7 @@ export function createPanelController(options) {
               })
             : ''
         }
+        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -1363,6 +1924,10 @@ export function createPanelController(options) {
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
     const statusText = pipe.status === 'canceled' ? '已取消' : '已完成'
     const statusTone = pipe.status === 'canceled' ? 'tone-muted' : 'tone-green'
+    const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
+    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
+      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
+      : ''
 
     return `
       <article class="inbox-card card-completed" data-card-key="${escapeHtml(cardKey)}">
@@ -1371,8 +1936,9 @@ export function createPanelController(options) {
             <div class="card-badges">
               ${taskBadge}
               ${numHtml}
+              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.completedAt, nowMs))}</span>
             </div>
-            <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.completedAt, nowMs))}</span>
+            ${tokenBadgeHtml}
           </div>
           <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
         </div>
@@ -1388,6 +1954,7 @@ export function createPanelController(options) {
               })
             : ''
         }
+        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -1992,6 +2559,159 @@ export function createPanelController(options) {
       }
       const answers = buildAnswersFromSelections(item)
       await submitCard(item, answers, draftsByUid[uid] ?? '')
+    },
+
+    /**
+     * @param {string} cardKey
+     * @param {string} pipelineKey
+     * @param {{ forceReload?: boolean }} [opts]
+     */
+    async toggleTokenDrawer(cardKey, pipelineKey, opts = {}) {
+      if (!cardKey || !pipelineKey) {
+        return
+      }
+      if (openTokenDrawerByCardKey[cardKey] && !opts.forceReload) {
+        delete openTokenDrawerByCardKey[cardKey]
+        delete openExplainerByCardKey[cardKey]
+        notifyRender()
+        return
+      }
+
+      openTokenDrawerByCardKey[cardKey] = pipelineKey
+      if (tokenDetailByPipelineKey[pipelineKey] && !opts.forceReload) {
+        notifyRender()
+        return
+      }
+      if (tokenLoadingByPipelineKey[pipelineKey]) {
+        notifyRender()
+        return
+      }
+
+      tokenLoadingByPipelineKey[pipelineKey] = true
+      delete tokenErrorByPipelineKey[pipelineKey]
+      notifyRender()
+
+      try {
+        const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', { pipelineKey })
+        if (disposed) return
+        tokenDetailByPipelineKey[pipelineKey] = detail
+      } catch (err) {
+        if (disposed) return
+        tokenErrorByPipelineKey[pipelineKey] = toPanelError(err).message
+      } finally {
+        delete tokenLoadingByPipelineKey[pipelineKey]
+        if (!disposed) {
+          notifyRender()
+        }
+      }
+    },
+
+    /**
+     * @param {string} cardKey
+     * @param {string} metricKey
+     */
+    toggleMetricExplainer(cardKey, metricKey) {
+      if (!cardKey || !metricKey || !METRIC_EXPLAINERS[metricKey]) {
+        return
+      }
+      openExplainerByCardKey[cardKey] =
+        openExplainerByCardKey[cardKey] === metricKey ? null : metricKey
+      notifyRender()
+    },
+
+    closeMetricExplainer() {
+      for (const k of Object.keys(openExplainerByCardKey)) {
+        delete openExplainerByCardKey[k]
+      }
+      notifyRender()
+    },
+
+    /**
+     * @param {string} cardKey
+     */
+    togglePromptPreview(cardKey) {
+      if (!cardKey) return
+      promptPreviewOpenByCardKey[cardKey] = !promptPreviewOpenByCardKey[cardKey]
+      notifyRender()
+    },
+
+    /**
+     * @param {string} pipelineKey
+     */
+    async copyDiagnosticPrompt(pipelineKey) {
+      if (!pipelineKey) return
+      const detail = tokenDetailByPipelineKey[pipelineKey]
+      const text = detail?.optimizationPrompt ?? ''
+      let browserCopied = false
+      try {
+        const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined
+        if (nav?.clipboard?.writeText && text) {
+          await nav.clipboard.writeText(text)
+          browserCopied = true
+        }
+      } catch {
+        // Sandboxed frame may reject navigator.clipboard; host RPC fallback below handles it
+      }
+
+      try {
+        await orcaApi.plugin.request('inbox.copyDiagnosticPrompt', {
+          pipelineKey,
+          ...(text ? { text } : {})
+        })
+        if (disposed) return
+        copiedPromptByPipelineKey[pipelineKey] = true
+        optFeedbackByPipelineKey[pipelineKey] = {
+          ok: true,
+          msg: '✓ 已写入系统剪贴板（含 5 项实测指标、Top 突刺脱敏入参摘要、缓存断层与调优指令），可直接粘贴至任意分析会话。'
+        }
+        notifyRender()
+      } catch (err) {
+        if (disposed) return
+        if (browserCopied) {
+          copiedPromptByPipelineKey[pipelineKey] = true
+          optFeedbackByPipelineKey[pipelineKey] = {
+            ok: true,
+            msg: '✓ 已复制到剪贴板，可直接粘贴至任意分析会话。'
+          }
+        } else {
+          optFeedbackByPipelineKey[pipelineKey] = {
+            ok: false,
+            msg: `⚠️ 复制失败（${toPanelError(err).message}），请展开上方 Prompt 预览手动全选复制。`
+          }
+        }
+        notifyRender()
+      }
+    },
+
+    /**
+     * @param {string} pipelineKey
+     */
+    async launchOptimizationChat(pipelineKey) {
+      if (!pipelineKey || launchingChatByPipelineKey[pipelineKey]) {
+        return
+      }
+      launchingChatByPipelineKey[pipelineKey] = true
+      notifyRender()
+      try {
+        const res = await orcaApi.plugin.request('inbox.launchOptimizationChat', { pipelineKey })
+        if (disposed) return
+        const wtHint = res?.worktreeSelector ? ` · 工作区 ${res.worktreeSelector}` : ''
+        optFeedbackByPipelineKey[pipelineKey] = {
+          ok: true,
+          msg: `🚀 已通过 orca agent launch (${res?.agentId || 'default'}${wtHint}) 新开独立分析 Chat 并聚焦（零复用原会话、未绑定固定 Bot）。`
+        }
+      } catch (err) {
+        if (disposed) return
+        optFeedbackByPipelineKey[pipelineKey] = {
+          ok: false,
+          msg: `⚠️ 启动独立分析会话未成功（${toPanelError(err).message}）。原任务未受任何影响，请点击左侧「📋 复制优化 Prompt」手动粘贴分析。`
+        }
+      } finally {
+        delete launchingChatByPipelineKey[pipelineKey]
+        if (!disposed) {
+          notifyRender()
+        }
+      }
     },
 
     /**

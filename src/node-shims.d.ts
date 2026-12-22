@@ -25,6 +25,52 @@ declare module 'node:child_process' {
     options: ExecFileOptions,
     callback: ExecFileCallback
   ): void
+
+  export type SpawnOptions = {
+    shell?: boolean
+    stdio?: 'pipe' | 'ignore' | Array<'pipe' | 'ignore' | 'inherit'>
+    windowsHide?: boolean
+  }
+
+  export interface ChildProcess {
+    stdin: {
+      write(chunk: string | Uint8Array): boolean
+      end(): void
+      on?(event: 'error', cb: (err: Error) => void): void
+    } | null
+    on(event: 'error', cb: (err: Error) => void): this
+    on(event: 'close', cb: (code: number | null, signal: string | null) => void): this
+    kill(signal?: string): boolean
+  }
+
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options?: SpawnOptions
+  ): ChildProcess
+}
+
+declare module 'node:sqlite' {
+  export type SQLInputValue = string | number | bigint | Uint8Array | null
+
+  export interface StatementSync {
+    get(...params: SQLInputValue[]): Record<string, unknown> | undefined
+    all(...params: SQLInputValue[]): Array<Record<string, unknown>>
+    run(...params: SQLInputValue[]): { changes: number | bigint; lastInsertRowid: number | bigint }
+  }
+
+  export interface DatabaseSyncOptions {
+    readOnly?: boolean
+    enableForeignKeyConstraints?: boolean
+    timeout?: number
+  }
+
+  export class DatabaseSync {
+    constructor(location: string, options?: DatabaseSyncOptions)
+    prepare(sql: string): StatementSync
+    exec(sql: string): void
+    close(): void
+  }
 }
 
 declare var process: {
@@ -64,6 +110,7 @@ declare module 'node:fs/promises' {
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function readFile(path: string): Promise<NodeBuffer>
   export function writeFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
+  export function appendFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
   export function stat(path: string): Promise<FileStats>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function mkdtemp(prefix: string): Promise<string>
@@ -82,4 +129,5 @@ declare module 'node:path' {
   export function resolve(...paths: string[]): string
   export function dirname(p: string): string
   export function basename(p: string): string
+  export function isAbsolute(p: string): boolean
 }

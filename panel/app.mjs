@@ -255,6 +255,69 @@ function bootstrapPanel() {
       if (uid) {
         void ctrl.submitSelectedOrDraft(uid)
       }
+      return
+    }
+
+    if (action === 'toggle-token-drawer') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (cardKey && pipelineKey) {
+        void ctrl.toggleTokenDrawer(cardKey, pipelineKey)
+      }
+      return
+    }
+
+    if (action === 'retry-token-diagnosis') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (cardKey && pipelineKey) {
+        void ctrl.toggleTokenDrawer(cardKey, pipelineKey, { forceReload: true })
+      }
+      return
+    }
+
+    if (action === 'toggle-metric-explainer') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      const metricKey = actionEl.dataset.metricKey ?? ''
+      if (cardKey && metricKey) {
+        ctrl.toggleMetricExplainer(cardKey, metricKey)
+      }
+      return
+    }
+
+    if (action === 'close-metric-explainer') {
+      ev.preventDefault()
+      ctrl.closeMetricExplainer()
+      return
+    }
+
+    if (action === 'toggle-prompt-preview') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      if (cardKey) {
+        ctrl.togglePromptPreview(cardKey)
+      }
+      return
+    }
+
+    if (action === 'copy-token-prompt') {
+      ev.preventDefault()
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (pipelineKey) {
+        void ctrl.copyDiagnosticPrompt(pipelineKey)
+      }
+      return
+    }
+
+    if (action === 'launch-opt-chat') {
+      ev.preventDefault()
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (pipelineKey) {
+        void ctrl.launchOptimizationChat(pipelineKey)
+      }
     }
   })
 
