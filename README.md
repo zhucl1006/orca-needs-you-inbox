@@ -4,12 +4,13 @@
 
 **Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向多智能体并行研发场景的 **跨 Bot 协同指挥塔与统一审批收件箱**。它将本机所有 Orca Bot 的待拍板决策、在途推进链路与近期结案交付汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
 
-## 4 大核心差异化亮点
+## 5 大核心差异化亮点
 
 1. 🚦 **三区全生命周期同屏 + 跨 Bot 多级父子单自动合流**：粘性吸顶态势栏实时呈现 `🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三态胶囊（点击自动展开并平滑滚动定位）；通过共享规范化业务单 URL（Notion 页面 ID / GitHub·GitLab·Jira·Linear PR 与 Issue）及 Handoff `fromChatId ➔ toChatId` 派生会话链，将上游无单号立项督办单与下游带单号执行单自动合流为唯一主链卡片，彻底消灭父子单分裂与补充说明引发的虚假 `R2` 倒退节点。
 2. 🔗 **专属头图接力链 + 四态微章一眼识态势**：按需渲染本机各 Bot 真实圆形头图（Base64 绝不污染轮询广播与持久化存储），流式折行完整展示接力全链路与 `R2`/`R3` 真实返修轮次，并在横向胶囊上精准区分 **已结案交棒（`✓`）**、**上游挂起督办（`#Item ⏳`）**、**等待旗下子 Worker 执行（`⚙️ N` + 蓝色运行环）** 与 **Bot 本尊对话执行中（蓝色运行环）** 四种状态。
 3. 🔍 **前线焦点锁定 + 点击节点就地检视委派关系与 `├─ / └─` 子 Worker 树**：卡片默认焦点严格锁定前线最活跃节点（`待拍板 > 活跃 Worker/working > in_progress > 最下游 waiting`），绝不因上游 `waiting` 单更新备注抢走焦点；点选上游 `⏳` 督办节点即刻展示「上下级委派关系：承接自 X ➔ 已委派给下游 Y」与 `Waits on` 条件，点选 `⚙️ N` 节点则以 `├─ / └─` 父子缩进树并列呈现全部运行中与已完成子 `Worker`（支持一键 `[聚焦]` 终端/工作区）。
-4. ⚡ **顶栏 5s~60s 秒级热调频 + 乐观锁零冲突一键批复**：顶栏内置 `⏱ 5s / 10s / 15s / 30s / 60s` 刷新间隔快捷选择器，与 Orca 插件设置页免重启双向同步；批复内置 `orca bot item show` 乐观锁版本/事件校验、120 秒 Pending-Ack 防闪烁缓冲与冲突草稿 100% 保留保护。
+4. 🔬 **跨三源任务链 Token 健康度诊断 + 5 要素通俗说明与一键优化（v0.6.0）**：零价格表与零金额换算，纯只读适配 **Antigravity / Claude Code / Codex** 三类本地账单源（支持 `session_id` 去重、Home Chat 时间窗切片、自校验降级与 `mtimeMs + size` 持久化缓存），在三区卡片呈现风险微章；点击即可懒加载 5 项核心指标（`>200k` 调用、LLM 呼叫次数、Prompt Cache 命中率与断层、Top 单步“突刺”脱敏入参、分节点模型档位 & Thinking 占比）、防裁切 5 要素通俗说明浮层，以及一键「复制优化 Prompt」或「启动独立分析 Chat」（`orca agent launch --surface chat --focus`，零污染原会话）。
+5. ⚡ **顶栏 5s~60s 秒级热调频 + 乐观锁零冲突一键批复**：顶栏内置 `⏱ 5s / 10s / 15s / 30s / 60s` 刷新间隔快捷选择器，与 Orca 插件设置页免重启双向同步；批复内置 `orca bot item show` 乐观锁版本/事件校验、120 秒 Pending-Ack 防闪烁缓冲与冲突草稿 100% 保留保护。
 
 ## 功能细则
 
@@ -111,6 +112,7 @@ orca plugin update zhucl1006.needs-you-inbox
 - [orca-plugin.json](orca-plugin.json)：Manifest v2 插件声明（元数据、视觉资产、`panel/index.html` 面板、状态栏项、命令、设置与最小权限）
 - [src/protocol.ts](src/protocol.ts)：Worker 与面板之间的类型化 RPC 协议（含 `inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）与存储键定义
 - [src/domain.ts](src/domain.ts)：纯函数领域逻辑（标题/分支单号提取、跨团队防串台、接力链与实时会话归并、孤儿单收拢、提问上下文前缀去重、Pending-Ack 对账与状态栏映射）
+- [src/token-diagnostics.ts](src/token-diagnostics.ts)：三源只读 Token 健康度采集、自校验降级、去重切片、`mtimeMs + size` 增量缓存与懒加载优化 Prompt 组装
 - [src/cli.ts](src/cli.ts)：基于 `execFile` 的本机 `orca` CLI 调用封装与并发控制
 - [src/worker.ts](src/worker.ts)：后台三区轮询调度、按需内存缓存头像缩略图 RPC、双向轮询间隔热更新、乐观锁校验、批复投递与回查恢复
 - [panel/index.html](panel/index.html)、[panel/app.mjs](panel/app.mjs)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：右侧栏零构建沙盒 HTML 三区态势面板、粘性吸顶胶囊直达导航、顶栏调频、独立持久化折叠、Node Inspector 联动检视器与 XSS 安全 Markdown 渲染

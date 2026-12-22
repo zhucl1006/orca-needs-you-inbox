@@ -4036,6 +4036,7 @@ export function aggregateDualZoneState(params: {
       enrichedByUid.set(item.uid, {
         ...item,
         taskKey: cluster.taskKey,
+        pipelineKey: cluster.pipelineKey,
         relayChain,
         ...(allPods.length > 0 ? { workerPods: allPods } : {})
       })

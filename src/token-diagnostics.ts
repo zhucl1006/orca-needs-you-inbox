@@ -1,0 +1,2352 @@
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { normalizeChatId, toEpochMs } from './domain.ts'
+import {
+  MAX_TOKEN_CACHE_SESSIONS,
+  type ModelTier,
+  type PipelineTokenBadgeSummary,
+  type PipelineTokenDiagnosisDetail,
+  type RelayNode,
+  type TokenAlertCode,
+  type TokenBillQuality,
+  type TokenCacheBreakpoint,
+  type TokenContextSpike,
+  type TokenHealthTone,
+  type TokenNodeModelSummary,
+  type WorkerPod
+} from './protocol.ts'
+
+export const DEFAULT_TOKEN_SOFT_BUDGET_MS = 1500
+const HOME_WINDOW_PRE_PAD_MS = 2000
+const MAX_TOOL_ARGS_CHARS = 120
+const MAX_OPTIMIZATION_PROMPT_CHARS = 6000
+const SPIKE_THRESHOLD_TOKENS = 10_000
+const FIRST_STEP_SPIKE_THRESHOLD_TOKENS = 40_000
+const DANGER_SPIKE_THRESHOLD_TOKENS = 40_000
+const OVER_200K_THRESHOLD = 200_000
+
+export type TokenDataSourcesConfig = {
+  orcaDataDir?: string
+  claudeProjectsDir?: string
+  codexSessionsDir?: string
+}
+
+export type TokenStep = {
+  timestampMs: number | null
+  uncachedInputTokens: number
+  cacheWriteInputTokens: number
+  cacheReadInputTokens: number
+  totalOutputTokens: number
+  thinkingTokens: number | null
+  visibleOutputTokens: number | null
+  totalInputTokens: number
+  logModel: string | null
+  isEstimated: boolean
+}
+
+export type TokenSummaryCacheEntry = {
+  cacheKey: string
+  fingerprint: string
+  billFilePath: string
+  provider: string
+  model: string
+  tier: ModelTier
+  quality: TokenBillQuality
+  sourceHint: string | null
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCacheReadTokens: number
+  thinkingTokens: number | null
+  peakContextTokens: number
+  over200kCalls: number
+  spikeCount: number
+  maxSpikeDelta: number
+  hasContinuousCalls: boolean
+  lastAccessedAt: number
+}
+
+export type TokenPipelineTarget = {
+  pipelineKey: string
+  taskKey: string | null
+  title: string
+  isCompleted: boolean
+  relayChain: RelayNode[]
+  workerPods: WorkerPod[]
+  homeChatIds?: ReadonlySet<string>
+  worktreeSelectors?: readonly string[]
+  updatedAt: number
+}
+
+export type TokenDiagnosticsMetrics = {
+  billReads: number
+  journalToolCallQueries: number
+  cacheHits: number
+}
+
+type TimeWindow = {
+  startMs: number
+  endMs: number
+}
+
+type SessionCandidate = {
+  sessionId: string
+  nodeLabel: string
+  isHomeChat: boolean
+  timeWindows: TimeWindow[]
+}
+
+type SessionRecordMeta = {
+  sessionId: string
+  provider: string
+  accountHome: string | null
+  adoptedNativeId: string | null
+  optionsModel: string | null
+  resumeCursorModel: string | null
+  effort: string | null
+  isSettled: boolean
+  workspaceSelector: string | null
+  localWorkspacePath: string | null
+}
+
+type SessionParseResult = {
+  quality: TokenBillQuality
+  billFilePath: string | null
+  fingerprint: string | null
+  sourceHint: string | null
+  steps: TokenStep[]
+  logModel: string | null
+}
+
+type SessionEvaluation = {
+  candidate: SessionCandidate
+  meta: SessionRecordMeta | null
+  summary: TokenSummaryCacheEntry
+  steps: TokenStep[]
+  providerLabel: string
+  tierHint: string | null
+}
+
+export function resolveOrcaDataDir(override?: string): string {
+  if (override && override.trim()) {
+    return override.trim()
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'orca')
+  }
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'orca')
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'orca')
+}
+
+export function classifyModelTier(
+  model: string | null | undefined,
+  effort?: string | null
+): ModelTier {
+  const m = (model ?? '').trim().toLowerCase()
+  if (!m || m === 'unknown') {
+    return 'unknown'
+  }
+  const eff = (effort ?? '').trim().toLowerCase()
+  if (/\b(?:flash|mini|haiku|lite|nano)\b/.test(m) || /(?:flash|mini|haiku|lite|nano)/.test(m)) {
+    return 'light'
+  }
+  if (
+    /(?:opus|pro|o1|o3|neon|orchestrator|ultra)/.test(m) ||
+    eff === 'high' ||
+    eff === 'xhigh' ||
+    eff === 'max'
+  ) {
+    return 'heavy'
+  }
+  return 'standard'
+}
+
+export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: string): string {
+  let raw = ''
+  if (typeof rawInput === 'string') {
+    raw = rawInput
+  } else if (rawInput !== null && rawInput !== undefined) {
+    try {
+      raw = JSON.stringify(rawInput)
+    } catch {
+      raw = String(rawInput)
+    }
+  }
+  if (!raw) {
+    return ''
+  }
+
+  let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const home = homeDirOverride ?? os.homedir()
+  if (home && home.length > 1) {
+    cleaned = cleaned.split(home).join('~')
+  }
+
+  cleaned = cleaned
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
+    .replace(
+      /((?:token|api[_-]?key|password|secret|authorization|auth)\s*[:=]\s*["']?)(?:Bearer\s+)?[^"',;\s}]{3,}/gi,
+      '$1[REDACTED]'
+    )
+    .replace(/("(?:token|api[_-]?key|password|secret|auth)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2')
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+
+  if (cleaned.length <= MAX_TOOL_ARGS_CHARS) {
+    return cleaned
+  }
+  return `${cleaned.slice(0, MAX_TOOL_ARGS_CHARS - 3)}...`
+}
+
+function readProtoVarint(
+  buf: Uint8Array,
+  offset: number
+): { val: bigint; next: number } | null {
+  let val = 0n
+  let shift = 0n
+  let pos = offset
+  while (pos < buf.length) {
+    const b = buf[pos++]
+    val |= BigInt(b & 0x7f) << shift
+    if ((b & 0x80) === 0) {
+      return { val, next: pos }
+    }
+    shift += 7n
+    if (shift > 70n) {
+      return null
+    }
+  }
+  return null
+}
+
+type ProtoField =
+  | { fn: number; wt: 0; val: bigint }
+  | { fn: number; wt: 2; buf: Uint8Array }
+
+function parseProtoFields(buf: Uint8Array): ProtoField[] | null {
+  const fields: ProtoField[] = []
+  let pos = 0
+  while (pos < buf.length) {
+    const tag = readProtoVarint(buf, pos)
+    if (!tag) {
+      return null
+    }
+    pos = tag.next
+    const fn = Number(tag.val >> 3n)
+    const wt = Number(tag.val & 7n)
+    if (wt === 0) {
+      const v = readProtoVarint(buf, pos)
+      if (!v) {
+        return null
+      }
+      pos = v.next
+      fields.push({ fn, wt: 0, val: v.val })
+    } else if (wt === 2) {
+      const len = readProtoVarint(buf, pos)
+      if (!len) {
+        return null
+      }
+      pos = len.next
+      const n = Number(len.val)
+      if (!Number.isSafeInteger(n) || n < 0 || pos + n > buf.length) {
+        return null
+      }
+      fields.push({ fn, wt: 2, buf: buf.subarray(pos, pos + n) })
+      pos += n
+    } else if (wt === 1) {
+      if (pos + 8 > buf.length) {
+        return null
+      }
+      pos += 8
+    } else if (wt === 5) {
+      if (pos + 4 > buf.length) {
+        return null
+      }
+      pos += 4
+    } else {
+      return null
+    }
+  }
+  return fields
+}
+
+export function parseAntigravityMetadataBlob(blob: Uint8Array): TokenStep | null {
+  if (!(blob instanceof Uint8Array) || blob.length === 0) {
+    return null
+  }
+  const top = parseProtoFields(blob)
+  if (!top) {
+    return null
+  }
+
+  let timestampMs: number | null = null
+  const f1 = top.find((x): x is { fn: 1; wt: 2; buf: Uint8Array } => x.fn === 1 && x.wt === 2)
+  if (f1) {
+    const tsFields = parseProtoFields(f1.buf)
+    if (tsFields) {
+      const secField = tsFields.find((x) => x.fn === 1 && x.wt === 0)
+      const nanosField = tsFields.find((x) => x.fn === 2 && x.wt === 0)
+      const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
+      const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
+      if (Number.isFinite(sec) && sec > 0) {
+        timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
+      }
+    }
+  }
+
+  const f9 = top.find((x): x is { fn: 9; wt: 2; buf: Uint8Array } => x.fn === 9 && x.wt === 2)
+  if (!f9) {
+    return null
+  }
+  const usageFields = parseProtoFields(f9.buf)
+  if (!usageFields) {
+    return null
+  }
+  const readNum = (fn: number): number => {
+    const hit = usageFields.find((x) => x.fn === fn && x.wt === 0)
+    if (!hit || hit.wt !== 0) {
+      return 0
+    }
+    const n = Number(hit.val)
+    return Number.isFinite(n) && n >= 0 ? n : 0
+  }
+
+  const uncachedInputTokens = readNum(2)
+  const totalOutputTokens = readNum(3)
+  const cacheWriteInputTokens = readNum(4)
+  const cacheReadInputTokens = readNum(5)
+  const thinkingTokens = readNum(9)
+  const visibleOutputTokens = readNum(10)
+  const totalInputTokens =
+    uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
+
+  if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
+    return null
+  }
+
+  return {
+    timestampMs,
+    uncachedInputTokens,
+    cacheWriteInputTokens,
+    cacheReadInputTokens,
+    totalOutputTokens,
+    thinkingTokens,
+    visibleOutputTokens,
+    totalInputTokens,
+    logModel: null,
+    isEstimated: false
+  }
+}
+
+function toPositiveInt(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0
+}
+
+function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = toEpochMs(raw, 0)
+    return ms > 0 ? ms : null
+  }
+  return null
+}
+
+export function parseClaudeJsonlContent(content: string): {
+  steps: TokenStep[]
+  logModel: string | null
+} {
+  const orderedKeys: string[] = []
+  const dedupedByMsgId = new Map<string, TokenStep>()
+  let anonCounter = 0
+  let latestModel: string | null = null
+
+  const lines = content.split('\n')
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || !line.startsWith('{')) {
+      continue
+    }
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const msg =
+      parsed.message && typeof parsed.message === 'object'
+        ? (parsed.message as Record<string, unknown>)
+        : null
+    const usage =
+      msg?.usage && typeof msg.usage === 'object'
+        ? (msg.usage as Record<string, unknown>)
+        : null
+    if (!usage) {
+      continue
+    }
+
+    const uncachedInputTokens = toPositiveInt(usage.input_tokens)
+    const cacheWriteInputTokens = toPositiveInt(usage.cache_creation_input_tokens)
+    const cacheReadInputTokens = toPositiveInt(usage.cache_read_input_tokens)
+    const totalOutputTokens = toPositiveInt(usage.output_tokens)
+    const outDetails =
+      usage.output_tokens_details && typeof usage.output_tokens_details === 'object'
+        ? (usage.output_tokens_details as Record<string, unknown>)
+        : null
+    const thinkingTokens = outDetails ? toPositiveInt(outDetails.thinking_tokens) : 0
+    const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+    const totalInputTokens =
+      uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
+
+    if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
+      continue
+    }
+
+    const rawModel =
+      typeof msg?.model === 'string' && msg.model.trim()
+        ? msg.model.trim()
+        : typeof parsed.requestedModel === 'string' && parsed.requestedModel.trim()
+          ? parsed.requestedModel.trim()
+          : null
+    if (rawModel) {
+      latestModel = rawModel
+    }
+
+    const msgId = typeof msg?.id === 'string' && msg.id.trim() ? msg.id.trim() : null
+    const key = msgId ? `id:${msgId}` : `anon:${++anonCounter}`
+    if (!dedupedByMsgId.has(key)) {
+      orderedKeys.push(key)
+    }
+
+    dedupedByMsgId.set(key, {
+      timestampMs: parseTimestampMs(parsed.timestamp ?? msg?.timestamp),
+      uncachedInputTokens,
+      cacheWriteInputTokens,
+      cacheReadInputTokens,
+      totalOutputTokens,
+      thinkingTokens,
+      visibleOutputTokens,
+      totalInputTokens,
+      logModel: rawModel,
+      isEstimated: false
+    })
+  }
+
+  return {
+    steps: orderedKeys.map((k) => dedupedByMsgId.get(k)!),
+    logModel: latestModel
+  }
+}
+
+export function parseCodexJsonlContent(content: string): {
+  steps: TokenStep[]
+  logModel: string | null
+  sessionMetaId: string | null
+} {
+  const steps: TokenStep[] = []
+  let lastTotalTokens = -1
+  let latestModel: string | null = null
+  let sessionMetaId: string | null = null
+
+  const lines = content.split('\n')
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || !line.startsWith('{')) {
+      continue
+    }
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const payload =
+      parsed.payload && typeof parsed.payload === 'object'
+        ? (parsed.payload as Record<string, unknown>)
+        : null
+    if (!payload) {
+      continue
+    }
+
+    if (parsed.type === 'session_meta') {
+      if (typeof payload.id === 'string' && payload.id.trim()) {
+        sessionMetaId = payload.id.trim()
+      }
+      if (typeof payload.model === 'string' && payload.model.trim()) {
+        latestModel = payload.model.trim()
+      }
+      continue
+    }
+
+    if (parsed.type !== 'event_msg' || payload.type !== 'token_count') {
+      continue
+    }
+    const info =
+      payload.info && typeof payload.info === 'object'
+        ? (payload.info as Record<string, unknown>)
+        : null
+    const lastUsage =
+      info?.last_token_usage && typeof info.last_token_usage === 'object'
+        ? (info.last_token_usage as Record<string, unknown>)
+        : null
+    if (!lastUsage) {
+      continue
+    }
+
+    const totalInfo =
+      info?.total_token_usage && typeof info.total_token_usage === 'object'
+        ? (info.total_token_usage as Record<string, unknown>)
+        : null
+    const cumulativeTotal =
+      typeof totalInfo?.total_tokens === 'number' && Number.isFinite(totalInfo.total_tokens)
+        ? totalInfo.total_tokens
+        : null
+    if (cumulativeTotal !== null) {
+      if (cumulativeTotal <= lastTotalTokens) {
+        continue
+      }
+      lastTotalTokens = cumulativeTotal
+    }
+
+    const rawInput = toPositiveInt(lastUsage.input_tokens)
+    const cacheReadInputTokens = toPositiveInt(lastUsage.cached_input_tokens)
+    const cacheWriteInputTokens = toPositiveInt(lastUsage.cache_write_input_tokens)
+    const uncachedInputTokens = Math.max(0, rawInput - cacheReadInputTokens - cacheWriteInputTokens)
+    const totalOutputTokens = toPositiveInt(lastUsage.output_tokens)
+    const thinkingTokens = toPositiveInt(lastUsage.reasoning_output_tokens)
+    const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+    const totalInputTokens =
+      uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
+
+    if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
+      continue
+    }
+
+    const stepModel =
+      typeof info?.model === 'string' && info.model.trim()
+        ? info.model.trim()
+        : typeof payload.model === 'string' && payload.model.trim()
+          ? payload.model.trim()
+          : latestModel
+    if (stepModel) {
+      latestModel = stepModel
+    }
+
+    steps.push({
+      timestampMs: parseTimestampMs(parsed.timestamp),
+      uncachedInputTokens,
+      cacheWriteInputTokens,
+      cacheReadInputTokens,
+      totalOutputTokens,
+      thinkingTokens,
+      visibleOutputTokens,
+      totalInputTokens,
+      logModel: stepModel,
+      isEstimated: false
+    })
+  }
+
+  return { steps, logModel: latestModel, sessionMetaId }
+}
+
+async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
+  try {
+    const st = await fs.stat(filePath)
+    return st.isFile() ? st : null
+  } catch {
+    return null
+  }
+}
+
+function withReadOnlySqlite<T>(dbPath: string, fn: (db: DatabaseSync) => T): T | null {
+  let db: DatabaseSync | null = null
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    return fn(db)
+  } catch {
+    return null
+  } finally {
+    if (db) {
+      try {
+        db.close()
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const cols = new Set<string>()
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${tableName})`).all()
+    for (const r of rows) {
+      if (typeof r.name === 'string') {
+        cols.add(r.name)
+      }
+    }
+  } catch {
+    // ignore missing table
+  }
+  return cols
+}
+
+function stripSessionPrefix(rawId: string | null | undefined): string | null {
+  if (typeof rawId !== 'string') {
+    return null
+  }
+  const clean = normalizeChatId(rawId.replace(/^chat:/i, ''))
+  return clean || null
+}
+
+function parseIsoOrEpochMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim())
+    return Number.isFinite(ms) && ms > 0 ? ms : null
+  }
+  return null
+}
+
+function filterStepsByTimeWindows(
+  steps: readonly TokenStep[],
+  windows: readonly TimeWindow[]
+): { steps: TokenStep[]; missingTimestamp: boolean } {
+  if (steps.length === 0) {
+    return { steps: [], missingTimestamp: false }
+  }
+  if (windows.length === 0) {
+    return { steps: [], missingTimestamp: true }
+  }
+  const anyMissing = steps.some((s) => s.timestampMs === null)
+  if (anyMissing) {
+    return { steps: [], missingTimestamp: true }
+  }
+  const filtered = steps.filter((s) => {
+    const ts = s.timestampMs!
+    return windows.some((w) => ts >= w.startMs && ts <= w.endMs)
+  })
+  return { steps: filtered, missingTimestamp: false }
+}
+
+function computeStepSpikesMeta(steps: readonly TokenStep[]): {
+  spikeCount: number
+  maxSpikeDelta: number
+  stepSpikeDeltas: Array<{ idx: number; delta: number; timestampMs: number | null }>
+} {
+  let spikeCount = 0
+  let maxSpikeDelta = 0
+  const stepSpikeDeltas: Array<{ idx: number; delta: number; timestampMs: number | null }> = []
+
+  for (let i = 0; i < steps.length; i++) {
+    const curr = steps[i]
+    const delta = i === 0 ? curr.totalInputTokens : curr.totalInputTokens - steps[i - 1].totalInputTokens
+    const isSpike =
+      i === 0
+        ? curr.totalInputTokens >= FIRST_STEP_SPIKE_THRESHOLD_TOKENS
+        : delta >= SPIKE_THRESHOLD_TOKENS
+    if (isSpike) {
+      spikeCount++
+      if (delta > maxSpikeDelta) {
+        maxSpikeDelta = delta
+      }
+      stepSpikeDeltas.push({ idx: i, delta, timestampMs: curr.timestampMs })
+    }
+  }
+  return { spikeCount, maxSpikeDelta, stepSpikeDeltas }
+}
+
+function computeSessionCacheBreakpoints(
+  steps: readonly TokenStep[],
+  nodeLabel: string
+): TokenCacheBreakpoint[] {
+  const out: TokenCacheBreakpoint[] = []
+  for (let i = 1; i < steps.length; i++) {
+    const prev = steps[i - 1]
+    const curr = steps[i]
+    if (curr.isEstimated || prev.isEstimated || prev.totalInputTokens < 4096) {
+      continue
+    }
+    const prevHitPct =
+      prev.totalInputTokens > 0
+        ? Math.round((prev.cacheReadInputTokens / prev.totalInputTokens) * 1000) / 10
+        : 0
+    const currHitPct =
+      curr.totalInputTokens > 0
+        ? Math.round((curr.cacheReadInputTokens / curr.totalInputTokens) * 1000) / 10
+        : 0
+    const isZeroDrop = curr.cacheReadInputTokens === 0 && curr.uncachedInputTokens >= 4096
+    const isSharpDrop = prevHitPct - currHitPct >= 45 && curr.uncachedInputTokens >= 8000
+    if (!isZeroDrop && !isSharpDrop) {
+      continue
+    }
+    const pauseSeconds =
+      prev.timestampMs !== null && curr.timestampMs !== null && curr.timestampMs >= prev.timestampMs
+        ? Math.round((curr.timestampMs - prev.timestampMs) / 1000)
+        : null
+    let reason = '上下文前缀变化或工具集切换触发缓存重建'
+    if (pauseSeconds !== null && pauseSeconds >= 300) {
+      const mins = Math.floor(pauseSeconds / 60)
+      const secs = pauseSeconds % 60
+      reason = `停顿 ${mins}m${secs}s 超出缓存存活窗口（约 5 分钟）`
+    }
+    out.push({
+      nodeLabel,
+      stepLabel: `Step #${i + 1}`,
+      prevHitRatePct: prevHitPct,
+      currHitRatePct: currHitPct,
+      coldInputTokens: curr.uncachedInputTokens,
+      pauseSeconds,
+      reason
+    })
+  }
+  return out
+}
+
+function resolveModelName(
+  meta: SessionRecordMeta | null,
+  logModel: string | null
+): string {
+  const candidates = [meta?.resumeCursorModel, meta?.optionsModel, logModel]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim()
+    }
+  }
+  return 'Unknown'
+}
+
+function computeTierHint(
+  tier: ModelTier,
+  llmCalls: number,
+  totalOutputTokens: number,
+  thinkingRatioPct: number | null
+): string | null {
+  if (tier !== 'heavy') {
+    return null
+  }
+  if (thinkingRatioPct !== null && thinkingRatioPct >= 70 && totalOutputTokens >= 5000) {
+    return `Thinking 占 ${thinkingRatioPct}%，若为常规检索或文档整理步骤，建议子任务降级轻量模型`
+  }
+  if (llmCalls > 0 && llmCalls <= 6 && totalOutputTokens < 4000) {
+    return '低呼叫简单动作使用了重型模型，若属于确定性分诊/扫描可考虑轻量模型'
+  }
+  return null
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)}M`
+  }
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(1)}k`
+  }
+  return String(n)
+}
+
+function aggregateBadgeFromSummaries(
+  pipelineKey: string,
+  summaries: readonly TokenSummaryCacheEntry[]
+): PipelineTokenBadgeSummary {
+  const valid = summaries.filter((s) => s.quality !== 'unavailable' && s.llmCalls > 0)
+  if (valid.length === 0) {
+    return {
+      pipelineKey,
+      tone: 'unavailable',
+      llmCalls: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      peakContextTokens: 0,
+      over200kCalls: 0,
+      cacheHitRate: null,
+      spikeCount: 0,
+      isEstimated: false,
+      alerts: []
+    }
+  }
+
+  let llmCalls = 0
+  let totalInputTokens = 0
+  let totalOutputTokens = 0
+  let totalCacheReadTokens = 0
+  let peakContextTokens = 0
+  let over200kCalls = 0
+  let spikeCount = 0
+  let maxSpikeDelta = 0
+  let hasContinuousCalls = false
+  let isEstimated = false
+
+  for (const s of valid) {
+    llmCalls += s.llmCalls
+    totalInputTokens += s.totalInputTokens
+    totalOutputTokens += s.totalOutputTokens
+    totalCacheReadTokens += s.totalCacheReadTokens
+    if (s.peakContextTokens > peakContextTokens) {
+      peakContextTokens = s.peakContextTokens
+    }
+    over200kCalls += s.over200kCalls
+    spikeCount += s.spikeCount
+    if (s.maxSpikeDelta > maxSpikeDelta) {
+      maxSpikeDelta = s.maxSpikeDelta
+    }
+    if (s.hasContinuousCalls) {
+      hasContinuousCalls = true
+    }
+    if (s.quality === 'estimated') {
+      isEstimated = true
+    }
+  }
+
+  const cacheHitRate =
+    totalInputTokens > 0 ? Math.round((totalCacheReadTokens / totalInputTokens) * 1000) / 10 : null
+
+  const alerts: TokenAlertCode[] = []
+  if (over200kCalls > 0) {
+    alerts.push('over_200k')
+  }
+  if (llmCalls >= 20) {
+    alerts.push('high_calls')
+  }
+  if (hasContinuousCalls && cacheHitRate !== null && cacheHitRate < 70) {
+    alerts.push('low_cache')
+  }
+  if (spikeCount > 0) {
+    alerts.push('context_spike')
+  }
+
+  let tone: TokenHealthTone = isEstimated ? 'estimated' : 'healthy'
+  if (
+    over200kCalls > 0 ||
+    llmCalls >= 40 ||
+    maxSpikeDelta >= DANGER_SPIKE_THRESHOLD_TOKENS
+  ) {
+    tone = 'danger'
+  } else if (alerts.length > 0) {
+    tone = 'warning'
+  }
+
+  return {
+    pipelineKey,
+    tone,
+    llmCalls,
+    totalInputTokens,
+    totalOutputTokens,
+    peakContextTokens,
+    over200kCalls,
+    cacheHitRate,
+    spikeCount,
+    isEstimated,
+    alerts
+  }
+}
+
+function capTokenCache(
+  cache: Record<string, TokenSummaryCacheEntry>
+): Record<string, TokenSummaryCacheEntry> {
+  const entries = Object.entries(cache)
+  if (entries.length <= MAX_TOKEN_CACHE_SESSIONS) {
+    return cache
+  }
+  entries.sort((a, b) => (b[1]?.lastAccessedAt ?? 0) - (a[1]?.lastAccessedAt ?? 0))
+  const next: Record<string, TokenSummaryCacheEntry> = {}
+  for (const [k, v] of entries.slice(0, MAX_TOKEN_CACHE_SESSIONS)) {
+    next[k] = v
+  }
+  return next
+}
+
+function buildHomeWindowSignature(windows: readonly TimeWindow[]): string {
+  if (windows.length === 0) {
+    return 'empty'
+  }
+  return windows.map((w) => `${w.startMs}-${w.endMs}`).join(',')
+}
+
+export function createTokenDiagnosticsEngine(deps: {
+  sources?: TokenDataSourcesConfig
+  now?: () => number
+  softBudgetMs?: number
+  homedir?: string
+} = {}) {
+  const now = deps.now ?? (() => Date.now())
+  const softBudgetMs = deps.softBudgetMs ?? DEFAULT_TOKEN_SOFT_BUDGET_MS
+  const orcaDataDir = resolveOrcaDataDir(deps.sources?.orcaDataDir)
+  const claudeProjectsDir =
+    deps.sources?.claudeProjectsDir ?? path.join(os.homedir(), '.claude', 'projects')
+  const codexSessionsDir =
+    deps.sources?.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions')
+  const homedir = deps.homedir ?? os.homedir()
+
+  const activeMemoryCache = new Map<string, TokenSummaryCacheEntry>()
+  const claudeFileIndex = new Map<string, string>()
+  const codexFileIndex = new Map<string, string>()
+  const metrics: TokenDiagnosticsMetrics = {
+    billReads: 0,
+    journalToolCallQueries: 0,
+    cacheHits: 0
+  }
+
+  const botItemsDbPath = path.join(orcaDataDir, 'bot-items.sqlite')
+  const orchDbPath = path.join(orcaDataDir, 'orchestration.db')
+  const sessDbPath = path.join(orcaDataDir, 'agent-session-domain.db')
+
+  const walkJsonlIndex = async (
+    rootDir: string,
+    targetIndex: Map<string, string>,
+    mode: 'claude' | 'codex'
+  ): Promise<void> => {
+    targetIndex.clear()
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 5) {
+        return
+      }
+      let entries: fs.Dirent[]
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const ent of entries) {
+        const fullPath = path.join(dir, ent.name)
+        if (ent.isDirectory()) {
+          await walk(fullPath, depth + 1)
+          continue
+        }
+        if (!ent.isFile() || !ent.name.endsWith('.jsonl')) {
+          continue
+        }
+        if (mode === 'claude') {
+          const base = ent.name.slice(0, -'.jsonl'.length)
+          if (base) {
+            targetIndex.set(base, fullPath)
+          }
+        } else {
+          // Codex filenames often look like rollout-<date>-<uuid>.jsonl
+          targetIndex.set(ent.name, fullPath)
+          const uuidMatch = ent.name.match(
+            /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+          )
+          if (uuidMatch) {
+            targetIndex.set(uuidMatch[1].toLowerCase(), fullPath)
+          }
+        }
+      }
+    }
+    await walk(rootDir, 0)
+  }
+
+  const findClaudeFile = async (nativeId: string): Promise<string | null> => {
+    const cached = claudeFileIndex.get(nativeId)
+    if (cached && (await fileStatOrNull(cached))) {
+      return cached
+    }
+    await walkJsonlIndex(claudeProjectsDir, claudeFileIndex, 'claude')
+    return claudeFileIndex.get(nativeId) ?? null
+  }
+
+  const findCodexFile = async (nativeId: string): Promise<string | null> => {
+    const lowerId = nativeId.toLowerCase()
+    const direct = codexFileIndex.get(lowerId)
+    if (direct && (await fileStatOrNull(direct))) {
+      return direct
+    }
+    await walkJsonlIndex(codexSessionsDir, codexFileIndex, 'codex')
+    const afterWalk = codexFileIndex.get(lowerId)
+    if (afterWalk) {
+      return afterWalk
+    }
+    // Fallback: inspect session_meta line of indexed files when filename lacks UUID
+    for (const [key, fullPath] of codexFileIndex.entries()) {
+      if (!key.endsWith('.jsonl')) {
+        continue
+      }
+      try {
+        const text = await fs.readFile(fullPath, 'utf8')
+        const firstLine = text.split('\n', 1)[0] ?? ''
+        if (!firstLine.startsWith('{')) {
+          continue
+        }
+        const meta = JSON.parse(firstLine) as {
+          type?: unknown
+          payload?: { id?: unknown }
+        }
+        if (
+          meta.type === 'session_meta' &&
+          typeof meta.payload?.id === 'string' &&
+          meta.payload.id.trim().toLowerCase() === lowerId
+        ) {
+          codexFileIndex.set(lowerId, fullPath)
+          return fullPath
+        }
+      } catch {
+        // ignore unreadable file
+      }
+    }
+    return null
+  }
+
+  const findAgyConversationDb = async (
+    adoptedNativeId: string,
+    accountHome: string | null
+  ): Promise<string | null> => {
+    if (accountHome) {
+      const direct = path.join(accountHome, 'conversations', `${adoptedNativeId}.db`)
+      if (await fileStatOrNull(direct)) {
+        return direct
+      }
+    }
+    const agyRoot = path.join(orcaDataDir, 'agy-sessions')
+    let subs: fs.Dirent[]
+    try {
+      subs = await fs.readdir(agyRoot, { withFileTypes: true })
+    } catch {
+      return null
+    }
+    for (const sub of subs) {
+      if (!sub.isDirectory()) {
+        continue
+      }
+      const candidate = path.join(agyRoot, sub.name, 'conversations', `${adoptedNativeId}.db`)
+      if (await fileStatOrNull(candidate)) {
+        return candidate
+      }
+    }
+    return null
+  }
+
+  const resolveSessionsForTarget = async (
+    target: TokenPipelineTarget
+  ): Promise<{
+    candidates: SessionCandidate[]
+    worktreeSelectors: string[]
+    localPaths: string[]
+  }> => {
+    const nowMs = now()
+    const botDbExists = Boolean(await fileStatOrNull(botItemsDbPath))
+    const orchDbExists = Boolean(await fileStatOrNull(orchDbPath))
+
+    type CandidateAccum = {
+      sessionId: string
+      nodeLabel: string
+      hasNonHomeRef: boolean
+      timeWindows: TimeWindow[]
+    }
+    const bySessionId = new Map<string, CandidateAccum>()
+    const worktreeSelectorSet = new Set<string>(target.worktreeSelectors ?? [])
+    const localPathSet = new Set<string>()
+
+    const addCandidate = (
+      rawSessionId: string | null | undefined,
+      nodeLabel: string,
+      isHome: boolean,
+      window: TimeWindow | null
+    ): void => {
+      const sessionId = stripSessionPrefix(rawSessionId)
+      if (!sessionId) {
+        return
+      }
+      const existing = bySessionId.get(sessionId)
+      if (!existing) {
+        bySessionId.set(sessionId, {
+          sessionId,
+          nodeLabel,
+          hasNonHomeRef: !isHome,
+          timeWindows: window ? [window] : []
+        })
+        return
+      }
+      if (!isHome) {
+        existing.hasNonHomeRef = true
+      }
+      if (window) {
+        existing.timeWindows.push(window)
+      }
+    }
+
+    const itemUidsToQuery = new Set<string>()
+    const dispatchRefsToQuery: Array<{ dispatchId: string; ownerLabel: string }> = []
+
+    const addDispatchRef = (rawRef: string | null | undefined, ownerLabel: string): void => {
+      if (typeof rawRef !== 'string' || !rawRef.trim()) {
+        return
+      }
+      const clean = rawRef.trim().replace(/^dispatch:/i, '')
+      if (clean) {
+        dispatchRefsToQuery.push({ dispatchId: clean, ownerLabel })
+      }
+    }
+
+    const collectPods = (pods: readonly WorkerPod[] | undefined, ownerLabel: string): void => {
+      for (let i = 0; i < (pods ?? []).length; i++) {
+        const pod = pods![i]
+        const podLabel = `${ownerLabel}/${pod.agentName || `worker-${i + 1}`}`
+        addDispatchRef(pod.dispatchRef, podLabel)
+        if (pod.worktreeId) {
+          worktreeSelectorSet.add(pod.worktreeId)
+        }
+      }
+    }
+
+    collectPods(target.workerPods, 'worker')
+
+    const chain = target.relayChain ?? []
+    const botRowsFromDb = new Map<
+      string,
+      {
+        uid: string
+        chatId: string | null
+        createdAt: number | null
+        updatedAt: number | null
+        closedAt: number | null
+        isSharedHomeByDb: boolean
+      }
+    >()
+
+    if (botDbExists) {
+      withReadOnlySqlite(botItemsDbPath, (db) => {
+        const itemCols = getTableColumns(db, 'items')
+        if (!itemCols.has('uid')) {
+          return
+        }
+        const byBotNumStmt = db.prepare(
+          'SELECT uid, chat_id, title, created_at, updated_at, closed_at FROM items WHERE owner_bot_id = ? AND number = ?'
+        )
+        const byChatStmt = db.prepare(
+          'SELECT uid, title, created_at, updated_at, closed_at FROM items WHERE chat_id = ?'
+        )
+        const linksStmt = db.prepare(
+          "SELECT ref FROM item_links WHERE item_uid = ? AND kind = 'dispatch'"
+        )
+
+        for (const node of chain) {
+          if (node.roleKind !== 'bot') {
+            continue
+          }
+          let uid: string | null = null
+          let chatId = stripSessionPrefix(node.chatId)
+          let createdAt: number | null = null
+          let updatedAt: number | null = null
+          let closedAt: number | null = null
+
+          if (node.botId && typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)) {
+            const row = byBotNumStmt.get(node.botId, node.itemNumber)
+            if (row) {
+              uid = typeof row.uid === 'string' ? row.uid : null
+              chatId = chatId ?? stripSessionPrefix(row.chat_id as string | undefined)
+              createdAt = parseIsoOrEpochMs(row.created_at)
+              updatedAt = parseIsoOrEpochMs(row.updated_at)
+              closedAt = parseIsoOrEpochMs(row.closed_at)
+            }
+          }
+
+          let isSharedHomeByDb = false
+          if (chatId) {
+            const chatRows = byChatStmt.all(chatId)
+            const distinctKeys = new Set<string>()
+            for (const cr of chatRows) {
+              const titleStr = typeof cr.title === 'string' ? cr.title : ''
+              const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
+              distinctKeys.add(m ? m[1] : `uid:${String(cr.uid ?? '')}`)
+              if (!uid && typeof cr.uid === 'string') {
+                uid = cr.uid
+                createdAt = parseIsoOrEpochMs(cr.created_at)
+                updatedAt = parseIsoOrEpochMs(cr.updated_at)
+                closedAt = parseIsoOrEpochMs(cr.closed_at)
+              }
+            }
+            if (distinctKeys.size > 1) {
+              isSharedHomeByDb = true
+            }
+          }
+
+          if (uid) {
+            itemUidsToQuery.add(uid)
+            const links = linksStmt.all(uid)
+            for (const l of links) {
+              addDispatchRef(l.ref as string | undefined, node.displayName)
+            }
+          }
+
+          botRowsFromDb.set(node.nodeId, {
+            uid: uid ?? '',
+            chatId,
+            createdAt,
+            updatedAt,
+            closedAt,
+            isSharedHomeByDb
+          })
+        }
+      })
+    }
+
+    for (let i = 0; i < chain.length; i++) {
+      const node = chain[i]
+      if (node.roleKind !== 'bot') {
+        continue
+      }
+      collectPods(node.workerPods, node.displayName)
+      const dbInfo = botRowsFromDb.get(node.nodeId)
+      const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
+      if (!chatId) {
+        continue
+      }
+      const isHome = Boolean(
+        target.homeChatIds?.has(chatId) || dbInfo?.isSharedHomeByDb
+      )
+      let window: TimeWindow | null = null
+      if (isHome) {
+        const startRaw = dbInfo?.createdAt ?? node.handedOffAt
+        if (startRaw !== null && startRaw !== undefined) {
+          const nextHopTime = i + 1 < chain.length ? chain[i + 1].handedOffAt : null
+          const isActiveNode =
+            node.visualState === 'working' ||
+            node.visualState === 'waiting_owner' ||
+            node.visualState === 'waiting'
+          const endRaw =
+            dbInfo?.closedAt ?? (isActiveNode ? nowMs : nextHopTime ?? dbInfo?.updatedAt ?? nowMs)
+          window = {
+            startMs: startRaw - HOME_WINDOW_PRE_PAD_MS,
+            endMs: Math.max(startRaw, endRaw)
+          }
+        }
+      }
+      addCandidate(chatId, node.displayName, isHome, window)
+    }
+
+    if (orchDbExists && dispatchRefsToQuery.length > 0) {
+      withReadOnlySqlite(orchDbPath, (db) => {
+        const cols = getTableColumns(db, 'dispatch_contexts')
+        if (!cols.has('id') || !cols.has('assignee_orca_session_id')) {
+          return
+        }
+        const byIdStmt = db.prepare(
+          'SELECT id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id FROM dispatch_contexts WHERE id = ?'
+        )
+        const followUpsStmt = cols.has('follow_up_of_dispatch_id')
+          ? db.prepare(
+              'SELECT id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id FROM dispatch_contexts WHERE follow_up_of_dispatch_id = ?'
+            )
+          : null
+
+        const visitedDispatches = new Set<string>()
+        const queue: Array<{ dispatchId: string; ownerLabel: string }> = [...dispatchRefsToQuery]
+        while (queue.length > 0) {
+          const { dispatchId, ownerLabel } = queue.shift()!
+          if (visitedDispatches.has(dispatchId)) {
+            continue
+          }
+          visitedDispatches.add(dispatchId)
+          const row = byIdStmt.get(dispatchId)
+          if (row) {
+            const sessId = stripSessionPrefix(row.assignee_orca_session_id as string | undefined)
+            const startMs = parseIsoOrEpochMs(row.dispatched_at ?? row.created_at)
+            const endMs = parseIsoOrEpochMs(row.completed_at) ?? nowMs
+            const win =
+              startMs !== null ? { startMs: startMs - HOME_WINDOW_PRE_PAD_MS, endMs: Math.max(startMs, endMs) } : null
+            if (sessId) {
+              const isHome = Boolean(target.homeChatIds?.has(sessId))
+              addCandidate(sessId, ownerLabel, isHome, isHome ? win : null)
+            }
+            if (typeof row.follow_up_of_dispatch_id === 'string' && row.follow_up_of_dispatch_id.trim()) {
+              queue.push({ dispatchId: row.follow_up_of_dispatch_id.trim(), ownerLabel })
+            }
+          }
+          if (followUpsStmt) {
+            const children = followUpsStmt.all(dispatchId)
+            for (const ch of children) {
+              if (typeof ch.id === 'string' && ch.id.trim()) {
+                queue.push({ dispatchId: ch.id.trim(), ownerLabel })
+              }
+            }
+          }
+        }
+      })
+    }
+
+    const candidates: SessionCandidate[] = Array.from(bySessionId.values()).map((c) => ({
+      sessionId: c.sessionId,
+      nodeLabel: c.nodeLabel,
+      isHomeChat: !c.hasNonHomeRef,
+      timeWindows: c.timeWindows
+    }))
+
+    return {
+      candidates,
+      worktreeSelectors: Array.from(worktreeSelectorSet),
+      localPaths: Array.from(localPathSet)
+    }
+  }
+
+  const readSessionRecordMetas = async (
+    sessionIds: readonly string[]
+  ): Promise<Map<string, SessionRecordMeta>> => {
+    const map = new Map<string, SessionRecordMeta>()
+    if (sessionIds.length === 0 || !(await fileStatOrNull(sessDbPath))) {
+      return map
+    }
+    withReadOnlySqlite(sessDbPath, (db) => {
+      const cols = getTableColumns(db, 'agent_session_records')
+      if (!cols.has('session_id') || !cols.has('record_json')) {
+        return
+      }
+      const selectSql = cols.has('adopted_native_id')
+        ? 'SELECT session_id, record_json, adopted_native_id FROM agent_session_records WHERE session_id = ?'
+        : 'SELECT session_id, record_json FROM agent_session_records WHERE session_id = ?'
+      const stmt = db.prepare(selectSql)
+
+      for (const sid of sessionIds) {
+        const row = stmt.get(sid) ?? stmt.get(`orca_session_id:${sid}`)
+        if (!row || typeof row.record_json !== 'string') {
+          continue
+        }
+        let rec: Record<string, unknown>
+        try {
+          rec = JSON.parse(row.record_json) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        const provider =
+          typeof rec.provider === 'string' && rec.provider.trim()
+            ? rec.provider.trim().toLowerCase()
+            : 'unknown'
+        const accountHome =
+          typeof rec.accountHome === 'string' && rec.accountHome.trim()
+            ? rec.accountHome.trim()
+            : null
+
+        let adoptedNativeId =
+          typeof row.adopted_native_id === 'string' && row.adopted_native_id.trim()
+            ? row.adopted_native_id.trim()
+            : typeof rec.adoptedNativeId === 'string' && rec.adoptedNativeId.trim()
+              ? rec.adoptedNativeId.trim()
+              : null
+
+        if (!adoptedNativeId && Array.isArray(rec.providerHandleChain)) {
+          for (let i = rec.providerHandleChain.length - 1; i >= 0; i--) {
+            const link = rec.providerHandleChain[i] as { handle?: Record<string, unknown> } | null
+            const h = link?.handle
+            if (h && typeof h === 'object') {
+              const candidateId = h.nativeId ?? h.sessionId ?? h.threadId
+              if (typeof candidateId === 'string' && candidateId.trim()) {
+                adoptedNativeId = candidateId.trim()
+                break
+              }
+            }
+          }
+        }
+
+        const resumeCursor =
+          rec.resumeCursor && typeof rec.resumeCursor === 'object'
+            ? (rec.resumeCursor as Record<string, unknown>)
+            : null
+        const options =
+          rec.options && typeof rec.options === 'object'
+            ? (rec.options as Record<string, unknown>)
+            : null
+        const lastTurn =
+          rec.lastTurn && typeof rec.lastTurn === 'object'
+            ? (rec.lastTurn as Record<string, unknown>)
+            : null
+        const location =
+          rec.location && typeof rec.location === 'object'
+            ? (rec.location as Record<string, unknown>)
+            : null
+
+        const rawWsId =
+          typeof location?.workspaceId === 'string' && location.workspaceId.trim()
+            ? location.workspaceId.trim()
+            : null
+        const rawLaunchDir =
+          typeof rec.launchDirectory === 'string' && rec.launchDirectory.trim()
+            ? rec.launchDirectory.trim()
+            : null
+
+        let localWorkspacePath: string | null = rawLaunchDir
+        if (!localWorkspacePath && rawWsId && rawWsId.includes('::')) {
+          const idx = rawWsId.indexOf('::')
+          const after = rawWsId.slice(idx + 2).trim()
+          if (after) {
+            localWorkspacePath = after
+          }
+        }
+
+        map.set(sid, {
+          sessionId: sid,
+          provider,
+          accountHome,
+          adoptedNativeId,
+          optionsModel:
+            typeof options?.model === 'string' && options.model.trim()
+              ? options.model.trim()
+              : null,
+          resumeCursorModel:
+            typeof resumeCursor?.model === 'string' && resumeCursor.model.trim()
+              ? resumeCursor.model.trim()
+              : null,
+          effort:
+            typeof options?.effort === 'string' && options.effort.trim()
+              ? options.effort.trim()
+              : null,
+          isSettled: lastTurn?.state === 'settled',
+          workspaceSelector: rawWsId ?? (localWorkspacePath ? `path:${localWorkspacePath}` : null),
+          localWorkspacePath
+        })
+      }
+    })
+    return map
+  }
+
+  const readJournalTurnFallback = async (sessionId: string): Promise<TokenStep[]> => {
+    if (!(await fileStatOrNull(sessDbPath))) {
+      return []
+    }
+    const steps: TokenStep[] = []
+    withReadOnlySqlite(sessDbPath, (db) => {
+      const cols = getTableColumns(db, 'journal_items')
+      const jsonCol = cols.has('payload_json')
+        ? 'payload_json'
+        : cols.has('body_json')
+          ? 'body_json'
+          : null
+      if (!jsonCol) {
+        return
+      }
+      const hasCompletedAt = cols.has('turn_completed_at')
+      const sql = `SELECT ${jsonCol} AS jdoc${hasCompletedAt ? ', turn_completed_at' : ''} FROM journal_items WHERE (session_id = ? OR session_id = ?) AND kind = 'turn' ORDER BY ordinal ASC`
+      const rows = db.prepare(sql).all(sessionId, `orca_session_id:${sessionId}`)
+      for (const row of rows) {
+        if (typeof row.jdoc !== 'string') {
+          continue
+        }
+        let parsed: Record<string, unknown>
+        try {
+          parsed = JSON.parse(row.jdoc) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        const body =
+          parsed.body && typeof parsed.body === 'object'
+            ? (parsed.body as Record<string, unknown>)
+            : parsed
+        const ctxUsage =
+          body.contextUsage && typeof body.contextUsage === 'object'
+            ? (body.contextUsage as Record<string, unknown>)
+            : null
+        const used =
+          ctxUsage?.used && typeof ctxUsage.used === 'object'
+            ? (ctxUsage.used as Record<string, unknown>)
+            : null
+        const usage =
+          used?.usage && typeof used.usage === 'object'
+            ? (used.usage as Record<string, unknown>)
+            : null
+        if (!usage) {
+          continue
+        }
+
+        const uncachedInputTokens = toPositiveInt(usage.inputTokens)
+        const cacheReadInputTokens = toPositiveInt(usage.cacheReadInputTokens)
+        const cacheWriteInputTokens = toPositiveInt(usage.cacheCreationInputTokens)
+        const totalOutputTokens = toPositiveInt(usage.outputTokens)
+        const totalInputTokens =
+          uncachedInputTokens + cacheReadInputTokens + cacheWriteInputTokens
+        if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
+          continue
+        }
+
+        const tsMs =
+          parseTimestampMs(body.completedAt) ??
+          parseTimestampMs(body.startedAt) ??
+          parseTimestampMs(parsed.observedAt) ??
+          parseTimestampMs(used?.capturedAt) ??
+          parseTimestampMs(row.turn_completed_at)
+
+        steps.push({
+          timestampMs: tsMs,
+          uncachedInputTokens,
+          cacheWriteInputTokens,
+          cacheReadInputTokens,
+          totalOutputTokens,
+          thinkingTokens: null,
+          visibleOutputTokens: null,
+          totalInputTokens,
+          logModel: null,
+          isEstimated: true
+        })
+      }
+    })
+    return steps
+  }
+
+  const parseSessionBill = async (
+    candidate: SessionCandidate,
+    meta: SessionRecordMeta | null
+  ): Promise<SessionParseResult> => {
+    const provider = meta?.provider ?? 'unknown'
+    const nativeId = meta?.adoptedNativeId ?? candidate.sessionId
+
+    if (provider === 'antigravity') {
+      const dbPath = await findAgyConversationDb(nativeId, meta?.accountHome ?? null)
+      if (dbPath) {
+        const st = await fileStatOrNull(dbPath)
+        if (st) {
+          metrics.billReads++
+          const fp = `${dbPath}|${st.mtimeMs}|${st.size}`
+          let selfCheckOk = true
+          const steps: TokenStep[] = []
+          const readOk = withReadOnlySqlite(dbPath, (db) => {
+            const rows = db
+              .prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC')
+              .all()
+            for (const r of rows) {
+              const rawBlob = r.metadata
+              if (!(rawBlob instanceof Uint8Array)) {
+                continue
+              }
+              const parsed = parseAntigravityMetadataBlob(rawBlob)
+              if (!parsed) {
+                continue
+              }
+              if (
+                parsed.totalOutputTokens > 0 &&
+                (parsed.thinkingTokens ?? 0) + (parsed.visibleOutputTokens ?? 0) !==
+                  parsed.totalOutputTokens
+              ) {
+                selfCheckOk = false
+                break
+              }
+              steps.push(parsed)
+            }
+            return true
+          })
+
+          if (readOk && selfCheckOk && steps.length > 0) {
+            return {
+              quality: 'exact',
+              billFilePath: dbPath,
+              fingerprint: fp,
+              sourceHint: null,
+              steps,
+              logModel: null
+            }
+          }
+          // Self-check failed or corrupt protobuf -> fallback to journal_items contextUsage
+          const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
+          if (fallbackSteps.length > 0) {
+            return {
+              quality: 'estimated',
+              billFilePath: null,
+              fingerprint: null,
+              sourceHint: 'steps.metadata 自校验未通过，已降级为 contextUsage 估算值',
+              steps: fallbackSteps,
+              logModel: null
+            }
+          }
+          return {
+            quality: 'unavailable',
+            billFilePath: null,
+            fingerprint: null,
+            sourceHint: '无可用账单记录',
+            steps: [],
+            logModel: null
+          }
+        }
+      }
+
+      // Antigravity db missing -> fallback to journal_items contextUsage
+      const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
+      if (fallbackSteps.length > 0) {
+        return {
+          quality: 'estimated',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: '底层会话库缺失，已降级为 contextUsage 估算值',
+          steps: fallbackSteps,
+          logModel: null
+        }
+      }
+      return {
+        quality: 'unavailable',
+        billFilePath: null,
+        fingerprint: null,
+        sourceHint: '底层会话账单缺失',
+        steps: [],
+        logModel: null
+      }
+    }
+
+    if (provider === 'claude') {
+      const jsonlPath = await findClaudeFile(nativeId)
+      if (!jsonlPath) {
+        const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
+        if (fallbackSteps.length > 0) {
+          return {
+            quality: 'estimated',
+            billFilePath: null,
+            fingerprint: null,
+            sourceHint: 'Claude JSONL 日志缺失，已降级为 contextUsage 估算值',
+            steps: fallbackSteps,
+            logModel: null
+          }
+        }
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Claude JSONL 日志缺失',
+          steps: [],
+          logModel: null
+        }
+      }
+      const st = await fileStatOrNull(jsonlPath)
+      if (!st) {
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Claude JSONL 不可读',
+          steps: [],
+          logModel: null
+        }
+      }
+      metrics.billReads++
+      const text = await fs.readFile(jsonlPath, 'utf8')
+      const { steps, logModel } = parseClaudeJsonlContent(text)
+      if (steps.length === 0) {
+        return {
+          quality: 'unavailable',
+          billFilePath: jsonlPath,
+          fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+          sourceHint: 'Claude JSONL 无有效 usage 事件',
+          steps: [],
+          logModel
+        }
+      }
+      return {
+        quality: 'exact',
+        billFilePath: jsonlPath,
+        fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+        sourceHint: null,
+        steps,
+        logModel
+      }
+    }
+
+    if (provider === 'codex') {
+      const jsonlPath = await findCodexFile(nativeId)
+      if (!jsonlPath) {
+        const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
+        if (fallbackSteps.length > 0) {
+          return {
+            quality: 'estimated',
+            billFilePath: null,
+            fingerprint: null,
+            sourceHint: 'Codex JSONL 日志缺失，已降级为 contextUsage 估算值',
+            steps: fallbackSteps,
+            logModel: null
+          }
+        }
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Codex JSONL 日志缺失',
+          steps: [],
+          logModel: null
+        }
+      }
+      const st = await fileStatOrNull(jsonlPath)
+      if (!st) {
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Codex JSONL 不可读',
+          steps: [],
+          logModel: null
+        }
+      }
+      metrics.billReads++
+      const text = await fs.readFile(jsonlPath, 'utf8')
+      const { steps, logModel } = parseCodexJsonlContent(text)
+      if (steps.length === 0) {
+        return {
+          quality: 'unavailable',
+          billFilePath: jsonlPath,
+          fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+          sourceHint: 'Codex JSONL 无 token_count 事件',
+          steps: [],
+          logModel
+        }
+      }
+      return {
+        quality: 'exact',
+        billFilePath: jsonlPath,
+        fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+        sourceHint: null,
+        steps,
+        logModel
+      }
+    }
+
+    // Unknown provider: best-effort contextUsage fallback
+    const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
+    if (fallbackSteps.length > 0) {
+      return {
+        quality: 'estimated',
+        billFilePath: null,
+        fingerprint: null,
+        sourceHint: '已回退 contextUsage 估算值',
+        steps: fallbackSteps,
+        logModel: null
+      }
+    }
+    return {
+      quality: 'unavailable',
+      billFilePath: null,
+      fingerprint: null,
+      sourceHint: '暂无账单日志',
+      steps: [],
+      logModel: null
+    }
+  }
+
+  const locateBillFileForFingerprint = async (
+    candidate: SessionCandidate,
+    meta: SessionRecordMeta | null,
+    cachedBillFilePath?: string
+  ): Promise<{ path: string; stat: fs.FileStats } | null> => {
+    if (cachedBillFilePath) {
+      const st = await fileStatOrNull(cachedBillFilePath)
+      if (st) {
+        return { path: cachedBillFilePath, stat: st }
+      }
+    }
+    if (!meta) {
+      return null
+    }
+    const nativeId = meta.adoptedNativeId ?? candidate.sessionId
+    let p: string | null = null
+    if (meta.provider === 'antigravity') {
+      p = await findAgyConversationDb(nativeId, meta.accountHome)
+    } else if (meta.provider === 'claude') {
+      p = await findClaudeFile(nativeId)
+    } else if (meta.provider === 'codex') {
+      p = await findCodexFile(nativeId)
+    }
+    if (!p) {
+      return null
+    }
+    const st = await fileStatOrNull(p)
+    return st ? { path: p, stat: st } : null
+  }
+
+  const evaluateSession = async (
+    candidate: SessionCandidate,
+    meta: SessionRecordMeta | null,
+    persistedCache: Record<string, TokenSummaryCacheEntry>,
+    options: { allowCache: boolean; includeSteps: boolean; isPipelineCompleted: boolean }
+  ): Promise<{ evaluation: SessionEvaluation; cacheUpdatedEntry?: TokenSummaryCacheEntry }> => {
+    const winSig = candidate.isHomeChat ? buildHomeWindowSignature(candidate.timeWindows) : ''
+    const cacheKey = candidate.isHomeChat ? `${candidate.sessionId}#${winSig}` : candidate.sessionId
+    const nowMs = now()
+
+    if (options.allowCache && !options.includeSteps) {
+      const existingCached = persistedCache[cacheKey] ?? activeMemoryCache.get(cacheKey)
+      if (existingCached && existingCached.billFilePath) {
+        const located = await locateBillFileForFingerprint(
+          candidate,
+          meta,
+          existingCached.billFilePath
+        )
+        if (
+          located &&
+          `${located.path}|${located.stat.mtimeMs}|${located.stat.size}` ===
+            existingCached.fingerprint
+        ) {
+          metrics.cacheHits++
+          const touched: TokenSummaryCacheEntry = {
+            ...existingCached,
+            lastAccessedAt: nowMs
+          }
+          const providerLabel = formatProviderDisplayName(touched.provider, touched.quality)
+          return {
+            evaluation: {
+              candidate,
+              meta,
+              summary: touched,
+              steps: [],
+              providerLabel,
+              tierHint: computeTierHint(
+                touched.tier,
+                touched.llmCalls,
+                touched.totalOutputTokens,
+                touched.thinkingTokens !== null && touched.totalOutputTokens > 0
+                  ? Math.round((touched.thinkingTokens / touched.totalOutputTokens) * 100)
+                  : null
+              )
+            },
+            cacheUpdatedEntry:
+              meta?.isSettled || options.isPipelineCompleted ? touched : undefined
+          }
+        }
+      }
+    }
+
+    const rawParsed = await parseSessionBill(candidate, meta)
+    let quality = rawParsed.quality
+    let sourceHint = rawParsed.sourceHint
+    let steps = rawParsed.steps
+
+    if (candidate.isHomeChat && steps.length > 0) {
+      const sliced = filterStepsByTimeWindows(steps, candidate.timeWindows)
+      if (sliced.missingTimestamp) {
+        quality = 'unavailable'
+        sourceHint = '复用 Home 会话步骤缺少时间戳，为防串台已降级隐藏'
+        steps = []
+      } else {
+        steps = sliced.steps
+        if (steps.length === 0) {
+          quality = 'unavailable'
+          sourceHint = '该 Home 时间窗内无匹配的模型调用步骤'
+        }
+      }
+    }
+
+    const model = resolveModelName(meta, rawParsed.logModel)
+    const tier = classifyModelTier(model, meta?.effort)
+    const provider = meta?.provider ?? 'unknown'
+
+    let totalInputTokens = 0
+    let totalOutputTokens = 0
+    let totalCacheReadTokens = 0
+    let thinkingSum = 0
+    let anyNullThinking = false
+    let peakContextTokens = 0
+    let over200kCalls = 0
+
+    for (const s of steps) {
+      totalInputTokens += s.totalInputTokens
+      totalOutputTokens += s.totalOutputTokens
+      totalCacheReadTokens += s.cacheReadInputTokens
+      if (s.thinkingTokens === null) {
+        anyNullThinking = true
+      } else {
+        thinkingSum += s.thinkingTokens
+      }
+      if (s.totalInputTokens > peakContextTokens) {
+        peakContextTokens = s.totalInputTokens
+      }
+      if (s.totalInputTokens > OVER_200K_THRESHOLD) {
+        over200kCalls++
+      }
+    }
+
+    const thinkingTokens =
+      steps.length === 0 || quality === 'estimated' || anyNullThinking ? null : thinkingSum
+    const { spikeCount, maxSpikeDelta } = computeStepSpikesMeta(steps)
+
+    const summary: TokenSummaryCacheEntry = {
+      cacheKey,
+      fingerprint: rawParsed.fingerprint ?? '',
+      billFilePath: rawParsed.billFilePath ?? '',
+      provider,
+      model,
+      tier,
+      quality,
+      sourceHint,
+      llmCalls: steps.length,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCacheReadTokens,
+      thinkingTokens,
+      peakContextTokens,
+      over200kCalls,
+      spikeCount,
+      maxSpikeDelta,
+      hasContinuousCalls: steps.length >= 3,
+      lastAccessedAt: nowMs
+    }
+
+    if (summary.billFilePath && summary.fingerprint) {
+      activeMemoryCache.set(cacheKey, summary)
+    }
+
+    const thinkingRatioPct =
+      thinkingTokens !== null && totalOutputTokens > 0
+        ? Math.round((thinkingTokens / totalOutputTokens) * 100)
+        : null
+
+    return {
+      evaluation: {
+        candidate,
+        meta,
+        summary,
+        steps,
+        providerLabel: formatProviderDisplayName(provider, quality),
+        tierHint: computeTierHint(tier, steps.length, totalOutputTokens, thinkingRatioPct)
+      },
+      cacheUpdatedEntry:
+        (meta?.isSettled || options.isPipelineCompleted) &&
+        summary.billFilePath &&
+        summary.fingerprint
+          ? summary
+          : undefined
+    }
+  }
+
+  const queryJournalToolCallSpikes = async (
+    evaluations: readonly SessionEvaluation[]
+  ): Promise<TokenContextSpike[]> => {
+    if (evaluations.length === 0 || !(await fileStatOrNull(sessDbPath))) {
+      return []
+    }
+    metrics.journalToolCallQueries++
+    const spikes: TokenContextSpike[] = []
+
+    withReadOnlySqlite(sessDbPath, (db) => {
+      const cols = getTableColumns(db, 'journal_items')
+      const jsonCol = cols.has('payload_json')
+        ? 'payload_json'
+        : cols.has('body_json')
+          ? 'body_json'
+          : null
+      if (!jsonCol) {
+        return
+      }
+      const hasBlob = cols.has('output_blob')
+      const hasCompletedAt = cols.has('turn_completed_at')
+      const sql = `SELECT ${jsonCol} AS jdoc${hasBlob ? ', length(output_blob) AS blob_len' : ''}${hasCompletedAt ? ', turn_completed_at' : ''} FROM journal_items WHERE (session_id = ? OR session_id = ?) AND kind = 'tool-call' ORDER BY ordinal ASC`
+      const stmt = db.prepare(sql)
+
+      for (const ev of evaluations) {
+        const rows = stmt.all(ev.candidate.sessionId, `orca_session_id:${ev.candidate.sessionId}`)
+        const { stepSpikeDeltas } = computeStepSpikesMeta(ev.steps)
+
+        for (const r of rows) {
+          if (typeof r.jdoc !== 'string') {
+            continue
+          }
+          let parsed: Record<string, unknown>
+          try {
+            parsed = JSON.parse(r.jdoc) as Record<string, unknown>
+          } catch {
+            continue
+          }
+          const body =
+            parsed.body && typeof parsed.body === 'object'
+              ? (parsed.body as Record<string, unknown>)
+              : parsed
+          const tsMs =
+            parseTimestampMs(parsed.observedAt) ??
+            parseTimestampMs(body.observedAt) ??
+            parseTimestampMs(r.turn_completed_at)
+
+          if (ev.candidate.isHomeChat) {
+            if (
+              tsMs === null ||
+              !ev.candidate.timeWindows.some((w) => tsMs >= w.startMs && tsMs <= w.endMs)
+            ) {
+              continue
+            }
+          }
+
+          const toolName =
+            typeof body.name === 'string' && body.name.trim()
+              ? body.name.trim()
+              : typeof body.toolName === 'string' && body.toolName.trim()
+                ? body.toolName.trim()
+                : typeof body.tool === 'string' && body.tool.trim()
+                  ? body.tool.trim()
+                  : 'tool_call'
+
+          const blobBytes = typeof r.blob_len === 'number' && Number.isFinite(r.blob_len) ? r.blob_len : 0
+          let bodyOutputChars = 0
+          if (typeof body.output === 'string') {
+            bodyOutputChars = body.output.length
+          } else if (body.output && typeof body.output === 'object') {
+            try {
+              bodyOutputChars = JSON.stringify(body.output).length
+            } catch {
+              bodyOutputChars = 0
+            }
+          } else if (typeof body.result === 'string') {
+            bodyOutputChars = body.result.length
+          }
+
+          const explicitTokens = toPositiveInt(body.tokens ?? body.outputTokens)
+          const approxFromBytes = Math.round(Math.max(blobBytes, bodyOutputChars) / 4)
+          let estimatedTokens = Math.max(explicitTokens, approxFromBytes)
+
+          // Correlate with nearby step spike if raw payload length is small (e.g. truncated inline)
+          if (estimatedTokens < SPIKE_THRESHOLD_TOKENS && tsMs !== null) {
+            const matchedStep = stepSpikeDeltas.find(
+              (sd) => sd.timestampMs !== null && Math.abs(sd.timestampMs - tsMs) <= 15_000
+            )
+            if (matchedStep && (blobBytes >= 2000 || bodyOutputChars >= 2000)) {
+              estimatedTokens = Math.max(estimatedTokens, matchedStep.delta)
+            }
+          }
+
+          if (estimatedTokens < SPIKE_THRESHOLD_TOKENS) {
+            continue
+          }
+
+          const argsSummary = sanitizeToolArgsForPrompt(
+            body.input ?? body.args ?? body.arguments ?? '',
+            homedir
+          )
+
+          spikes.push({
+            nodeLabel: ev.candidate.nodeLabel,
+            toolName,
+            argsSummary: argsSummary || '(无入参摘要)',
+            deltaTokens: estimatedTokens,
+            stepTokens: estimatedTokens,
+            timestampMs: tsMs
+          })
+        }
+      }
+    })
+
+    spikes.sort((a, b) => b.deltaTokens - a.deltaTokens)
+    return spikes.slice(0, 5)
+  }
+
+  return {
+    getMetrics(): TokenDiagnosticsMetrics {
+      return { ...metrics }
+    },
+
+    async resolveLaunchContext(target: TokenPipelineTarget): Promise<{
+      worktreeSelector: string | null
+      primaryProvider: string | null
+    }> {
+      const { candidates, worktreeSelectors } = await resolveSessionsForTarget(target)
+      const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
+
+      let primaryProvider: string | null = null
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const m = metas.get(candidates[i].sessionId)
+        if (m && m.provider && m.provider !== 'unknown') {
+          primaryProvider = m.provider
+          break
+        }
+      }
+
+      // Check candidate local paths from session metas first, then worktreeSelectors
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const m = metas.get(candidates[i].sessionId)
+        if (m?.localWorkspacePath) {
+          try {
+            const st = await fs.stat(m.localWorkspacePath)
+            if (st.isDirectory()) {
+              return {
+                worktreeSelector: m.workspaceSelector ?? `path:${m.localWorkspacePath}`,
+                primaryProvider
+              }
+            }
+          } catch {
+            // cleaned up workspace; ignore and fall through
+          }
+        }
+      }
+
+      for (const sel of worktreeSelectors) {
+        const pathCandidate = sel.includes('::')
+          ? sel.slice(sel.indexOf('::') + 2)
+          : sel.startsWith('path:')
+            ? sel.slice(5)
+            : null
+        if (pathCandidate) {
+          try {
+            const st = await fs.stat(pathCandidate)
+            if (st.isDirectory()) {
+              return { worktreeSelector: sel, primaryProvider }
+            }
+          } catch {
+            // cleaned up
+          }
+        }
+      }
+
+      return { worktreeSelector: null, primaryProvider }
+    },
+
+    async collectPipelineBadges(
+      targets: readonly TokenPipelineTarget[],
+      persistedCache: Record<string, TokenSummaryCacheEntry>,
+      signal?: AbortSignal
+    ): Promise<{
+      badgesByPipelineKey: Map<string, PipelineTokenBadgeSummary>
+      nextPersistedCache: Record<string, TokenSummaryCacheEntry>
+      cacheChanged: boolean
+    }> {
+      const startTime = now()
+      const badgesByPipelineKey = new Map<string, PipelineTokenBadgeSummary>()
+      const nextPersistedCache: Record<string, TokenSummaryCacheEntry> = { ...persistedCache }
+      let cacheChanged = false
+
+      for (const target of targets) {
+        if (signal?.aborted || now() - startTime > softBudgetMs) {
+          break
+        }
+        try {
+          const { candidates } = await resolveSessionsForTarget(target)
+          if (candidates.length === 0) {
+            badgesByPipelineKey.set(
+              target.pipelineKey,
+              aggregateBadgeFromSummaries(target.pipelineKey, [])
+            )
+            continue
+          }
+          const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
+          const summaries: TokenSummaryCacheEntry[] = []
+
+          for (const candidate of candidates) {
+            if (signal?.aborted || now() - startTime > softBudgetMs) {
+              break
+            }
+            const meta = metas.get(candidate.sessionId) ?? null
+            const { evaluation, cacheUpdatedEntry } = await evaluateSession(
+              candidate,
+              meta,
+              nextPersistedCache,
+              {
+                allowCache: true,
+                includeSteps: false,
+                isPipelineCompleted: target.isCompleted
+              }
+            )
+            summaries.push(evaluation.summary)
+            if (cacheUpdatedEntry) {
+              const prev = nextPersistedCache[cacheUpdatedEntry.cacheKey]
+              if (
+                !prev ||
+                prev.fingerprint !== cacheUpdatedEntry.fingerprint ||
+                prev.llmCalls !== cacheUpdatedEntry.llmCalls
+              ) {
+                cacheChanged = true
+              }
+              nextPersistedCache[cacheUpdatedEntry.cacheKey] = cacheUpdatedEntry
+            }
+          }
+
+          if (summaries.length > 0) {
+            badgesByPipelineKey.set(
+              target.pipelineKey,
+              aggregateBadgeFromSummaries(target.pipelineKey, summaries)
+            )
+          }
+        } catch {
+          // Graceful non-blocking degradation per pipeline
+        }
+      }
+
+      const capped = capTokenCache(nextPersistedCache)
+      if (Object.keys(capped).length !== Object.keys(nextPersistedCache).length) {
+        cacheChanged = true
+      }
+
+      return {
+        badgesByPipelineKey,
+        nextPersistedCache: capped,
+        cacheChanged
+      }
+    },
+
+    async diagnosePipeline(target: TokenPipelineTarget): Promise<PipelineTokenDiagnosisDetail> {
+      const { candidates } = await resolveSessionsForTarget(target)
+      const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
+      const evaluations: SessionEvaluation[] = []
+
+      for (const candidate of candidates) {
+        const meta = metas.get(candidate.sessionId) ?? null
+        const { evaluation } = await evaluateSession(candidate, meta, {}, {
+          allowCache: false,
+          includeSteps: true,
+          isPipelineCompleted: target.isCompleted
+        })
+        evaluations.push(evaluation)
+      }
+
+      const badge = aggregateBadgeFromSummaries(
+        target.pipelineKey,
+        evaluations.map((e) => e.summary)
+      )
+
+      const sourcesSet = new Set<string>()
+      const degradedNodes: string[] = []
+      const callsByNode = new Map<string, number>()
+      const cacheBreakpoints: TokenCacheBreakpoint[] = []
+      const nodeModels: TokenNodeModelSummary[] = []
+      let cacheHitCount = 0
+
+      for (const ev of evaluations) {
+        if (ev.summary.quality !== 'unavailable') {
+          sourcesSet.add(ev.providerLabel)
+        }
+        if (ev.summary.quality === 'estimated' || ev.summary.quality === 'unavailable') {
+          degradedNodes.push(
+            `${ev.candidate.nodeLabel}: ${ev.summary.sourceHint ?? '暂无可用账单'}`
+          )
+        }
+        if (ev.summary.billFilePath) {
+          const hit = activeMemoryCache.get(ev.summary.cacheKey)
+          if (hit && hit.fingerprint === ev.summary.fingerprint) {
+            cacheHitCount++
+          }
+        }
+        callsByNode.set(
+          ev.candidate.nodeLabel,
+          (callsByNode.get(ev.candidate.nodeLabel) ?? 0) + ev.summary.llmCalls
+        )
+        cacheBreakpoints.push(
+          ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel)
+        )
+
+        const thinkingRatioPct =
+          ev.summary.thinkingTokens !== null && ev.summary.totalOutputTokens > 0
+            ? Math.round((ev.summary.thinkingTokens / ev.summary.totalOutputTokens) * 100)
+            : null
+
+        nodeModels.push({
+          nodeLabel: ev.candidate.nodeLabel,
+          provider: ev.summary.provider,
+          model: ev.summary.model,
+          tier: ev.summary.tier,
+          llmCalls: ev.summary.llmCalls,
+          totalInputTokens: ev.summary.totalInputTokens,
+          totalOutputTokens: ev.summary.totalOutputTokens,
+          thinkingTokens: ev.summary.thinkingTokens,
+          thinkingRatioPct,
+          quality: ev.summary.quality,
+          sourceHint: ev.summary.sourceHint,
+          tierHint: ev.tierHint
+        })
+      }
+
+      const spikes = await queryJournalToolCallSpikes(evaluations)
+      const nodeCallsBreakdown = Array.from(callsByNode.entries())
+        .map(([nodeLabel, llmCalls]) => ({ nodeLabel, llmCalls }))
+        .sort((a, b) => b.llmCalls - a.llmCalls)
+
+      const detailWithoutPrompt = {
+        pipelineKey: target.pipelineKey,
+        taskKey: target.taskKey,
+        title: target.title,
+        badge,
+        sources: Array.from(sourcesSet),
+        cacheHitCount,
+        totalSessionsCount: evaluations.length,
+        degradedNodes,
+        nodeCallsBreakdown,
+        cacheBreakpoints,
+        spikes,
+        nodeModels
+      }
+
+      return {
+        ...detailWithoutPrompt,
+        optimizationPrompt: buildOptimizationPrompt(detailWithoutPrompt)
+      }
+    }
+  }
+}
+
+function formatProviderDisplayName(provider: string, quality: TokenBillQuality): string {
+  const base =
+    provider === 'antigravity'
+      ? 'Antigravity'
+      : provider === 'claude'
+        ? 'Claude Code'
+        : provider === 'codex'
+          ? 'Codex'
+          : provider === 'unknown'
+            ? 'Unknown'
+            : provider
+  return quality === 'estimated' ? `${base} (≈估算降级)` : base
+}
+
+export function buildOptimizationPrompt(
+  detail: Omit<PipelineTokenDiagnosisDetail, 'optimizationPrompt'>
+): string {
+  const b = detail.badge
+  const prefix = b.isEstimated ? '≈ ' : ''
+  const tierLabel = (tier: ModelTier): string =>
+    tier === 'heavy'
+      ? '重型'
+      : tier === 'standard'
+        ? '标准'
+        : tier === 'light'
+          ? '轻量'
+          : '未知'
+
+  const bpLines =
+    detail.cacheBreakpoints.length > 0
+      ? detail.cacheBreakpoints
+          .slice(0, 5)
+          .map(
+            (bp) =>
+              `  - ${bp.nodeLabel} (${bp.stepLabel}): 命中率 ${bp.prevHitRatePct}% -> ${bp.currHitRatePct}%, +${formatCompactTokens(bp.coldInputTokens)} 冷输入（${bp.reason}）`
+          )
+          .join('\n')
+      : '  - 无显著缓存断层'
+
+  const spikeLines =
+    detail.spikes.length > 0
+      ? detail.spikes
+          .map(
+            (s) =>
+              `  - ${s.nodeLabel} 调用 [${s.toolName}]: 单步激增 +${formatCompactTokens(s.deltaTokens)} | 入参摘要: ${s.argsSummary}`
+          )
+          .join('\n')
+      : '  - 无 >=10k 单步上下文突刺'
+
+  const modelLines =
+    detail.nodeModels.length > 0
+      ? detail.nodeModels
+          .map(
+            (m) =>
+              `  - ${m.nodeLabel}: ${m.model} [${tierLabel(m.tier)}] | 输出 ${formatCompactTokens(m.totalOutputTokens)} (Thinking ${m.thinkingRatioPct !== null ? `${m.thinkingRatioPct}%` : 'N/A'})`
+          )
+          .join('\n')
+      : '  - 暂无节点模型明细'
+
+  const idLabel = detail.taskKey ? `${detail.taskKey} (${detail.title})` : detail.title
+  const lines = [
+    '# 任务链 Token 健康度冷启动复盘与工作流优化请求',
+    `- 任务标识: ${idLabel}`,
+    `- 数据源覆盖: ${detail.sources.length > 0 ? detail.sources.join(' / ') : '暂无'}（已按 session_id 去重 + Home Chat 时间窗切片）`,
+    `- 整链总输入: ${prefix}${formatCompactTokens(b.totalInputTokens)} tokens | 总输出: ${prefix}${formatCompactTokens(b.totalOutputTokens)} tokens`,
+    '',
+    '## 5 项核心诊断指标实测 vs 健康基线',
+    `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}（理想阈值: 0 次）`,
+    `2. LLM 呼叫次数: ${b.llmCalls} 次（理想阈值: 常规单节点 <20 次）`,
+    `3. Prompt Cache 命中率: ${b.cacheHitRate !== null ? `${prefix}${b.cacheHitRate}%` : 'N/A'}（连续对话理想阈值: >70%）`,
+    bpLines,
+    `4. 单步上下文突刺 (>=10k): ${b.spikeCount} 处（理想阈值: 单步返回 <10k）`,
+    spikeLines,
+    '5. 分节点模型档位 & 输出/思考占比:',
+    modelLines,
+    '',
+    '## 请协助输出的优化方案（不修改运行中会话，给出可审阅的变更建议）',
+    '1. 针对上述 Top 突刺工具与入参，给出具体的分页/行切片/grep 替代写法，并提炼 1~2 条防复发规则写入相关 SKILL.md 或 AGENTS.md；',
+    '2. 针对高呼叫节点与缓存断层，给出并行工具批处理（Batching）或拆棒/子代理上下文隔离建议；',
+    '3. 评估是否存在“重型推理模型处理简单确定性搬运任务”，给出模型档位分层建议。'
+  ]
+
+  const prompt = lines.join('\n')
+  if (prompt.length <= MAX_OPTIMIZATION_PROMPT_CHARS) {
+    return prompt
+  }
+  return `${prompt.slice(0, MAX_OPTIMIZATION_PROMPT_CHARS - 20)}\n...[内容已截断]`
+}

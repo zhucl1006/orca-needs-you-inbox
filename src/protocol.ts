@@ -7,6 +7,8 @@ export const STORAGE_KEY_NOTIFIED = 'inbox.notifiedKeys.v1'
 export const STORAGE_KEY_REPLIED = 'inbox.repliedSnapshots.v1'
 export const STORAGE_KEY_CACHED = 'inbox.cachedSnapshot.v1'
 export const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
+export const STORAGE_KEY_TOKEN_CACHE = 'inbox.tokenSummaryCache.v1'
+export const MAX_TOKEN_CACHE_SESSIONS = 300
 
 export const PENDING_ACK_TTL_MS = 120_000
 export const MAX_NOTIFIED_KEYS = 500
@@ -108,6 +110,75 @@ export type WorkerPod = {
   hostId: string
 }
 
+export type TokenHealthTone = 'healthy' | 'warning' | 'danger' | 'estimated' | 'unavailable'
+export type TokenAlertCode = 'over_200k' | 'high_calls' | 'low_cache' | 'context_spike'
+export type ModelTier = 'light' | 'standard' | 'heavy' | 'unknown'
+export type TokenBillQuality = 'exact' | 'estimated' | 'unavailable'
+
+export type PipelineTokenBadgeSummary = {
+  pipelineKey: string
+  tone: TokenHealthTone
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  peakContextTokens: number
+  over200kCalls: number
+  cacheHitRate: number | null
+  spikeCount: number
+  isEstimated: boolean
+  alerts: TokenAlertCode[]
+}
+
+export type TokenCacheBreakpoint = {
+  nodeLabel: string
+  stepLabel: string
+  prevHitRatePct: number
+  currHitRatePct: number
+  coldInputTokens: number
+  pauseSeconds: number | null
+  reason: string
+}
+
+export type TokenContextSpike = {
+  nodeLabel: string
+  toolName: string
+  argsSummary: string
+  deltaTokens: number
+  stepTokens: number
+  timestampMs: number | null
+}
+
+export type TokenNodeModelSummary = {
+  nodeLabel: string
+  provider: string
+  model: string
+  tier: ModelTier
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  thinkingTokens: number | null
+  thinkingRatioPct: number | null
+  quality: TokenBillQuality
+  sourceHint: string | null
+  tierHint: string | null
+}
+
+export type PipelineTokenDiagnosisDetail = {
+  pipelineKey: string
+  taskKey: string | null
+  title: string
+  badge: PipelineTokenBadgeSummary
+  sources: string[]
+  cacheHitCount: number
+  totalSessionsCount: number
+  degradedNodes: string[]
+  nodeCallsBreakdown: Array<{ nodeLabel: string; llmCalls: number }>
+  cacheBreakpoints: TokenCacheBreakpoint[]
+  spikes: TokenContextSpike[]
+  nodeModels: TokenNodeModelSummary[]
+  optimizationPrompt: string
+}
+
 export type ActivePipelineStatus = 'working' | 'worker_running' | 'in_progress' | 'waiting'
 
 export type ActivePipelineItem = {
@@ -124,6 +195,7 @@ export type ActivePipelineItem = {
   waitingNote: string | null
   externalLinks: InboxExternalLink[]
   updatedAt: number
+  tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
 export type CompletedPipelineStatus = 'done' | 'canceled'
@@ -142,6 +214,7 @@ export type CompletedPipelineItem = {
   externalLinks: InboxExternalLink[]
   completedAt: number
   updatedAt: number
+  tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
 export type InboxItem = {
@@ -160,8 +233,10 @@ export type InboxItem = {
   updatedAt: number
   staleReplyWarning?: string | null
   taskKey?: string | null
+  pipelineKey?: string | null
   relayChain?: RelayNode[]
   workerPods?: WorkerPod[]
+  tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
 export type InboxSnapshot = {
@@ -237,6 +312,29 @@ export type SetPollIntervalResult = {
   snapshot: InboxSnapshot
 }
 
+export type GetTokenDiagnosisInput = {
+  pipelineKey: string
+}
+
+export type CopyDiagnosticPromptInput = {
+  pipelineKey: string
+  text?: string
+}
+
+export type CopyDiagnosticPromptResult = {
+  ok: true
+}
+
+export type LaunchOptimizationChatInput = {
+  pipelineKey: string
+}
+
+export type LaunchOptimizationChatResult = {
+  ok: true
+  agentId: string
+  worktreeSelector: string | null
+}
+
 export type InboxErrorCode =
   | 'conflict'
   | 'invalid_params'
@@ -281,6 +379,15 @@ declare module 'orca' {
     'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
     'inbox.getBotAvatars': { input: GetBotAvatarsInput | undefined; output: GetBotAvatarsResult }
     'inbox.setPollInterval': { input: SetPollIntervalInput; output: SetPollIntervalResult }
+    'inbox.getTokenDiagnosis': { input: GetTokenDiagnosisInput; output: PipelineTokenDiagnosisDetail }
+    'inbox.copyDiagnosticPrompt': {
+      input: CopyDiagnosticPromptInput
+      output: CopyDiagnosticPromptResult
+    }
+    'inbox.launchOptimizationChat': {
+      input: LaunchOptimizationChatInput
+      output: LaunchOptimizationChatResult
+    }
   }
   interface PluginPanelEvents {
     'inbox.updated': InboxSnapshot
