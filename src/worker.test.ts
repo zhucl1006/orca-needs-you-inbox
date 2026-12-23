@@ -42,6 +42,7 @@ import {
 import {
   classifyModelTier,
   createTokenDiagnosticsEngine,
+  normalizeSessionModelField,
   parseAntigravityMetadataBlob,
   parseClaudeJsonlContent,
   parseCodexJsonlContent,
@@ -6082,6 +6083,549 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       } finally {
         await worker.deactivate()
       }
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('BUG-23 AC-01, AC-03 & AC-05: skips first-step and estimated spikes, returns null cacheHitRate for single-turn or zero-cache estimated sessions, parses array options.model, and invalidates v1 fingerprint cache', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const claudeColdId = 'bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb'
+      const claudeColdPath = path.join(env.claudeProjectsDir, 'proj-demo', `${claudeColdId}.jsonl`)
+      await fs.writeFile(
+        claudeColdPath,
+        JSON.stringify({
+          timestamp: '2026-12-23T01:00:00.000Z',
+          message: {
+            id: 'msg-cold-1',
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: 48_000,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+              output_tokens: 600
+            }
+          }
+        }),
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      // 1. Single-turn 46.9k dsh estimated session with array options.model ["deepseek-official", "deepseek-flash"]
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-dsh-single',
+          JSON.stringify({
+            provider: 'dsh',
+            options: { model: ['deepseek-official', 'deepseek-flash'] },
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'sess-dsh-single',
+          'e1',
+          'turn-dsh-1',
+          1,
+          'turn',
+          1_700_000_010_000,
+          JSON.stringify({
+            observedAt: 1_700_000_010_000,
+            body: {
+              kind: 'turn',
+              contextUsage: {
+                used: {
+                  kind: 'estimate',
+                  usage: {
+                    inputTokens: 46_900,
+                    cacheReadInputTokens: 0,
+                    cacheCreationInputTokens: 0,
+                    outputTokens: 850
+                  }
+                }
+              }
+            }
+          })
+        )
+
+      // 2. Multi-turn dsh estimated session with +25k jump and 0 cacheRead -> must still have spikeCount = 0 and cacheHitRate = null
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-dsh-multi',
+          JSON.stringify({
+            provider: 'dsh',
+            options: { model: ['deepseek-official', '  ', 'deepseek-chat'] },
+            lastTurn: { state: 'settled' }
+          })
+        )
+      const insertJournal = sessDb.prepare(
+        'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      for (const [ord, inp] of [
+        [1, 20_000],
+        [2, 45_000],
+        [3, 72_000]
+      ] as const) {
+        insertJournal.run(
+          'sess-dsh-multi',
+          'e1',
+          `turn-dsh-m${ord}`,
+          ord,
+          'turn',
+          1_700_000_010_000 + ord * 1_000,
+          JSON.stringify({
+            observedAt: 1_700_000_010_000 + ord * 1_000,
+            body: {
+              kind: 'turn',
+              contextUsage: {
+                used: {
+                  kind: 'estimate',
+                  usage: {
+                    inputTokens: inp,
+                    cacheReadInputTokens: 0,
+                    cacheCreationInputTokens: 0,
+                    outputTokens: 400
+                  }
+                }
+              }
+            }
+          })
+        )
+      }
+
+      // 3. Single-turn exact cold-start session (48k input >= 40k, array options.model)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-claude-cold',
+          JSON.stringify({
+            provider: 'claude',
+            options: { model: ['anthropic-official', 'claude-haiku-4-5'] },
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: claudeColdId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      // Case A: Single-turn 46.9k dsh estimated session
+      const dshSingleDiag = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-DSH-1',
+        taskKey: 'PROJ-DSH-1',
+        title: '单轮 46.9k dsh 估算会话',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-dsh-single',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_015_000
+      })
+
+      assert.equal(dshSingleDiag.badge.spikeCount, 0, 'single-turn 46.9k estimated session must NOT count as spike')
+      assert.equal(dshSingleDiag.badge.tone, 'estimated', 'must NOT turn danger from first-step >=40k')
+      assert.equal(dshSingleDiag.badge.alerts.includes('context_spike'), false)
+      assert.equal(dshSingleDiag.badge.cacheHitRate, null, 'single-turn / zero-cache estimated session must have null cacheHitRate')
+      assert.equal(dshSingleDiag.nodeModels.length, 1)
+      assert.equal(dshSingleDiag.nodeModels[0].model, 'deepseek-flash', 'array options.model must resolve clean model name')
+      assert.equal(dshSingleDiag.nodeModels[0].tier, 'light')
+      assert.ok(dshSingleDiag.optimizationPrompt.includes('Prompt Cache 命中率: N/A'))
+      assert.ok(dshSingleDiag.optimizationPrompt.includes('单步上下文突刺 (>=10k): 0 处'))
+
+      // Case B: Multi-turn dsh estimated session with 0 cacheRead
+      const dshMultiDiag = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-DSH-3',
+        taskKey: 'PROJ-DSH-3',
+        title: '多轮 dsh 估算无缓存会话',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-dsh-multi',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_020_000
+      })
+      assert.equal(dshMultiDiag.badge.llmCalls, 3)
+      assert.equal(dshMultiDiag.badge.spikeCount, 0, 'estimated steps must be excluded from step spikes')
+      assert.equal(dshMultiDiag.badge.cacheHitRate, null, 'multi-turn estimated session with 0 cacheRead must have null cacheHitRate')
+      assert.equal(dshMultiDiag.badge.alerts.includes('low_cache'), false)
+      assert.equal(dshMultiDiag.nodeModels[0].model, 'deepseek-chat')
+
+      // Case C: Single-turn exact 48k cold-start session + stale v0.6.0 fingerprint cache invalidation
+      const st = await fs.stat(claudeColdPath)
+      const legacyPersisted: Record<string, TokenSummaryCacheEntry> = {
+        'sess-claude-cold': {
+          cacheKey: 'sess-claude-cold',
+          fingerprint: `${claudeColdPath}|${st.mtimeMs}|${st.size}`,
+          billFilePath: claudeColdPath,
+          provider: 'claude',
+          model: 'Unknown',
+          tier: 'unknown',
+          quality: 'exact',
+          sourceHint: null,
+          llmCalls: 1,
+          totalInputTokens: 48_000,
+          totalOutputTokens: 600,
+          totalCacheReadTokens: 0,
+          thinkingTokens: 0,
+          peakContextTokens: 48_000,
+          over200kCalls: 0,
+          spikeCount: 1,
+          maxSpikeDelta: 48_000,
+          hasContinuousCalls: false,
+          lastAccessedAt: 1_700_000_000_000
+        }
+      }
+
+      const coldTarget = {
+        pipelineKey: 'task:PROJ-COLD-1',
+        taskKey: 'PROJ-COLD-1',
+        title: '单轮精确冷启动',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-claude-cold',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_020_000
+      }
+
+      const pollRes = await engine.collectPipelineBadges([coldTarget], legacyPersisted)
+      const coldBadge = pollRes.badgesByPipelineKey.get('task:PROJ-COLD-1')
+      assert.ok(coldBadge)
+      assert.equal(coldBadge.spikeCount, 0, 'legacy v0.6.0 cached first-step spike must be invalidated and recomputed to 0')
+      assert.equal(coldBadge.tone, 'healthy')
+      assert.equal(coldBadge.cacheHitRate, null, 'single-turn exact session must have null cacheHitRate')
+      assert.equal(pollRes.nextPersistedCache['sess-claude-cold']?.model, 'claude-haiku-4-5')
+
+      // Case D: Mixed multi-session (1 exact zero-cache turn + 1 estimated zero-cache turn -> llmCalls=2, isEstimated=true, totalCacheReadTokens=0) -> cacheHitRate must still be null
+      const mixedZeroCacheDiag = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-MIXED-ZERO',
+        taskKey: 'PROJ-MIXED-ZERO',
+        title: '混合精确+估算零缓存双会话',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'pm:1',
+            roleKind: 'bot',
+            botId: 'bot-pm',
+            displayName: 'pm-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-claude-cold',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'dev:2',
+            roleKind: 'bot',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-dsh-single',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_005_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_020_000
+      })
+      assert.equal(mixedZeroCacheDiag.badge.llmCalls, 2)
+      assert.equal(mixedZeroCacheDiag.badge.isEstimated, true)
+      assert.equal(mixedZeroCacheDiag.badge.cacheHitRate, null, 'mixed exact+estimated with 0 cacheRead must return null instead of ≈ 0%')
+
+      // Case E: normalizeSessionModelField edge cases
+      assert.equal(normalizeSessionModelField(['deepseek-official', 'deepseek-flash']), 'deepseek-flash')
+      assert.equal(normalizeSessionModelField(['anthropic', '  ', '']), 'anthropic')
+      assert.equal(normalizeSessionModelField(['', '   ']), null)
+      assert.equal(normalizeSessionModelField([]), null)
+      assert.equal(normalizeSessionModelField(null), null)
+      assert.equal(normalizeSessionModelField(123), null)
+      assert.equal(normalizeSessionModelField('  gemini-2.5-pro  '), 'gemini-2.5-pro')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('BUG-23 AC-02 & AC-04: aligns optimization prompt when real context spike lacks large tool-call, filters recycled dispatch unavailable shells, and aggregates multi-session node models', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      // 4-Bot relayChain: pm-bot, arch-bot, dev-bot (2 valid sessions + 1 recycled shell), qa-bot
+      // Plus 3 more recycled dispatch shells on pm-bot, arch-bot, qa-bot (total 4 recycled shells with unavailable/0 output)
+      const makeAgySessionDb = (convId: string, steps: Array<{ tsMs: number; uncached: number; cacheRead?: number; totalOutput: number; thinking: number }>) => {
+        const p = path.join(env.agyAccountHome, 'conversations', `${convId}.db`)
+        const db = new DatabaseSync(p)
+        db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+        const ins = db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+        steps.forEach((s, idx) => {
+          ins.run(
+            idx,
+            makeAgyStepBlob({
+              tsMs: s.tsMs,
+              uncached: s.uncached,
+              cacheRead: s.cacheRead ?? 0,
+              totalOutput: s.totalOutput,
+              thinking: s.thinking,
+              visible: s.totalOutput - s.thinking
+            })
+          )
+        })
+        db.close()
+      }
+
+      const pmAgyId = 'cccccccc-1111-4111-8111-cccccccccccc'
+      const archAgyId = 'dddddddd-1111-4111-8111-dddddddddddd'
+      const devAgyId1 = 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee'
+      const devAgyId2 = 'eeeeeeee-2222-4222-8222-eeeeeeeeeeee'
+      const qaAgyId = 'ffffffff-1111-4111-8111-ffffffffffff'
+
+      // pm-bot: 2 steps with +18k jump (12k -> 30k), NO large tool-call in journal_items -> triggers AC-02 prompt alignment!
+      makeAgySessionDb(pmAgyId, [
+        { tsMs: 1_700_000_001_000, uncached: 12_000, totalOutput: 300, thinking: 60 },
+        { tsMs: 1_700_000_002_000, uncached: 20_000, cacheRead: 10_000, totalOutput: 500, thinking: 140 }
+      ])
+      makeAgySessionDb(archAgyId, [
+        { tsMs: 1_700_000_003_000, uncached: 15_000, totalOutput: 400, thinking: 100 }
+      ])
+      // dev-bot valid session 1: 3 calls, 30k input, 1000 output, 200 thinking (20%)
+      makeAgySessionDb(devAgyId1, [
+        { tsMs: 1_700_000_004_000, uncached: 10_000, totalOutput: 300, thinking: 60 },
+        { tsMs: 1_700_000_005_000, uncached: 2_000, cacheRead: 8_000, totalOutput: 300, thinking: 60 },
+        { tsMs: 1_700_000_006_000, uncached: 2_000, cacheRead: 8_000, totalOutput: 400, thinking: 80 }
+      ])
+      // dev-bot valid session 2 (dispatched worker under same nodeLabel 'dev-bot' via item_links): 2 calls, 20k input, 3000 output, 2200 thinking
+      // Combined dev-bot: 5 calls, 50k input, 4000 output, 2400 thinking -> thinkingRatioPct = 60%
+      makeAgySessionDb(devAgyId2, [
+        { tsMs: 1_700_000_007_000, uncached: 10_000, totalOutput: 1_500, thinking: 1_100 },
+        { tsMs: 1_700_000_008_000, uncached: 2_000, cacheRead: 8_000, totalOutput: 1_500, thinking: 1_100 }
+      ])
+      makeAgySessionDb(qaAgyId, [
+        { tsMs: 1_700_000_009_000, uncached: 14_000, totalOutput: 500, thinking: 100 }
+      ])
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      const insItem = botDb.prepare(
+        'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      const insLink = botDb.prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+      insItem.run('uid-b23-pm', 101, 'bot-pm', 'sess-b23-pm', '[PROJ-23] 链路诊断', 'done', 1_700_000_000_000, 1_700_000_010_000, 1_700_000_010_000)
+      insItem.run('uid-b23-arch', 102, 'bot-arch', 'sess-b23-arch', '[PROJ-23] 链路诊断', 'done', 1_700_000_000_000, 1_700_000_010_000, 1_700_000_010_000)
+      insItem.run('uid-b23-dev', 103, 'bot-dev', 'sess-b23-dev-1', '[PROJ-23] 链路诊断', 'done', 1_700_000_000_000, 1_700_000_010_000, 1_700_000_010_000)
+      insItem.run('uid-b23-qa', 104, 'bot-qa', 'sess-b23-qa', '[PROJ-23] 链路诊断', 'done', 1_700_000_000_000, 1_700_000_010_000, 1_700_000_010_000)
+
+      // Attach 4 recycled shell dispatches + 1 active/valid sub-session dispatch on dev-bot
+      insLink.run('uid-b23-pm', 'dispatch', 'ctx_recycled_pm')
+      insLink.run('uid-b23-arch', 'dispatch', 'ctx_recycled_arch')
+      insLink.run('uid-b23-dev', 'dispatch', 'ctx_recycled_dev')
+      insLink.run('uid-b23-dev', 'dispatch', 'ctx_valid_dev_2')
+      insLink.run('uid-b23-qa', 'dispatch', 'ctx_recycled_qa')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insDisp = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      insDisp.run('ctx_recycled_pm', 'sess-dead-pm', '2026-12-23T00:01:00Z', '2026-12-23T00:01:00Z', '2026-12-23T00:02:00Z', null)
+      insDisp.run('ctx_recycled_arch', 'sess-dead-arch', '2026-12-23T00:02:00Z', '2026-12-23T00:02:00Z', '2026-12-23T00:03:00Z', null)
+      insDisp.run('ctx_recycled_dev', 'sess-dead-dev', '2026-12-23T00:03:00Z', '2026-12-23T00:03:00Z', '2026-12-23T00:04:00Z', null)
+      insDisp.run('ctx_valid_dev_2', 'sess-b23-dev-2', '2026-12-23T00:04:00Z', '2026-12-23T00:04:00Z', '2026-12-23T00:05:00Z', null)
+      insDisp.run('ctx_recycled_qa', 'sess-dead-qa', '2026-12-23T00:05:00Z', '2026-12-23T00:05:00Z', '2026-12-23T00:06:00Z', null)
+      orchDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      insSess.run('sess-b23-pm', JSON.stringify({
+        provider: 'antigravity',
+        accountHome: env.agyAccountHome,
+        options: { model: 'gemini-2.5-flash' },
+        providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: pmAgyId } }],
+        lastTurn: { state: 'settled' }
+      }))
+      insSess.run('sess-b23-arch', JSON.stringify({
+        provider: 'antigravity',
+        accountHome: env.agyAccountHome,
+        options: { model: 'gemini-3-pro' },
+        providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: archAgyId } }],
+        lastTurn: { state: 'settled' }
+      }))
+      insSess.run('sess-b23-dev-1', JSON.stringify({
+        provider: 'antigravity',
+        accountHome: env.agyAccountHome,
+        options: { model: 'gemini-3-pro' },
+        providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: devAgyId1 } }],
+        lastTurn: { state: 'settled' }
+      }))
+      insSess.run('sess-b23-dev-2', JSON.stringify({
+        provider: 'antigravity',
+        accountHome: env.agyAccountHome,
+        options: { model: 'gemini-3-pro' },
+        providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: devAgyId2 } }],
+        lastTurn: { state: 'settled' }
+      }))
+      insSess.run('sess-b23-qa', JSON.stringify({
+        provider: 'antigravity',
+        accountHome: env.agyAccountHome,
+        options: { model: 'gemini-2.5-flash' },
+        providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: qaAgyId } }],
+        lastTurn: { state: 'settled' }
+      }))
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const detail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-23',
+        taskKey: 'PROJ-23',
+        title: '4-Bot 接力与子会话聚合验证',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'pm:1',
+            roleKind: 'bot',
+            botId: 'bot-pm',
+            displayName: 'pm-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-b23-pm',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_001_000,
+            handoffSummary: null,
+            itemNumber: 101,
+            links: []
+          },
+          {
+            nodeId: 'arch:2',
+            roleKind: 'bot',
+            botId: 'bot-arch',
+            displayName: 'arch-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-b23-arch',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_003_000,
+            handoffSummary: null,
+            itemNumber: 102,
+            links: []
+          },
+          {
+            nodeId: 'dev:3',
+            roleKind: 'bot',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-b23-dev-1',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_004_000,
+            handoffSummary: null,
+            itemNumber: 103,
+            links: []
+          },
+          {
+            nodeId: 'qa:4',
+            roleKind: 'bot',
+            botId: 'bot-qa',
+            displayName: 'qa-bot',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-b23-qa',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_009_000,
+            handoffSummary: null,
+            itemNumber: 104,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_010_000
+      })
+
+      // AC-02: 1 step spike (+18k on pm-bot) with 0 large tool-calls -> prompt must NOT claim "无 >=10k 单步上下文突刺"
+      assert.equal(detail.badge.spikeCount, 1)
+      assert.equal(detail.spikes.length, 0)
+      assert.ok(
+        detail.optimizationPrompt.includes('检测到上下文跃升，未定位到大体积工具调用记录'),
+        'prompt must align with drawer copy when spikeCount > 0 and spikes.length === 0'
+      )
+      assert.equal(detail.optimizationPrompt.includes('无 >=10k 单步上下文突刺'), false)
+
+      // AC-04: All 4 recycled unavailable shells filtered out; dev-bot's 2 valid sessions merged into 1 card!
+      assert.equal(detail.nodeModels.length, 4, 'must render exactly 4 merged valid node cards without Unknown/0 shells')
+      assert.equal(
+        detail.nodeModels.some((m) => m.quality === 'unavailable' || m.llmCalls <= 0 || m.model === 'Unknown'),
+        false
+      )
+      assert.ok(detail.degradedNodes.length >= 1, 'degradedNodes must remain populated for troubleshooting')
+
+      const devCard = detail.nodeModels.find((m) => m.nodeLabel === 'dev-bot')
+      assert.ok(devCard)
+      assert.equal(devCard.model, 'gemini-3-pro')
+      assert.equal(devCard.llmCalls, 5, 'must sum llmCalls (3 + 2)')
+      assert.equal(devCard.totalInputTokens, 50_000, 'must sum totalInputTokens (30k + 20k)')
+      assert.equal(devCard.totalOutputTokens, 4_000, 'must sum totalOutputTokens (1000 + 3000)')
+      assert.equal(devCard.thinkingTokens, 2_400, 'must sum thinkingTokens (200 + 2200)')
+      assert.equal(devCard.thinkingRatioPct, 60, 'must recompute thinkingRatioPct after aggregation (2400 / 4000 = 60%)')
+
+      assert.equal(detail.nodeCallsBreakdown.length, 4)
+      assert.equal(detail.nodeCallsBreakdown.some((n) => n.llmCalls <= 0), false)
+      assert.deepEqual(detail.nodeCallsBreakdown[0], { nodeLabel: 'dev-bot', llmCalls: 5 })
     } finally {
       await env.cleanup()
     }

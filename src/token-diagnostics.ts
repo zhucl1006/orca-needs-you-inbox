@@ -23,9 +23,9 @@ const HOME_WINDOW_PRE_PAD_MS = 2000
 const MAX_TOOL_ARGS_CHARS = 120
 const MAX_OPTIMIZATION_PROMPT_CHARS = 6000
 const SPIKE_THRESHOLD_TOKENS = 10_000
-const FIRST_STEP_SPIKE_THRESHOLD_TOKENS = 40_000
 const DANGER_SPIKE_THRESHOLD_TOKENS = 40_000
 const OVER_200K_THRESHOLD = 200_000
+const BILL_FINGERPRINT_SCHEMA = 'v2'
 
 export type TokenDataSourcesConfig = {
   orcaDataDir?: string
@@ -154,6 +154,30 @@ const HEAVY_MODEL_TOKENS = new Set([
   'orchestrator',
   'ultra'
 ])
+const MODEL_TIER_RANK: Record<ModelTier, number> = {
+  unknown: 0,
+  light: 1,
+  standard: 2,
+  heavy: 3
+}
+
+export function normalizeSessionModelField(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed || null
+  }
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    if (parts.length === 0) {
+      return null
+    }
+    return parts[parts.length - 1]
+  }
+  return null
+}
 
 export function classifyModelTier(
   model: string | null | undefined,
@@ -627,6 +651,10 @@ export function parseCodexJsonlContent(content: string): {
   return { steps, logModel: latestModel, sessionMetaId }
 }
 
+function buildBillFingerprint(filePath: string, st: { mtimeMs: number; size: number }): string {
+  return `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
+}
+
 async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
   try {
     const st = await fs.stat(filePath)
@@ -718,14 +746,14 @@ function computeStepSpikesMeta(steps: readonly TokenStep[]): {
   let maxSpikeDelta = 0
   const stepSpikeDeltas: Array<{ idx: number; delta: number; timestampMs: number | null }> = []
 
-  for (let i = 0; i < steps.length; i++) {
+  for (let i = 1; i < steps.length; i++) {
+    const prev = steps[i - 1]
     const curr = steps[i]
-    const delta = i === 0 ? curr.totalInputTokens : curr.totalInputTokens - steps[i - 1].totalInputTokens
-    const isSpike =
-      i === 0
-        ? curr.totalInputTokens >= FIRST_STEP_SPIKE_THRESHOLD_TOKENS
-        : delta >= SPIKE_THRESHOLD_TOKENS
-    if (isSpike) {
+    if (curr.isEstimated || prev.isEstimated) {
+      continue
+    }
+    const delta = curr.totalInputTokens - prev.totalInputTokens
+    if (delta >= SPIKE_THRESHOLD_TOKENS) {
       spikeCount++
       if (delta > maxSpikeDelta) {
         maxSpikeDelta = delta
@@ -878,7 +906,9 @@ function aggregateBadgeFromSummaries(
   }
 
   const cacheHitRate =
-    totalInputTokens > 0 ? Math.round((totalCacheReadTokens / totalInputTokens) * 1000) / 10 : null
+    totalInputTokens > 0 && llmCalls >= 2 && !(isEstimated && totalCacheReadTokens === 0)
+      ? Math.round((totalCacheReadTokens / totalInputTokens) * 1000) / 10
+      : null
 
   const alerts: TokenAlertCode[] = []
   if (over200kCalls > 0) {
@@ -1504,14 +1534,8 @@ export function createTokenDiagnosticsEngine(deps: {
           provider,
           accountHome,
           adoptedNativeId,
-          optionsModel:
-            typeof options?.model === 'string' && options.model.trim()
-              ? options.model.trim()
-              : null,
-          resumeCursorModel:
-            typeof resumeCursor?.model === 'string' && resumeCursor.model.trim()
-              ? resumeCursor.model.trim()
-              : null,
+          optionsModel: normalizeSessionModelField(options?.model),
+          resumeCursorModel: normalizeSessionModelField(resumeCursor?.model),
           effort:
             typeof options?.effort === 'string' && options.effort.trim()
               ? options.effort.trim()
@@ -1620,7 +1644,7 @@ export function createTokenDiagnosticsEngine(deps: {
         const st = await fileStatOrNull(dbPath)
         if (st) {
           metrics.billReads++
-          const fp = `${dbPath}|${st.mtimeMs}|${st.size}`
+          const fp = buildBillFingerprint(dbPath, st)
           let selfCheckOk = true
           const steps: TokenStep[] = []
           const readOk = withReadOnlySqlite(dbPath, (db) => {
@@ -1743,7 +1767,7 @@ export function createTokenDiagnosticsEngine(deps: {
         return {
           quality: 'unavailable',
           billFilePath: jsonlPath,
-          fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+          fingerprint: buildBillFingerprint(jsonlPath, st),
           sourceHint: 'Claude JSONL 无有效 usage 事件',
           steps: [],
           logModel
@@ -1752,7 +1776,7 @@ export function createTokenDiagnosticsEngine(deps: {
       return {
         quality: 'exact',
         billFilePath: jsonlPath,
-        fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+        fingerprint: buildBillFingerprint(jsonlPath, st),
         sourceHint: null,
         steps,
         logModel
@@ -1800,7 +1824,7 @@ export function createTokenDiagnosticsEngine(deps: {
         return {
           quality: 'unavailable',
           billFilePath: jsonlPath,
-          fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+          fingerprint: buildBillFingerprint(jsonlPath, st),
           sourceHint: 'Codex JSONL 无 token_count 事件',
           steps: [],
           logModel
@@ -1809,7 +1833,7 @@ export function createTokenDiagnosticsEngine(deps: {
       return {
         quality: 'exact',
         billFilePath: jsonlPath,
-        fingerprint: `${jsonlPath}|${st.mtimeMs}|${st.size}`,
+        fingerprint: buildBillFingerprint(jsonlPath, st),
         sourceHint: null,
         steps,
         logModel
@@ -1907,8 +1931,7 @@ export function createTokenDiagnosticsEngine(deps: {
         )
         if (
           located &&
-          `${located.path}|${located.stat.mtimeMs}|${located.stat.size}` ===
-            existingCached.fingerprint
+          buildBillFingerprint(located.path, located.stat) === existingCached.fingerprint
         ) {
           metrics.cacheHits++
           const touched: TokenSummaryCacheEntry = {
@@ -2315,21 +2338,39 @@ export function createTokenDiagnosticsEngine(deps: {
       )
 
       const sourcesSet = new Set<string>()
-      const degradedNodes: string[] = []
+      const degradedNodesSet = new Set<string>()
       const callsByNode = new Map<string, number>()
       const cacheBreakpoints: TokenCacheBreakpoint[] = []
-      const nodeModels: TokenNodeModelSummary[] = []
+      type NodeModelAccum = {
+        nodeLabel: string
+        provider: string
+        model: string
+        tier: ModelTier
+        llmCalls: number
+        totalInputTokens: number
+        totalOutputTokens: number
+        thinkingSum: number
+        hasNullThinking: boolean
+        quality: TokenBillQuality
+        sourceHint: string | null
+      }
+      const nodeModelsMap = new Map<string, NodeModelAccum>()
+      const validEvaluations: SessionEvaluation[] = []
       let cacheHitCount = 0
 
       for (const ev of evaluations) {
-        if (ev.summary.quality !== 'unavailable') {
-          sourcesSet.add(ev.providerLabel)
-        }
         if (ev.summary.quality === 'estimated' || ev.summary.quality === 'unavailable') {
-          degradedNodes.push(
+          degradedNodesSet.add(
             `${ev.candidate.nodeLabel}: ${ev.summary.sourceHint ?? '暂无可用账单'}`
           )
         }
+        if (ev.summary.quality === 'unavailable' || ev.summary.llmCalls <= 0) {
+          continue
+        }
+
+        validEvaluations.push(ev)
+        sourcesSet.add(ev.providerLabel)
+
         if (ev.summary.billFilePath) {
           const hit = activeMemoryCache.get(ev.summary.cacheKey)
           if (hit && hit.fingerprint === ev.summary.fingerprint) {
@@ -2344,28 +2385,73 @@ export function createTokenDiagnosticsEngine(deps: {
           ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel)
         )
 
-        const thinkingRatioPct =
-          ev.summary.thinkingTokens !== null && ev.summary.totalOutputTokens > 0
-            ? Math.round((ev.summary.thinkingTokens / ev.summary.totalOutputTokens) * 100)
-            : null
-
-        nodeModels.push({
-          nodeLabel: ev.candidate.nodeLabel,
-          provider: ev.summary.provider,
-          model: ev.summary.model,
-          tier: ev.summary.tier,
-          llmCalls: ev.summary.llmCalls,
-          totalInputTokens: ev.summary.totalInputTokens,
-          totalOutputTokens: ev.summary.totalOutputTokens,
-          thinkingTokens: ev.summary.thinkingTokens,
-          thinkingRatioPct,
-          quality: ev.summary.quality,
-          sourceHint: ev.summary.sourceHint,
-          tierHint: ev.tierHint
-        })
+        const modelGroupKey = `${ev.candidate.nodeLabel}\0${ev.summary.provider}\0${ev.summary.model}`
+        const existingModel = nodeModelsMap.get(modelGroupKey)
+        if (!existingModel) {
+          nodeModelsMap.set(modelGroupKey, {
+            nodeLabel: ev.candidate.nodeLabel,
+            provider: ev.summary.provider,
+            model: ev.summary.model,
+            tier: ev.summary.tier,
+            llmCalls: ev.summary.llmCalls,
+            totalInputTokens: ev.summary.totalInputTokens,
+            totalOutputTokens: ev.summary.totalOutputTokens,
+            thinkingSum: ev.summary.thinkingTokens ?? 0,
+            hasNullThinking:
+              ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated',
+            quality: ev.summary.quality,
+            sourceHint: ev.summary.sourceHint
+          })
+        } else {
+          if (MODEL_TIER_RANK[ev.summary.tier] > MODEL_TIER_RANK[existingModel.tier]) {
+            existingModel.tier = ev.summary.tier
+          }
+          existingModel.llmCalls += ev.summary.llmCalls
+          existingModel.totalInputTokens += ev.summary.totalInputTokens
+          existingModel.totalOutputTokens += ev.summary.totalOutputTokens
+          if (ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated') {
+            existingModel.hasNullThinking = true
+          } else {
+            existingModel.thinkingSum += ev.summary.thinkingTokens
+          }
+          if (ev.summary.quality === 'estimated') {
+            existingModel.quality = 'estimated'
+          }
+          if (!existingModel.sourceHint && ev.summary.sourceHint) {
+            existingModel.sourceHint = ev.summary.sourceHint
+          }
+        }
       }
 
-      const spikes = await queryJournalToolCallSpikes(evaluations)
+      const nodeModels: TokenNodeModelSummary[] = Array.from(nodeModelsMap.values()).map((acc) => {
+        const thinkingTokens = acc.hasNullThinking ? null : acc.thinkingSum
+        const thinkingRatioPct =
+          thinkingTokens !== null && acc.totalOutputTokens > 0
+            ? Math.round((thinkingTokens / acc.totalOutputTokens) * 100)
+            : null
+        return {
+          nodeLabel: acc.nodeLabel,
+          provider: acc.provider,
+          model: acc.model,
+          tier: acc.tier,
+          llmCalls: acc.llmCalls,
+          totalInputTokens: acc.totalInputTokens,
+          totalOutputTokens: acc.totalOutputTokens,
+          thinkingTokens,
+          thinkingRatioPct,
+          quality: acc.quality,
+          sourceHint: acc.sourceHint,
+          tierHint: computeTierHint(
+            acc.tier,
+            acc.llmCalls,
+            acc.totalOutputTokens,
+            thinkingRatioPct
+          )
+        }
+      })
+
+      const degradedNodes = Array.from(degradedNodesSet)
+      const spikes = await queryJournalToolCallSpikes(validEvaluations)
       const nodeCallsBreakdown = Array.from(callsByNode.entries())
         .map(([nodeLabel, llmCalls]) => ({ nodeLabel, llmCalls }))
         .sort((a, b) => b.llmCalls - a.llmCalls)
@@ -2421,6 +2507,14 @@ export function buildOptimizationPrompt(
           ? '轻量'
           : '未知'
 
+  const cacheRate =
+    b.cacheHitRate !== null &&
+    b.cacheHitRate !== undefined &&
+    typeof b.cacheHitRate === 'number' &&
+    Number.isFinite(b.cacheHitRate)
+      ? b.cacheHitRate
+      : null
+
   const bpLines =
     detail.cacheBreakpoints.length > 0
       ? detail.cacheBreakpoints
@@ -2430,7 +2524,11 @@ export function buildOptimizationPrompt(
               `  - ${bp.nodeLabel} (${bp.stepLabel}): 命中率 ${bp.prevHitRatePct}% -> ${bp.currHitRatePct}%, +${formatCompactTokens(bp.coldInputTokens)} 冷输入（${bp.reason}）`
           )
           .join('\n')
-      : '  - 无显著缓存断层'
+      : cacheRate === null
+        ? '  - 单轮调用或估算账单暂无缓存命中数据（N/A）'
+        : cacheRate < 70
+          ? '  - 整体缓存命中率偏低，未定位到单步断层'
+          : '  - 无显著缓存断层'
 
   const spikeLines =
     detail.spikes.length > 0
@@ -2440,7 +2538,9 @@ export function buildOptimizationPrompt(
               `  - ${s.nodeLabel} 调用 [${s.toolName}]: 单步激增 +${formatCompactTokens(s.deltaTokens)} | 入参摘要: ${s.argsSummary}`
           )
           .join('\n')
-      : '  - 无 >=10k 单步上下文突刺'
+      : b.spikeCount > 0
+        ? '  - 检测到上下文跃升，未定位到大体积工具调用记录'
+        : '  - 无 >=10k 单步上下文突刺'
 
   const modelLines =
     detail.nodeModels.length > 0
@@ -2462,7 +2562,7 @@ export function buildOptimizationPrompt(
     '## 5 项核心诊断指标实测 vs 健康基线',
     `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}（理想阈值: 0 次）`,
     `2. LLM 呼叫次数: ${b.llmCalls} 次（理想阈值: 常规单节点 <20 次）`,
-    `3. Prompt Cache 命中率: ${b.cacheHitRate !== null ? `${prefix}${b.cacheHitRate}%` : 'N/A'}（连续对话理想阈值: >70%）`,
+    `3. Prompt Cache 命中率: ${cacheRate !== null ? `${prefix}${cacheRate}%` : 'N/A'}（连续对话理想阈值: >70%）`,
     bpLines,
     `4. 单步上下文突刺 (>=10k): ${b.spikeCount} 处（理想阈值: 单步返回 <10k）`,
     spikeLines,

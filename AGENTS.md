@@ -36,9 +36,9 @@
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI / SQLite 解析前须以本机实跑输出核对；声明无参/可选参 RPC 须写 `{ input: T | undefined; output: R }`。
 - [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下会触发滚动容器劫持导致 sticky 吸顶失效）。
 - [防复发] 严禁把派单上下文中的真实 Notion 页面 32-hex ID、会话或仓库 UUID 复制进公开仓测试与文档 → 统一使用明显虚构的合成占位串。
-- [防复发] 并查集合并根时必须同步归并组件级附加索引（已占用 Bot 集合、TaskKey 集合）并按确定性键序遍历 → 严禁多轮读取静态快照导致防碰撞失效。
 - [防复发] 宿主 SQLite 与三源 Agent 账单日志必须 100% 纯只读零锁访问 → 统一使用 `node:sqlite` `new DatabaseSync(path, { readOnly: true })` 并在 `finally` 立即 `close()`，严禁产生写事务或阻塞主快照与审批提交。
 - [防复发] 严禁在常规轮询期全量扫描 `journal_items`、把诊断重明细塞入 `InboxSnapshot` 或将动态 `nowMs`/浮动轮询终点拼入缓存键 → 缓存键仅能由内容指纹（`mtimeMs + size`）与稳定窗口起点/单据标识构成，未封口活跃窗口仅驻留内存缓存不每拍刷写 `storage`，突刺明细仅通过 `inbox.getTokenDiagnosis` 懒加载。
 - [防复发] 多源账单聚合须防流式翻倍、防 Codex 缓存双计、防 Home 串台与防坏帧漏算 → Claude 按 `message.id` 取末块、Codex `input_tokens` 扣减 `cached_input_tokens`、`session_id` 全局去重、复用 `Home Chat` 按时间窗切片；二进制/协议解析须严格区分合法缺省字段（跳过）与截断/损坏数据（任一步损坏整会话立即降级 `estimated`，严禁静默跳过坏帧仍标 `exact`）。
 - [防复发] 模型档位分类严禁裸子串 `.includes()` 匹配 → 必须按非字母数字词边界分词匹配词元（防 `gemini-3-pro` 误命中 `mini` 被错判为 `light`）。
 - [防复发] 一键优化严禁污染原会话、直传易失效仓库选择器或遗漏敏感入参脱敏 → 须经 `orca agent launch --surface chat --focus`（`--worktree` 优先 `path:<dir>` 且失败自动无 `--worktree` 重试 1 次）新开会话；抽屉与 Prompt 入参脱敏须覆盖 `Authorization`（含 `Basic`/`Bearer`）、CLI 密码参数（`--password` 等）、裸 Token 前缀（`ghp_`/`AKIA`/JWT/`xox*-`/`sk-`）、邮箱及跨平台任意用户主目录（`/Users/<name>`、`/home/<name>`、`C:\Users\<name>`）并单行 `<=120` 字符截断。
+- [防复发] 禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片 → 突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`（JS 端显式校验有限数值防 `null < N` 隐式转换），模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`。

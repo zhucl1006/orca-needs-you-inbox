@@ -1368,6 +1368,16 @@ export function createPanelController(options) {
   }
 
   /**
+   * @param {number | null | undefined} rate
+   * @returns {number | null}
+   */
+  function normalizeFiniteCacheHitRate(rate) {
+    return rate !== null && rate !== undefined && typeof rate === 'number' && Number.isFinite(rate)
+      ? rate
+      : null
+  }
+
+  /**
    * @param {string} cardKey
    * @param {string} pipelineKey
    * @param {PipelineTokenBadgeSummary | null | undefined} badge
@@ -1379,6 +1389,7 @@ export function createPanelController(options) {
     }
     const isOpen = Boolean(openTokenDrawerByCardKey[cardKey])
     const toneClass = `is-${badge.tone || 'unavailable'}`
+    const badgeCacheRate = normalizeFiniteCacheHitRate(badge.cacheHitRate)
     let label = '⚪ 暂无账单'
     if (badge.tone === 'danger') {
       const peakStr = formatCompactTokens(badge.peakContextTokens)
@@ -1390,15 +1401,15 @@ export function createPanelController(options) {
       const spikeHint =
         badge.spikeCount > 0
           ? `${badge.spikeCount} 突刺`
-          : badge.cacheHitRate !== null && badge.cacheHitRate < 70
-            ? `${badge.cacheHitRate}% 缓存`
+          : badgeCacheRate !== null && badgeCacheRate < 70
+            ? `${badgeCacheRate}% 缓存`
             : `${badge.alerts.length} 项关注`
       label = `🟠 ${badge.llmCalls} 呼 · ${spikeHint}`
     } else if (badge.tone === 'estimated') {
       label = `🔵 ${badge.llmCalls} 呼 · ≈ 估算`
     } else if (badge.tone === 'healthy') {
       const cachePart =
-        badge.cacheHitRate !== null ? ` · ${badge.cacheHitRate}% 缓存` : ' · 健康'
+        badgeCacheRate !== null ? ` · ${badgeCacheRate}% 缓存` : ' · 健康'
       label = `🟢 ${badge.llmCalls} 呼${cachePart}`
     }
 
@@ -1536,17 +1547,16 @@ export function createPanelController(options) {
             .join(' · ')
         : '暂无节点分布'
 
+    const cacheRate = normalizeFiniteCacheHitRate(b?.cacheHitRate)
     const hasLowCache = (b?.alerts ?? []).includes('low_cache')
-    const cacheValTone = hasLowCache
-      ? 'is-warning'
-      : b?.cacheHitRate !== null && b?.cacheHitRate !== undefined && b.cacheHitRate >= 70
-        ? 'is-healthy'
-        : ''
+    const cacheValTone =
+      cacheRate === null
+        ? ''
+        : hasLowCache || cacheRate < 70
+          ? 'is-warning'
+          : 'is-healthy'
     const cacheBoxTone = hasLowCache ? 'tone-warning' : ''
-    const cacheValText =
-      b?.cacheHitRate !== null && b?.cacheHitRate !== undefined
-        ? `${approx}${b.cacheHitRate}%`
-        : 'N/A'
+    const cacheValText = cacheRate !== null ? `${approx}${cacheRate}%` : 'N/A'
 
     const bpListHtml =
       detail.cacheBreakpoints && detail.cacheBreakpoints.length > 0
@@ -1670,9 +1680,13 @@ export function createPanelController(options) {
         sub:
           detail.cacheBreakpoints.length > 0
             ? `定位到 ${detail.cacheBreakpoints.length} 处缓存断层：`
-            : b?.cacheHitRate !== null && b?.cacheHitRate !== undefined
-              ? '缓存连续命中良好，无显著断层'
-              : '暂无缓存命中数据',
+            : cacheRate === null
+              ? '单轮调用或估算账单暂无缓存命中数据'
+              : cacheRate >= 70
+                ? '缓存连续命中良好，无显著断层'
+                : cacheRate === 0
+                  ? '多轮调用未命中 Prompt Cache（0%），建议排查动态系统提示词或前缀变动'
+                  : '缓存整体命中率偏低（<70%），建议减少每轮动态注入或合并工具调用',
         extra: bpListHtml
       },
       {
