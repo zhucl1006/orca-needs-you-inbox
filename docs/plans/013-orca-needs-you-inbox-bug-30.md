@@ -71,3 +71,13 @@
 | [x] | `T03` | 已完成 | `src/worker.test.ts` 新增 `BUG-30 AC-02` 72 Bot 全量轮询（10 并发、32.4s 模拟耗时零截断）、单 Bot 超时/报错隔离及 150 Bot 自适应预算扩容单测，验证预期红灯（`4 !== 10`） |
 | [x] | `T04` | 已完成 | `src/worker.ts` 升级 `POLL_CONCURRENCY = 10`、`POLL_TOTAL_BUDGET_MS = 60_000`、`computeAdaptivePollBudgetMs`（封顶 `120_000ms`）与 `WorkerDeps.pollConcurrency`，70/70 单测全绿 |
 | [x] | `T05` | 已完成 | 完成全仓 CLI 调用入口 `blast-radius` 实证与公开仓脱敏扫描，更新 `AGENTS.md`（44/120 行，15/15 条护栏）、`docs/harness/lessons.md`、`docs/README.md`、`README.md`、`orca-plugin.json`（`0.7.3`），5 项 Hard Gates 全部 PASS |
+
+### QA Round 1 返修记录
+
+- **阻断缺陷根因分析**：
+  - **B1（AC-01 带引号环境变量路径静默失效）**：`src/cli.ts` 读取 `ORCA_CLI_COMMAND`、`ORCA_CLI_BIN_DIR`、`LOCALAPPDATA`、`PROGRAMFILES`、`PROGRAMFILES(X86)` 时仅做了 `.trim()`，未像 `PATH` 分片一样剥离首尾双/单引号与归一化分隔符，导致 Windows「复制为路径」或 `.env` 带引号/转义路径在 `fileExists` 判定失败并静默回退。
+  - **B2（AC-02 非有限数值 `NaN` 穿透与 0-Worker 空跑）**：`computeAdaptivePollBudgetMs`、`createInboxWorker`（`deps.pollConcurrency` / `deps.pollTotalBudgetMs` / `deps.pollCliTimeoutMs`）及 `mapWithConcurrency`（`limit`）缺少 `Number.isFinite` 正数守卫，遇到 `NaN` / 非正数 / `±Infinity` 时可穿透 `NaN` 或令 `Array.from({ length: NaN })` 退化为 `0` 个 Worker 空跑漏扫 Bot。
+- **TDD 返修子任务追踪**：
+  - [x] `R1-T01 (RED)`：实跑 QA 单行复现探针确认红灯，并在 `src/worker.test.ts` 新增 `BUG-30 QA-R1` 回归单测（覆盖带空格+双引号/单引号/空白/双反斜杠/空引号的 `ORCA_CLI_COMMAND`、`ORCA_CLI_BIN_DIR`、`LOCALAPPDATA`、`PROGRAMFILES`、`PROGRAMFILES(X86)`，`computeAdaptivePollBudgetMs` 三入参 `NaN`/`0`/负数/`±Infinity`，以及 `mapWithConcurrency` 与 Worker 轮询在异常数值下的全量扫描零漏扫），运行 `orca plugin test . --json` 验证预期红灯。
+  - [x] `R1-T02 (GREEN)`：在 `src/cli.ts` 提取 `cleanEnvPath` 统一清洗首尾引号/空白与分隔符（保留显式相对 `./` 前缀）并加固 `mapWithConcurrency` `safeLimit` 守卫；在 `src/worker.ts` 为 `computeAdaptivePollBudgetMs` 及 `createInboxWorker` 并发度/预算/超时入参增加 `Number.isFinite` 正数兜底，QA 单行复现命令与全量测试全部转绿。
+  - [x] `R1-T03 (REFACTOR & Gates)`：原位微调根级 `AGENTS.md` 第 42 行护栏（保持 `44/120` 行、`15/15` 条护栏上限不变），完成 `blast-radius` 实证与全套 Hard Gates 校验。

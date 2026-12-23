@@ -72,6 +72,33 @@ function safeProcessCwd(): string {
   }
 }
 
+function cleanEnvPath(raw?: string, platform?: string): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined
+  }
+  const stripped = raw.trim().replace(/^["']+|["']+$/g, '').trim()
+  if (stripped.length === 0) {
+    return undefined
+  }
+  if (!platform || (!stripped.includes('\\') && !stripped.includes('/'))) {
+    return stripped
+  }
+  const p = selectPathApi(platform, stripped)
+  const hasExplicitDotPrefix = stripped.startsWith('./') || stripped.startsWith('.\\')
+  const normalized = p.normalize(stripped)
+  if (
+    hasExplicitDotPrefix &&
+    !normalized.startsWith('./') &&
+    !normalized.startsWith('.\\') &&
+    !normalized.startsWith('../') &&
+    !normalized.startsWith('..\\') &&
+    !p.isAbsolute(normalized)
+  ) {
+    return `.${p.sep}${normalized}`
+  }
+  return normalized
+}
+
 function getEnvCaseInsensitive(
   env: Record<string, string | undefined>,
   name: string
@@ -130,16 +157,17 @@ function isWindowsDesktopOrcaBinary(
 }
 
 export function resolveOrcaCliBinary(options: ResolveOrcaBinaryOptions = {}): string {
-  if (options.command && options.command.trim()) {
-    return options.command.trim()
-  }
   const platform = options.platform ?? process.platform
+  const explicitCommand = cleanEnvPath(options.command, platform)
+  if (explicitCommand) {
+    return explicitCommand
+  }
   const env = options.env ?? process.env
-  const execPath = options.execPath ?? process.execPath ?? ''
-  const cwd = options.cwd ?? safeProcessCwd()
+  const execPath = cleanEnvPath(options.execPath ?? process.execPath ?? '', platform) ?? ''
+  const cwd = cleanEnvPath(options.cwd ?? safeProcessCwd(), platform) ?? ''
   const fileExists = options.fileExists ?? isExistingFile
 
-  const fromEnv = getEnvCaseInsensitive(env, 'ORCA_CLI_COMMAND')?.trim()
+  const fromEnv = cleanEnvPath(getEnvCaseInsensitive(env, 'ORCA_CLI_COMMAND'), platform)
   if (fromEnv && fileExists(fromEnv)) {
     if (platform === 'win32' && isWindowsDesktopOrcaBinary(fromEnv, execPath, fileExists)) {
       const p = selectPathApi('win32', fromEnv)
@@ -152,7 +180,7 @@ export function resolveOrcaCliBinary(options: ResolveOrcaBinaryOptions = {}): st
     }
   }
 
-  const fromBinDir = getEnvCaseInsensitive(env, 'ORCA_CLI_BIN_DIR')?.trim()
+  const fromBinDir = cleanEnvPath(getEnvCaseInsensitive(env, 'ORCA_CLI_BIN_DIR'), platform)
   if (fromBinDir) {
     const p = selectPathApi(platform, fromBinDir)
     const binCandidate = p.join(fromBinDir, platform === 'win32' ? 'orca.exe' : 'orca')
@@ -199,7 +227,7 @@ export function resolveOrcaCliBinary(options: ResolveOrcaBinaryOptions = {}): st
     pushCandidate(p.join(cwd, 'bin', 'orca.exe'))
   }
 
-  const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA')?.trim()
+  const localAppData = cleanEnvPath(getEnvCaseInsensitive(env, 'LOCALAPPDATA'), 'win32')
   if (localAppData) {
     const p = selectPathApi('win32', localAppData)
     pushCandidate(p.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
@@ -208,7 +236,7 @@ export function resolveOrcaCliBinary(options: ResolveOrcaBinaryOptions = {}): st
   }
 
   for (const pfKey of ['PROGRAMFILES', 'PROGRAMFILES(X86)']) {
-    const pfVal = getEnvCaseInsensitive(env, pfKey)?.trim()
+    const pfVal = cleanEnvPath(getEnvCaseInsensitive(env, pfKey), 'win32')
     if (pfVal) {
       const p = selectPathApi('win32', pfVal)
       pushCandidate(p.join(pfVal, 'Orca', 'resources', 'bin', 'orca.exe'))
@@ -224,7 +252,7 @@ export function resolveOrcaCliBinary(options: ResolveOrcaBinaryOptions = {}): st
 
   const rawPathEnv = getEnvCaseInsensitive(env, 'PATH') ?? ''
   for (const piece of rawPathEnv.split(';')) {
-    const dir = piece.trim().replace(/^"+|"+$/g, '').trim()
+    const dir = cleanEnvPath(piece, 'win32')
     if (!dir) {
       continue
     }
@@ -398,7 +426,8 @@ export async function mapWithConcurrency<T, R>(
   }
   const results = new Array<R>(items.length)
   let nextIndex = 0
-  const workerCount = Math.max(1, Math.min(limit, items.length))
+  const safeLimit = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 1
+  const workerCount = Math.max(1, Math.min(safeLimit, items.length))
 
   const runWorker = async (): Promise<void> => {
     while (nextIndex < items.length) {

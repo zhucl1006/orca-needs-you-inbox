@@ -118,11 +118,17 @@ export function computeAdaptivePollBudgetMs(
   concurrency: number = POLL_CONCURRENCY,
   baseBudgetMs: number = POLL_TOTAL_BUDGET_MS
 ): number {
-  const safeConcurrency = Math.max(1, Math.floor(concurrency))
-  const safeBotCount = Math.max(0, Math.floor(botCount))
+  const safeConcurrency = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : POLL_CONCURRENCY
+  const safeBotCount = Number.isFinite(botCount) ? Math.max(0, Math.floor(botCount)) : 0
+  const safeBase =
+    Number.isFinite(baseBudgetMs) && baseBudgetMs > 0
+      ? Math.floor(baseBudgetMs)
+      : POLL_TOTAL_BUDGET_MS
   const waves = Math.ceil(safeBotCount / safeConcurrency)
   const scaled = POLL_ADAPTIVE_BASE_HEADROOM_MS + waves * POLL_ADAPTIVE_PER_WAVE_MS
-  return Math.min(POLL_MAX_TOTAL_BUDGET_MS, Math.max(baseBudgetMs, scaled))
+  return Math.min(POLL_MAX_TOTAL_BUDGET_MS, Math.max(safeBase, scaled))
 }
 const SEND_CLI_TIMEOUT_MS = 15_000
 const MAX_ITEM_LIST_PAGES = 5
@@ -571,10 +577,26 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const cliRunner = deps.cliRunner ?? createNodeCliRunner()
   const now = deps.now ?? (() => Date.now())
   const isCheckMode = deps.isCheckMode ?? detectPluginCheckRuntime()
-  const pollConcurrency = Math.max(1, Math.floor(deps.pollConcurrency ?? POLL_CONCURRENCY))
-  const pollTotalBudgetMs = deps.pollTotalBudgetMs ?? POLL_TOTAL_BUDGET_MS
-  const hasPinnedPollBudget = deps.pollTotalBudgetMs !== undefined
-  const pollCliTimeoutMs = deps.pollCliTimeoutMs ?? POLL_CLI_TIMEOUT_MS
+  const hasValidPollConcurrency =
+    typeof deps.pollConcurrency === 'number' &&
+    Number.isFinite(deps.pollConcurrency) &&
+    deps.pollConcurrency > 0
+  const pollConcurrency = hasValidPollConcurrency
+    ? Math.max(1, Math.floor(deps.pollConcurrency!))
+    : POLL_CONCURRENCY
+  const hasPinnedPollBudget =
+    typeof deps.pollTotalBudgetMs === 'number' &&
+    Number.isFinite(deps.pollTotalBudgetMs) &&
+    deps.pollTotalBudgetMs > 0
+  const pollTotalBudgetMs = hasPinnedPollBudget
+    ? Math.max(1, Math.floor(deps.pollTotalBudgetMs!))
+    : POLL_TOTAL_BUDGET_MS
+  const pollCliTimeoutMs =
+    typeof deps.pollCliTimeoutMs === 'number' &&
+    Number.isFinite(deps.pollCliTimeoutMs) &&
+    deps.pollCliTimeoutMs > 0
+      ? Math.max(1, Math.floor(deps.pollCliTimeoutMs))
+      : POLL_CLI_TIMEOUT_MS
   const botsRootDir = deps.botsRootDir ?? path.join(os.homedir(), '.orca', 'bots')
   const avatarThumbnailer =
     deps.avatarThumbnailer ??
