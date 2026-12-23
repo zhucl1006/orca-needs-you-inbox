@@ -5,7 +5,6 @@ import * as path from 'node:path'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   applyAgentsMdWrite as runApplyAgentsMdWrite,
-  BEST_PRACTICE_GUARDRAIL_RULES,
   buildAgentsMdMergePrompt,
   deriveDiagnosticGuardrailRules,
   formatGuardrailRulesMarkdown,
@@ -3281,8 +3280,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return {
       repos,
       inferredRepoId,
-      diagnosticRules,
-      bestPracticeRules: [...BEST_PRACTICE_GUARDRAIL_RULES]
+      diagnosticRules
     }
   }
 

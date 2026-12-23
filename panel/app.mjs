@@ -369,17 +369,12 @@ function bootstrapPanel() {
       return
     }
 
-    if (action === 'toggle-best-practice-panel') {
+    if (action === 'open-agents-md-modal') {
       ev.preventDefault()
       const pipelineKey = actionEl.dataset.pipelineKey || null
-      void ctrl.toggleBestPracticePanel(undefined, pipelineKey)
-      return
-    }
-
-    if (action === 'open-best-practice-panel' || action === 'open-agents-md-modal') {
-      ev.preventDefault()
-      const pipelineKey = actionEl.dataset.pipelineKey || null
-      void ctrl.openAgentsMdModal(pipelineKey)
+      if (pipelineKey) {
+        void ctrl.openAgentsMdModal(pipelineKey)
+      }
       return
     }
 
@@ -397,11 +392,10 @@ function bootstrapPanel() {
       return
     }
 
-    if (action === 'toggle-agents-supplement') {
-      ev.preventDefault()
-      const scopeKey = actionEl.dataset.scopeKey ?? ''
-      if (scopeKey) {
-        ctrl.toggleAgentsMdSupplement(scopeKey)
+    if (action === 'close-agents-write-preview-backdrop') {
+      if (rawTarget === actionEl) {
+        ev.preventDefault()
+        ctrl.closeAgentsMdWritePreview()
       }
       return
     }

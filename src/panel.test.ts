@@ -5,10 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
 import { createPanelController } from '../panel/controller.mjs'
-import {
-  BEST_PRACTICE_GUARDRAIL_RULES,
-  deriveDiagnosticGuardrailRules
-} from './agents-md-rules.ts'
+import { deriveDiagnosticGuardrailRules } from './agents-md-rules.ts'
 import type { CliRunner } from './cli.ts'
 import type {
   ActivePipelineItem,
@@ -3151,8 +3148,14 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     try {
       const repoAlphaDir = path.join(tmpRoot, 'alpha-web')
       const repoBetaDir = path.join(tmpRoot, 'beta-api')
+      const orcaDataDir = path.join(tmpRoot, 'orca-data')
+      const claudeProjDir = path.join(tmpRoot, 'claude', 'proj-270')
+      const codexDir = path.join(tmpRoot, 'codex')
       await fs.mkdir(repoAlphaDir, { recursive: true })
       await fs.mkdir(repoBetaDir, { recursive: true })
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(claudeProjDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
 
       await fs.writeFile(
         path.join(repoBetaDir, 'AGENTS.md'),
@@ -3161,6 +3164,46 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       )
 
       const NOW = 1_700_600_000_000
+      const claudeNativeId = 'ffffffff-2700-4000-8000-000000000270'
+      const db270 = new DatabaseSync(path.join(orcaDataDir, 'agent-session-domain.db'))
+      db270.exec(
+        'CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL); CREATE TABLE journal_items (id INTEGER PRIMARY KEY, session_id TEXT, kind TEXT, created_at TEXT, item_json TEXT);'
+      )
+      const claudeLines270 = Array.from({ length: 28 }, (_, idx) => {
+        const cacheRead = idx === 0 ? 0 : idx >= 10 ? 210_000 : 24_000
+        const freshIn = idx === 10 ? 45_000 : idx === 0 ? 24_000 : 2_000
+        return JSON.stringify({
+          timestamp: new Date(NOW - 300_000 + idx * 5_000).toISOString(),
+          message: {
+            id: `msg-270-${idx}`,
+            model: 'claude-sonnet-4-6',
+            content:
+              idx === 9
+                ? [{ type: 'tool_use', name: 'read_file', input: { Path: 'src/giant.ts', StartLine: 1, EndLine: 1800 } }]
+                : [{ type: 'text', text: 'ok' }],
+            usage: {
+              input_tokens: freshIn,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: 120
+            }
+          }
+        })
+      })
+      await fs.writeFile(
+        path.join(claudeProjDir, `${claudeNativeId}.jsonl`),
+        claudeLines270.join('\n'),
+        'utf8'
+      )
+      db270.prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)').run(
+        'chat-270',
+        claudeNativeId,
+        JSON.stringify({
+          provider: 'claude',
+          adoptedNativeId: claudeNativeId,
+          lastTurn: { state: 'settled' }
+        })
+      )
+      db270.close()
       const assertStrictJsonOverStructuredClone = <T>(name: string, payload: T): T => {
         const cloned = structuredClone(payload)
         const check = (v: unknown): boolean => {
@@ -3312,6 +3355,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       workerModule.setWorkerTestDeps({
         cliRunner: e2eRunner,
         now: () => NOW,
+        orcaDataDir,
+        claudeProjectsDir: path.join(tmpRoot, 'claude'),
+        codexSessionsDir: codexDir,
         clipboardWriter: async (text) => {
           copiedPayloads.push(text)
         },
@@ -3374,7 +3420,6 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         }) as ReturnType<typeof createPanelController> & {
           openAgentsMdModal: (pipelineKey?: string | null) => Promise<void>
           closeAgentsMdModal: () => void
-          toggleBestPracticePanel: (forceOpen?: boolean, pipelineKey?: string | null) => Promise<void>
           selectAgentsMdRepo: (scopeKey: string, repoId: string) => void
           toggleAgentsMdRule: (scopeKey: string, ruleId: string, checked?: boolean) => void
           copyAgentsMdRules: (
@@ -3396,6 +3441,19 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
         await ctrl.init()
 
+        // REQ-29 AC-01: Main view must NEVER render "导入最佳实践" button or static preset entry
+        assert.equal(html.includes('导入最佳实践'), false, 'Main view must not contain 导入最佳实践')
+        assert.equal(html.includes('bp-trigger-btn'), false, 'Top-bar bp-trigger-btn must be removed')
+        assert.equal('toggleBestPracticePanel' in ctrl, false, 'toggleBestPracticePanel dead API must be removed')
+        assert.equal(
+          'isBestPracticePanelOpen' in (ctrl.getState() as Record<string, unknown>),
+          false,
+          'isBestPracticePanelOpen dead state key must be removed'
+        )
+        // Calling openAgentsMdModal without a pipelineKey must be a safe no-op (no global preset modal)
+        await ctrl.openAgentsMdModal(null)
+        assert.equal(ctrl.getState().isAgentsMdModalOpen, false)
+
         // Set user draft & option selection first to verify 100% draft preservation across all AGENTS.md actions
         ctrl.selectSingleOptionByIndex('uid-270', 0, 1)
         ctrl.setDraft('uid-270', '保留我的审批备注草稿，切勿丢失')
@@ -3404,19 +3462,20 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         const pKey = snap.items[0].pipelineKey ?? `needs:${snap.items[0].uid}`
         const diagScope = `diag:${pKey}`
 
-        // 1. Open Token Drawer -> shows compact entry bar (no duplicate inline full form), then open pipeline-bound modal -> infers beta-api
+        // 1. Open Token Drawer -> shows compact entry bar without any "导入最佳实践" button
         await ctrl.toggleTokenDrawer('needs:uid-270', pKey)
         assert.equal(html.includes('is-top-panel'), false)
-        assert.ok(html.includes('沉淀规则到 AGENTS.md') || html.includes('导入最佳实践'))
+        assert.equal(html.includes('导入最佳实践'), false, 'Token drawer must not contain 导入最佳实践')
+        assert.ok(html.includes('沉淀规则到 AGENTS.md'))
 
         await ctrl.openAgentsMdModal(pKey)
+        assert.equal(html.includes('导入最佳实践'), false)
+        assert.equal(html.includes('其他通用最佳实践补充'), false, 'Static preset supplement section must be removed')
         assert.ok(html.includes('beta-api'))
-        // uid-270 has 0 billing anomalies -> shows healthy 0-lesion banner and optional unchecked baselines; check 2 baselines to test copy/launch/write
-        assert.ok(html.includes('当前执行链 Token 健康度良好，未检出异常归因病灶'))
-        ctrl.toggleAgentsMdRule(diagScope, 'bp_slice_read', true)
-        ctrl.toggleAgentsMdRule(diagScope, 'bp_one_call_gates', true)
+        assert.ok(html.includes('基于本链 Token 全景归因自动生成'))
+        assert.ok(html.includes('一键写入 AGENTS.md'))
 
-        // AC-01: Copy rules shows visual feedback
+        // AC-01: Copy dynamic attributed rules shows visual feedback
         await ctrl.copyAgentsMdRules(diagScope, { pipelineKey: pKey })
         assert.ok(copiedPayloads.length >= 1)
         assert.ok(copiedPayloads.at(-1)!.includes('[防复发]'))
@@ -3430,8 +3489,14 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         assert.ok(prompt1.includes('AGENTS.md'))
         assert.ok(prompt1.includes('docs/harness/lessons.md'))
 
-        // AC-03: Open Diff Preview Modal on dirty beta-api AGENTS.md -> requires dirty acknowledgment before write
+        // AC-03 & REQ-29 AC-02: Open Diff Preview Modal ("一键写入 AGENTS.md") on dirty beta-api -> suspends underlying crystallize modal DOM to prevent double-layer overlap
         await ctrl.openAgentsMdWritePreview(diagScope, { pipelineKey: pKey })
+        assert.ok(html.includes('agents-preview-backdrop'))
+        assert.equal(
+          html.includes('agents-crystallize-backdrop'),
+          false,
+          'Underlying crystallize modal DOM must be suspended while preview modal is active to avoid double-backdrop/edge overlap'
+        )
         assert.ok(html.includes('AGENTS.md 写入预览'))
         assert.ok(html.includes('未提交'))
         assert.ok(html.includes('+++ b/AGENTS.md'))
@@ -3441,20 +3506,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         const betaDisk = await fs.readFile(path.join(repoBetaDir, 'AGENTS.md'), 'utf8')
         assert.ok(betaDisk.includes('rg -n') || betaDisk.includes('1-Call'))
         assert.ok(html.includes('已写入') || html.includes('成功'))
+        assert.ok(
+          html.includes('agents-crystallize-backdrop'),
+          'After preview modal closes on write completion, primary crystallize modal restores seamlessly with feedback'
+        )
 
-        // AC-04: Top-level Best Practices injection panel -> switch target repo to alpha-web (missing AGENTS.md -> skeleton init)
-        assert.ok(html.includes('导入最佳实践'))
-        await ctrl.toggleBestPracticePanel(true)
-        assert.ok(html.includes('rg -n'))
-        assert.ok(html.includes('flash'))
-        assert.ok(html.includes('1-Call'))
-        assert.ok(html.includes('100k'))
-
-        ctrl.selectAgentsMdRepo('best-practice', 'repo-alpha')
-        ctrl.toggleAgentsMdRule('best-practice', 'bp_flash_subagent', false)
+        // Switch target repo inside pipeline-bound modal to alpha-web (missing AGENTS.md -> skeleton init) & uncheck over_200k rule
+        ctrl.selectAgentsMdRepo(diagScope, 'repo-alpha')
+        ctrl.toggleAgentsMdRule(diagScope, 'diag_over_200k_split', false)
         simulatedGitStdout = ''
 
-        await ctrl.openAgentsMdWritePreview('best-practice')
+        await ctrl.openAgentsMdWritePreview(diagScope, { pipelineKey: pKey })
         assert.ok(html.includes('## 1. Context Router'))
         assert.ok(html.includes('## 4. Anti-Patterns &amp; Guardrails'))
         await ctrl.confirmAgentsMdWrite()
@@ -3463,12 +3525,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         assert.ok(alphaDisk.includes('## 1. Context Router'))
         assert.ok(alphaDisk.includes('rg -n'))
         assert.equal(
-          alphaDisk.includes('flash 只读子代理'),
+          alphaDisk.includes('100k tokens 硬水位'),
           false,
-          'Unchecked rule bp_flash_subagent must not be written'
+          'Unchecked rule diag_over_200k must not be written'
         )
 
-        // AC-03 (>15 guardrails limit block in modal): when target already has 15 guardrails, preview blocks direct write and guides to Launch Chat
+        // >15 guardrails limit block in modal: when target already has 15 guardrails, preview blocks direct write and guides to Launch Chat
         const full15 = Array.from(
           { length: 15 },
           (_, idx) => `- [防复发] 存量独立护栏规则 #${idx + 1}。`
@@ -3478,7 +3540,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
           `# AGENTS.md — alpha-web\n\n## 4. Anti-Patterns & Guardrails\n${full15}\n`,
           'utf8'
         )
-        await ctrl.openAgentsMdWritePreview('best-practice')
+        await ctrl.openAgentsMdWritePreview(diagScope, { pipelineKey: pKey })
         assert.ok(html.includes('安全门禁阻断直写'))
         assert.ok(html.includes('15'))
         assert.ok(html.includes('docs/harness/lessons.md'))
@@ -3488,7 +3550,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         assert.equal(alphaUnchanged.includes('rg -n'), false)
         // User clicks fallback "改走启动 Chat 写入" from modal
         const launchCountBefore = launchedArgs.length
-        await ctrl.launchAgentsMdChat('best-practice')
+        await ctrl.launchAgentsMdChat(diagScope, { pipelineKey: pKey })
         assert.equal(launchedArgs.length, launchCountBefore + 1)
         assert.equal(ctrl.getState().hasAgentsMdPreviewModal, false)
 
@@ -3531,18 +3593,90 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(hiddenRuleMatch, 'Expected .agents-rule-list[hidden] rule in panel/styles.css')
     assert.match(hiddenRuleMatch[1], /display\s*:\s*none\b/)
 
-    // 3) .agents-modal-dialog and .agents-repo-select must use opaque/input surfaces rather than transparent --ny-card-bg
+    // 3) REQ-29 AC-01 & AC-02: .bp-trigger-btn dead CSS removed; modal backdrop & dialog enforce 100% opaque solid surfaces with explicit dark/light literal fallbacks, border, radius, shadow, isolation & non-overridden z-index hierarchy
+    assert.equal(
+      css.includes('.bp-trigger-btn'),
+      false,
+      '.bp-trigger-btn dead CSS for 导入最佳实践 must be removed'
+    )
+
+    const rootBlockMatch = css.match(/:root\s*\{([^}]*)\}/)
+    assert.ok(rootBlockMatch, 'Expected :root theme block in panel/styles.css')
+    assert.match(
+      rootBlockMatch[1],
+      /--ny-modal-bg\s*:\s*#[0-9a-f]{6}\s*;/i,
+      ':root must define 100% opaque 6-digit hex --ny-modal-bg'
+    )
+    assert.match(
+      rootBlockMatch[1],
+      /--ny-modal-backdrop-bg\s*:\s*rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0\.(?:4[5-9]|[5-8]\d)\s*\)\s*;/,
+      ':root must define semi-transparent dark --ny-modal-backdrop-bg'
+    )
+
+    const lightThemeBlockMatch = css.match(/html\.light[^{]*\{([^}]*)\}/)
+    assert.ok(lightThemeBlockMatch, 'Expected html.light theme block in panel/styles.css')
+    assert.match(
+      lightThemeBlockMatch[1],
+      /--ny-modal-bg\s*:\s*#ffffff\s*;/i,
+      'Light theme must define 100% opaque #ffffff --ny-modal-bg'
+    )
+    assert.ok(
+      css.includes('html[data-theme="light"]'),
+      'Light theme selectors must also cover html[data-theme="light"]'
+    )
+
+    const backdropIdx = css.indexOf('.agents-modal-backdrop {')
+    const previewBackdropIdx = css.indexOf('.agents-modal-backdrop.agents-preview-backdrop')
+    assert.ok(backdropIdx > 0, 'Expected .agents-modal-backdrop rule')
+    assert.ok(
+      previewBackdropIdx > backdropIdx,
+      '.agents-modal-backdrop.agents-preview-backdrop must appear AFTER .agents-modal-backdrop so z-index is never overridden'
+    )
+
+    const modalBackdropMatch = css.match(/\.agents-modal-backdrop\s*\{([^}]*)\}/)
+    assert.ok(modalBackdropMatch, 'Expected .agents-modal-backdrop rule in panel/styles.css')
+    assert.match(modalBackdropMatch[1], /background-color\s*:\s*rgba\(/)
+    assert.match(modalBackdropMatch[1], /background\s*:\s*var\(\s*--ny-modal-backdrop-bg\s*,\s*rgba\(/)
+    assert.match(modalBackdropMatch[1], /isolation\s*:\s*isolate\b/)
+
     const modalDialogMatch = css.match(/\.agents-modal-dialog\s*\{([^}]*)\}/)
     assert.ok(modalDialogMatch, 'Expected .agents-modal-dialog rule in panel/styles.css')
     assert.equal(
-      modalDialogMatch[1].includes('--ny-card-bg'),
+      modalDialogMatch[1].includes('--ny-card-bg') || modalDialogMatch[1].includes('transparent'),
       false,
-      '.agents-modal-dialog must not use transparent --ny-card-bg'
+      '.agents-modal-dialog must never use transparent or --ny-card-bg'
     )
-    assert.ok(
-      modalDialogMatch[1].includes('var(--ny-popover-bg)'),
-      '.agents-modal-dialog must use opaque var(--ny-popover-bg)'
+    assert.match(
+      modalDialogMatch[1],
+      /background-color\s*:\s*#1b2029\b/i,
+      '.agents-modal-dialog must declare explicit solid hex dark background-color fallback'
     )
+    assert.match(
+      modalDialogMatch[1],
+      /background\s*:\s*var\(\s*--ny-modal-bg\s*,\s*#1b2029\s*\)/i,
+      '.agents-modal-dialog must use var(--ny-modal-bg, #1b2029) opaque fallback'
+    )
+    assert.match(modalDialogMatch[1], /border\s*:\s*1px\s+solid\s+var\(\s*--ny-modal-border\s*,\s*#[0-9a-f]{6}\s*\)/i)
+    assert.match(modalDialogMatch[1], /border-radius\s*:\s*\d+px/)
+    assert.match(modalDialogMatch[1], /box-shadow\s*:/)
+    assert.match(modalDialogMatch[1], /opacity\s*:\s*1\b/)
+    assert.match(modalDialogMatch[1], /isolation\s*:\s*isolate\b/)
+
+    const lightDialogMatch = css.match(/html\.light\s+\.agents-modal-dialog[^{]*\{([^}]*)\}/)
+    assert.ok(lightDialogMatch, 'Expected explicit light-theme .agents-modal-dialog rule')
+    assert.match(lightDialogMatch[1], /background-color\s*:\s*#ffffff\b/i)
+    assert.match(lightDialogMatch[1], /background\s*:\s*var\(\s*--ny-modal-bg\s*,\s*#ffffff\s*\)/i)
+
+    for (const sectionSel of ['.agents-modal-header', '.agents-modal-body', '.agents-modal-footer']) {
+      const escaped = sectionSel.replace('.', '\\.')
+      const secMatch = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))
+      assert.ok(secMatch, `Expected ${sectionSel} rule`)
+      assert.match(
+        secMatch[1],
+        /background-color\s*:\s*#[0-9a-f]{6}\b/i,
+        `${sectionSel} must declare explicit solid hex background-color fallback`
+      )
+    }
 
     const repoSelectMatch = css.match(/\.agents-repo-select\s*\{([^}]*)\}/)
     assert.ok(repoSelectMatch, 'Expected .agents-repo-select rule in panel/styles.css')
@@ -3550,10 +3684,6 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       repoSelectMatch[1].includes('--ny-card-bg'),
       false,
       '.agents-repo-select must not use transparent --ny-card-bg'
-    )
-    assert.ok(
-      repoSelectMatch[1].includes('var(--ny-input-bg)'),
-      '.agents-repo-select must use var(--ny-input-bg)'
     )
   })
 
@@ -3786,8 +3916,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
               { repoId: 'repo-b', displayName: 'service-b', repoPath: '/workspace/service-b' }
             ],
             inferredRepoId: pKey === 'task:PROJ-802' ? 'repo-b' : pKey === 'task:PROJ-801' ? 'repo-a' : null,
-            diagnosticRules: d ? deriveDiagnosticGuardrailRules(d as never) : [],
-            bestPracticeRules: [...BEST_PRACTICE_GUARDRAIL_RULES]
+            diagnosticRules: d ? deriveDiagnosticGuardrailRules(d as never) : []
           }
         },
         'inbox.copyAgentsMdRules': async (input) => {
@@ -3817,26 +3946,27 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     }) as ReturnType<typeof createPanelController> & {
       openAgentsMdModal: (pipelineKey?: string | null) => Promise<void>
       closeAgentsMdModal: () => void
-      toggleAgentsMdSupplement: (scopeKey: string, forceOpen?: boolean) => void
       copyAgentsMdRules: (scopeKey: string, opts?: { pipelineKey?: string | null }) => Promise<void>
       copyDiagnosticPrompt: (pipelineKey: string) => Promise<void>
     }
 
     await ctrl.init()
+    assert.equal(html.includes('导入最佳实践'), false, 'Main view must never show 导入最佳实践')
     ctrl.selectSingleOptionByIndex('uid-801', 0, 0)
     ctrl.setDraft('uid-801', '重要审批草稿绝不丢失')
 
-    // 1) Open Token Drawer for PROJ-801 -> button carries data-pipeline-key="task:PROJ-801", no inline full form
+    // 1) Open Token Drawer for PROJ-801 -> compact entry bar button carries data-action="open-agents-md-modal" & data-pipeline-key="task:PROJ-801", zero "导入最佳实践"
     await ctrl.toggleTokenDrawer('needs:uid-801', 'task:PROJ-801')
-    assert.match(html, /data-action="open-best-practice-panel"[^>]*data-pipeline-key="task:PROJ-801"/)
+    assert.equal(html.includes('导入最佳实践'), false, 'Token drawer header/body must never show 导入最佳实践')
+    assert.match(html, /data-action="open-agents-md-modal"[^>]*data-pipeline-key="task:PROJ-801"/)
 
-    // 2) Open pipeline-bound Modal for PROJ-801 -> shows PROJ-801 header, TTL cooldown + +38.4k spike + 34 呼 > 25 呼 rules, and unchecked supplements
+    // 2) Open pipeline-bound Modal for PROJ-801 -> shows PROJ-801 header, TTL cooldown + +38.4k spike + 34 呼 > 25 呼 rules, and NO static preset supplement section
     await ctrl.openAgentsMdModal('task:PROJ-801')
     assert.equal(html.includes('is-top-panel'), false, 'Inline top push-down panel must be completely removed')
     assert.ok(html.includes('agents-crystallize-backdrop'))
     assert.ok(html.includes('PROJ-801'))
     assert.ok(html.includes('基于本链 Token 全景归因自动生成'))
-    assert.ok(html.includes('其他通用最佳实践补充（可选'))
+    assert.equal(html.includes('其他通用最佳实践补充'), false, 'Static preset supplement section must be removed')
     assert.ok(html.includes('+38.4k'))
     assert.ok(html.includes('34 呼 &gt; 25 呼') || html.includes('34 呼 > 25 呼'))
     assert.ok(html.includes('64.2k'))
@@ -3855,10 +3985,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(modal802Html.includes('32%'))
     assert.equal(modal802Html.includes('+38.4k'), false, 'PROJ-802 modal must not leak PROJ-801 spike rules')
 
-    // 4) Open pipeline-bound Modal for healthy PROJ-803 -> shows 0-lesion healthy banner and 0 pre-checked rules
+    // 4) Open pipeline-bound Modal for healthy PROJ-803 -> shows 0-lesion healthy banner without static best-practice preset list, and action buttons disabled
     await ctrl.openAgentsMdModal('task:PROJ-803')
     assert.ok(html.includes('当前执行链 Token 健康度良好，未检出异常归因病灶'))
-    assert.ok(html.includes('disabled')) // Copy button disabled until user explicitly opts into a baseline rule
+    assert.equal(html.includes('其他通用最佳实践补充'), false)
+    assert.ok(html.includes('disabled'))
 
     // 5) Close Modal & verify 100% draft preservation
     ctrl.closeAgentsMdModal()

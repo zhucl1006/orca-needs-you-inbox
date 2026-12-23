@@ -5,7 +5,6 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeChatId, toEpochMs } from './domain.ts'
 import {
-  BEST_PRACTICE_GUARDRAIL_RULES,
   deriveDiagnosticGuardrailRules,
   formatGuardrailRulesMarkdown
 } from './agents-md-rules.ts'
@@ -3784,9 +3783,9 @@ export function buildOptimizationPrompt(
     '```markdown',
     (() => {
       const derived = deriveDiagnosticGuardrailRules(detail)
-      return formatGuardrailRulesMarkdown(
-        derived.length > 0 ? derived : BEST_PRACTICE_GUARDRAIL_RULES.slice(0, 2)
-      )
+      return derived.length > 0
+        ? formatGuardrailRulesMarkdown(derived)
+        : '- [健康基线] 当前执行链未检出异常归因病灶，无需新增防复发护栏。'
     })(),
     '```'
   ]
