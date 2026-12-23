@@ -128,7 +128,16 @@ export type PipelineTokenBadgeSummary = {
   spikeCount: number
   isEstimated: boolean
   alerts: TokenAlertCode[]
+  peakNodeCalls?: number
+  peakNodeLabel?: string | null
+  callAlertTone?: 'healthy' | 'warning' | 'danger'
+  warmLlmCalls?: number
+  overallCacheHitRate?: number | null
+  ttlCacheDropCount?: number
+  hotCacheBreakCount?: number
 }
+
+export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break'
 
 export type TokenCacheBreakpoint = {
   nodeLabel: string
@@ -138,6 +147,16 @@ export type TokenCacheBreakpoint = {
   coldInputTokens: number
   pauseSeconds: number | null
   reason: string
+  category?: TokenCacheBreakCategory
+  deltaMs?: number | null
+}
+
+export type TokenNodeOver200kSummary = {
+  nodeLabel: string
+  over200kCalls: number
+  peakContextTokens: number
+  isOver200k: boolean
+  isEstimated: boolean
 }
 
 export type TokenContextSpike = {
@@ -173,7 +192,15 @@ export type PipelineTokenDiagnosisDetail = {
   cacheHitCount: number
   totalSessionsCount: number
   degradedNodes: string[]
-  nodeCallsBreakdown: Array<{ nodeLabel: string; llmCalls: number }>
+  nodeOver200kBreakdown?: TokenNodeOver200kSummary[]
+  nodeCallsBreakdown: Array<{
+    nodeLabel: string
+    llmCalls: number
+    peakSessionCalls?: number
+    baselineLimit?: number
+    isExperiential?: boolean
+    tone?: 'healthy' | 'warning' | 'danger'
+  }>
   cacheBreakpoints: TokenCacheBreakpoint[]
   spikes: TokenContextSpike[]
   nodeModels: TokenNodeModelSummary[]

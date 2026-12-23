@@ -80,25 +80,26 @@ const METRIC_EXPLAINERS = {
       '将纯检索/扫描拆给轻量独立子代理（只回传摘要）；长对话适时执行 /compact 或按阶段拆棒交接。'
   },
   llmCalls: {
-    title: '指标 ②：LLM 呼叫次数（工具往返轮数）',
-    what: '整条任务链（及各接力节点/子 Worker）向大模型发起推理请求的总次数。',
-    threshold: '简单问答 1~5 次；常规编码/设计任务单节点 < 20 次（30~50+ 次需重点排查）。',
+    title: '指标 ②：LLM 呼叫次数（单节点动态峰值基线）',
+    what: '整条任务链总呼叫数与单节点（单会话）最高呼叫峰值。跨站拆棒重在控制单会话步数而非限制整链总步数。',
+    threshold:
+      '常规研发/协调节点单会话 <= 25 次为健康（26~40 次关注，> 40 次告警）；UI/真机体验实测类节点（体验官/实测）放宽单会话健康基线至 <= 40 次（41~60 次关注，> 60 次告警）。',
     whyAmplify:
-      'Agent 每调一次工具就是一次新呼叫并重传此前全部上下文，总输入消耗近似按「呼叫次数的平方」加速膨胀。',
-    causes: '一次只读一个文件/跑一条小命令（未并行批处理），或遇到报错盲目死循环重试。',
+      'Agent 在同一会话每调一次工具就会重传该会话此前全部上下文，单会话总消耗近似按「单会话步数的平方」膨胀；而跨站交接给新会话则会重置上下文基数。',
+    causes: '单个会话内一次只读一个文件/跑一条小命令（未并行批处理），或遇到报错在同一会话盲目死循环重试。',
     howToFix:
-      '在 SKILL.md / AGENTS.md 约束同轮并行调用独立搜索与文件读取；Shell 用 && 合并校验链；设 2 轮返修熔断。'
+      '在 SKILL.md / AGENTS.md 约束同轮并行调用独立搜索与文件读取；Shell 用 && 合并校验链；单会话步数逼近阈值前及时按阶段拆棒交接。'
   },
   cacheHit: {
-    title: '指标 ③：Prompt Cache 缓存命中率',
-    what: '所有输入 Token 中直接复用前序上下文前缀缓存（Cache Read）的比例，以及缓存突然失效的具体断层步骤。',
-    threshold: '连续多轮会话（>=3 次呼叫）理想命中率 > 70%。',
+    title: '指标 ③：Prompt Cache 热轮次缓存命中率 & 断层二分类',
+    what: '剔除各独立会话首呼冷启动后的「热轮次缓存复用比例」（副标保留含首呼全量命中率对照），并按 5 分钟 TTL 阈值自动区分自然过期与异常前缀击穿。',
+    threshold: '存在热轮次的会话理想热轮次命中率 > 70%，且热执行前缀击穿（Δt <= 5 分钟）为 0 次。',
     whyAmplify:
-      '命中缓存的输入开销仅为冷输入的约 1/10；一旦缓存断层，几十上百 k 的历史上下文瞬间全部退化为昂贵的冷输入重算。',
+      '命中缓存的输入开销仅为冷输入的约 1/10；若在 5 分钟热执行期内发生前缀击穿，几十上百 k 历史上下文会瞬间退化为昂贵的冷输入重算。',
     causes:
-      '会话中途停顿超过缓存存活窗口（通常约 5 分钟）后继续追问，或中途切换模型/动态增删工具定义导致前缀变化。',
+      'Δt > 5 分钟停顿属缓存存活窗口（TTL）自然过期（不计异常告警）；Δt <= 5 分钟骤降则源于每轮动态注入变化、中途切换模型或动态增删工具定义导致前缀失配。',
     howToFix:
-      '任务执行保持紧凑连贯；长等待（如等外部 CI 或人工隔夜审批）后若上下文已很重，优先交接给干净新会话。'
+      '移除系统提示词中的每轮动态时间戳/随机串以锁定前缀缓存；长等待（如隔夜人工审批）后若上下文已重，优先拆棒启动干净新会话。'
   },
   spikes: {
     title: '指标 ④：单步上下文“突刺”（>=10k 注入）',
@@ -126,6 +127,32 @@ const METRIC_EXPLAINERS = {
 }
 
 /**
+ * @param {string} nodeLabel
+ * @returns {boolean}
+ */
+function isExperientialNodeLabel(nodeLabel) {
+  return /体验官|实测/i.test(String(nodeLabel || ''))
+}
+
+/**
+ * @param {string} nodeLabel
+ * @param {number} llmCalls
+ * @returns {{ isExperiential: boolean; healthyMax: number; warningMax: number; tone: 'healthy' | 'warning' | 'danger'; severity: 0 | 1 | 2 }}
+ */
+function evaluateNodeCallSeverity(nodeLabel, llmCalls) {
+  const isExperiential = isExperientialNodeLabel(nodeLabel)
+  const healthyMax = isExperiential ? 40 : 25
+  const warningMax = isExperiential ? 60 : 40
+  if (llmCalls > warningMax) {
+    return { isExperiential, healthyMax, warningMax, tone: 'danger', severity: 2 }
+  }
+  if (llmCalls > healthyMax) {
+    return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
+  }
+  return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
+}
+
+/**
  * @param {PipelineTokenBadgeSummary | null | undefined} badge
  * @returns {string}
  */
@@ -136,11 +163,18 @@ function buildTokenBadgeSignature(badge) {
   return [
     badge.tone,
     badge.llmCalls,
+    badge.peakNodeCalls ?? 'na',
+    badge.peakNodeLabel ?? '',
+    badge.callAlertTone ?? '',
     badge.totalInputTokens,
     badge.totalOutputTokens,
     badge.peakContextTokens,
     badge.over200kCalls,
     badge.cacheHitRate ?? 'na',
+    badge.overallCacheHitRate ?? 'na',
+    badge.warmLlmCalls ?? 'na',
+    badge.ttlCacheDropCount ?? 0,
+    badge.hotCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
     (badge.alerts ?? []).join(',')
@@ -1644,46 +1678,180 @@ export function createPanelController(options) {
 
     const over200kValTone = (b?.over200kCalls ?? 0) > 0 ? 'is-danger' : 'is-healthy'
     const over200kBoxTone = (b?.over200kCalls ?? 0) > 0 ? 'tone-danger' : ''
+    const over200kNodesHtml =
+      detail.nodeOver200kBreakdown && detail.nodeOver200kBreakdown.length > 0
+        ? `<div class="node-over200k-list">${detail.nodeOver200kBreakdown
+            .map((n) => {
+              const nApprox = n.isEstimated ? '≈ ' : ''
+              const isOver = Boolean(
+                n.isOver200k || (n.over200kCalls ?? 0) > 0 || (n.peakContextTokens ?? 0) > 200_000
+              )
+              const cls = isOver ? 'node-over200k-chip is-over200k' : 'node-over200k-chip'
+              const mark = isOver ? ' 🔴' : ''
+              const text = `${n.nodeLabel} (${n.over200kCalls ?? 0} 次${mark} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens ?? 0)})`
+              return `<span class="${cls}">${escapeHtml(text)}</span>`
+            })
+            .join('')}</div>`
+        : ''
 
     const calls = b?.llmCalls ?? 0
-    const callsValTone = calls >= 40 ? 'is-danger' : calls >= 20 ? 'is-warning' : 'is-healthy'
-    const callsBoxTone = calls >= 40 ? 'tone-danger' : calls >= 20 ? 'tone-warning' : ''
+    const breakdownList = Array.isArray(detail.nodeCallsBreakdown) ? detail.nodeCallsBreakdown : []
+    let derivedCallSeverity = 0
+    let fallbackPeakCalls = 0
+    let fallbackPeakLabel = ''
+    for (const nc of breakdownList) {
+      const ev = nc.tone
+        ? {
+            tone: nc.tone,
+            severity: nc.tone === 'danger' ? 2 : nc.tone === 'warning' ? 1 : 0
+          }
+        : evaluateNodeCallSeverity(nc.nodeLabel, nc.llmCalls)
+      if (ev.severity > derivedCallSeverity) {
+        derivedCallSeverity = ev.severity
+      }
+      if (nc.llmCalls > fallbackPeakCalls) {
+        fallbackPeakCalls = nc.llmCalls
+        fallbackPeakLabel = nc.nodeLabel
+      }
+    }
+    const resolvedCallTone =
+      b?.callAlertTone ??
+      (derivedCallSeverity >= 2
+        ? 'danger'
+        : derivedCallSeverity === 1 || (b?.alerts ?? []).includes('high_calls')
+          ? 'warning'
+          : 'healthy')
+    const callsValTone =
+      calls === 0
+        ? ''
+        : resolvedCallTone === 'danger'
+          ? 'is-danger'
+          : resolvedCallTone === 'warning'
+            ? 'is-warning'
+            : 'is-healthy'
+    const callsBoxTone =
+      resolvedCallTone === 'danger'
+        ? 'tone-danger'
+        : resolvedCallTone === 'warning'
+          ? 'tone-warning'
+          : ''
+
+    const peakNodeCalls =
+      typeof b?.peakNodeCalls === 'number' && Number.isFinite(b.peakNodeCalls)
+        ? b.peakNodeCalls
+        : fallbackPeakCalls || calls
+    const peakNodeLabel =
+      (typeof b?.peakNodeLabel === 'string' && b.peakNodeLabel.trim()
+        ? b.peakNodeLabel.trim()
+        : fallbackPeakLabel) || (calls > 0 ? '单会话' : '暂无活跃节点')
+    const callsValText =
+      calls > 0
+        ? `整链共 ${calls} 次 · 单节点峰值 ${peakNodeCalls} 次（${peakNodeLabel}）`
+        : '整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'
+
     const callsBreakdownHtml =
-      detail.nodeCallsBreakdown && detail.nodeCallsBreakdown.length > 0
-        ? detail.nodeCallsBreakdown
+      breakdownList.length > 0
+        ? breakdownList
             .map((nc) => {
-              const mark = nc.llmCalls >= 30 ? ' 🔴' : nc.llmCalls >= 20 ? ' 🟠' : ''
-              return `${escapeHtml(nc.nodeLabel)} (${nc.llmCalls} 次${mark})`
+              const effectiveSingleSessionCalls =
+                typeof b?.peakNodeCalls === 'number' &&
+                Number.isFinite(b.peakNodeCalls) &&
+                b.peakNodeCalls > 0
+                  ? Math.min(nc.llmCalls, b.peakNodeCalls)
+                  : nc.llmCalls
+              const ev = evaluateNodeCallSeverity(nc.nodeLabel, effectiveSingleSessionCalls)
+              const nodeTone = nc.tone ?? ev.tone
+              const mark = nodeTone === 'danger' ? ' 🔴' : nodeTone === 'warning' ? ' 🟠' : ''
+              const expHint =
+                nc.isExperiential ?? ev.isExperiential ? ' [实测<=40]' : ''
+              return `${escapeHtml(nc.nodeLabel)} (${nc.llmCalls} 次${mark}${expHint})`
             })
             .join(' · ')
         : '暂无节点分布'
 
     const cacheRate = normalizeFiniteCacheHitRate(b?.cacheHitRate)
+    const overallCacheRate = normalizeFiniteCacheHitRate(b?.overallCacheHitRate)
+    const isAllSingleColdStart =
+      cacheRate === null &&
+      typeof b?.warmLlmCalls === 'number' &&
+      b.warmLlmCalls === 0 &&
+      calls > 0 &&
+      !isEst
     const hasLowCache = (b?.alerts ?? []).includes('low_cache')
     const cacheValTone =
       cacheRate === null
-        ? ''
+        ? isAllSingleColdStart
+          ? 'is-healthy'
+          : ''
         : hasLowCache || cacheRate < 70
           ? 'is-warning'
           : 'is-healthy'
     const cacheBoxTone = hasLowCache ? 'tone-warning' : ''
-    const cacheValText = cacheRate !== null ? `${approx}${cacheRate}%` : 'N/A'
+    const cacheValText =
+      cacheRate !== null
+        ? `${approx}${cacheRate}%`
+        : isAllSingleColdStart
+          ? '首轮冷启动（无热轮次）'
+          : 'N/A'
+
+    const hasSplitCounts =
+      typeof b?.ttlCacheDropCount === 'number' ||
+      typeof b?.hotCacheBreakCount === 'number' ||
+      (detail.cacheBreakpoints && detail.cacheBreakpoints.some((bp) => Boolean(bp.category)))
+    const ttlDropCount =
+      typeof b?.ttlCacheDropCount === 'number'
+        ? b.ttlCacheDropCount
+        : (detail.cacheBreakpoints ?? []).filter((bp) => bp.category === 'ttl_expired').length
+    const hotBreakCount =
+      typeof b?.hotCacheBreakCount === 'number'
+        ? b.hotCacheBreakCount
+        : (detail.cacheBreakpoints ?? []).filter((bp) => bp.category === 'hot_prefix_break').length
+
+    const overallComparePrefix =
+      overallCacheRate !== null ? `含首呼全量命中率 ${approx}${overallCacheRate}% · ` : ''
+    const splitSummarySuffix = hasSplitCounts
+      ? ` · TTL 自然过期 ${ttlDropCount} 次 / 热执行前缀击穿 ${hotBreakCount} 次`
+      : ''
+
+    let cacheSubText = ''
+    if (isAllSingleColdStart) {
+      cacheSubText = `${overallComparePrefix}各节点均仅 1 次冷启动调用，无热轮次复用${splitSummarySuffix}`
+    } else if (detail.cacheBreakpoints && detail.cacheBreakpoints.length > 0) {
+      cacheSubText = `${overallComparePrefix}定位到 ${detail.cacheBreakpoints.length} 处缓存断层（TTL 自然过期 ${ttlDropCount} 次 · 热执行前缀击穿 ${hotBreakCount} 次）：`
+    } else if (cacheRate === null) {
+      cacheSubText = '单轮调用或估算账单暂无缓存命中数据'
+    } else if (hasLowCache) {
+      cacheSubText =
+        cacheRate === 0
+          ? `${overallComparePrefix}多轮调用未命中 Prompt Cache（0%），建议排查动态系统提示词或前缀变动${splitSummarySuffix}`
+          : `${overallComparePrefix}热轮次缓存命中率偏低或存在热执行前缀击穿，建议锁定静态前缀或合并工具调用${splitSummarySuffix}`
+    } else if (cacheRate >= 70) {
+      cacheSubText = `${overallComparePrefix}热轮次缓存连续命中良好${splitSummarySuffix}`
+    } else {
+      cacheSubText = `${overallComparePrefix}热轮次命中率 ${cacheRate}%（其余差值属 >5m TTL 自然过期，未见热执行击穿）${splitSummarySuffix}`
+    }
 
     const bpListHtml =
       detail.cacheBreakpoints && detail.cacheBreakpoints.length > 0
         ? `<div class="detail-list">${detail.cacheBreakpoints
             .slice(0, 5)
-            .map(
-              (bp) => `
+            .map((bp) => {
+              const catBadge =
+                bp.category === 'ttl_expired'
+                  ? ' · TTL 自然过期'
+                  : bp.category === 'hot_prefix_break'
+                    ? ' · 🔴 热执行前缀击穿'
+                    : ''
+              return `
               <div class="detail-chip-row">
                 <div class="detail-row-head">
-                  <span><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel)}</strong></span>
+                  <span><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel + catBadge)}</strong></span>
                   <span class="spike-delta">${bp.prevHitRatePct}% → ${bp.currHitRatePct}% (+${escapeHtml(formatCompactTokens(bp.coldInputTokens))} 冷输入)</span>
                 </div>
                 <span class="arg-snippet">断层诱因：${escapeHtml(bp.reason)}</span>
               </div>
             `
-            )
+            })
             .join('')}</div>`
         : ''
 
@@ -1767,9 +1935,9 @@ export function createPanelController(options) {
         val: `${b?.over200kCalls ?? 0} 次 · 峰值 ${approx}${formatCompactTokens(b?.peakContextTokens ?? 0)}`,
         sub:
           (b?.over200kCalls ?? 0) > 0
-            ? '单次请求跨过 200k 输入水位线，建议拆棒或使用 /compact 隔离上下文'
-            : '全程控制在 200k 水位线以下（安全裕度充足）',
-        extra: ''
+            ? '单次请求跨过 200k 输入水位线，建议拆棒或使用 /compact 隔离上下文（按节点归因明细如下）：'
+            : '全程控制在 200k 水位线以下（安全裕度充足）：',
+        extra: over200kNodesHtml
       },
       {
         key: 'llmCalls',
@@ -1777,27 +1945,18 @@ export function createPanelController(options) {
         name: 'LLM 呼叫次数',
         boxTone: callsBoxTone,
         valTone: callsValTone,
-        val: `${calls} 次${calls >= 20 ? '（偏高 >=20）' : '（健康 <20）'}`,
-        sub: `节点分布：${callsBreakdownHtml}`,
+        val: callsValText,
+        sub: `节点分布：${callsBreakdownHtml} · 跨站拆棒重在控制单会话步数而非限制整链总步数（基线：常规 &lt;=25 次 / 实测类 &lt;=40 次）`,
         extra: ''
       },
       {
         key: 'cacheHit',
         idx: '3',
-        name: 'Prompt Cache 命中率',
+        name: 'Prompt Cache 命中率（热轮次）',
         boxTone: cacheBoxTone,
         valTone: cacheValTone,
         val: cacheValText,
-        sub:
-          detail.cacheBreakpoints.length > 0
-            ? `定位到 ${detail.cacheBreakpoints.length} 处缓存断层：`
-            : cacheRate === null
-              ? '单轮调用或估算账单暂无缓存命中数据'
-              : cacheRate >= 70
-                ? '缓存连续命中良好，无显著断层'
-                : cacheRate === 0
-                  ? '多轮调用未命中 Prompt Cache（0%），建议排查动态系统提示词或前缀变动'
-                  : '缓存整体命中率偏低（<70%），建议减少每轮动态注入或合并工具调用',
+        sub: cacheSubText,
         extra: bpListHtml
       },
       {

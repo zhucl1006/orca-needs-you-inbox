@@ -4,7 +4,7 @@
 - `orca-plugin.json`: Orca Plugin Manifest v2（`trusted-worker` 模型、`panel/index.html` 沙盒 HTML 面板、状态栏/命令/配置与 3 项最小权限声明）。
 - `src/protocol.ts`: Worker 与 Panel 之间的类型化 RPC 契约（含 Token 诊断懒加载、剪贴板复制、独立分析 Chat 拉起与既有交互 RPC）、三区快照结构与持久化存储键。
 - `src/domain.ts`: 纯函数领域层（配置解析、URL 协议清洗、结构化标题/分支单号提取、跨团队防串台、多源串行接力链归并、`botHome` 活跃会话信号、孤儿 `waiting` 归拢与状态栏映射）。
-- `src/token-diagnostics.ts`: 三源（Antigravity / Claude Code / Codex）纯只读 Token 账单采集、自校验降级、`session_id` 去重与 Home Chat 时间窗切片、模型三级回退、`mtimeMs + size` 增量缓存、懒加载归因与脱敏优化 Prompt 组装。
+- `src/token-diagnostics.ts`: 三源（Antigravity `transcript.jsonl` 精确对账 + `.db` `>100KB` 快照过滤 / Claude Code / Codex）纯只读 Token 账单采集、单会话角色动态呼叫基线、热轮次缓存命中率与 `5m` TTL 断层二分类、按节点 `>200k` 归因、Home Chat 时间窗切片、`v4` 增量缓存及脱敏优化 Prompt 组装。
 - `src/cli.ts`: 基于 `node:child_process.execFile`（`shell: false`）的本机 `orca` CLI JSON 信封调用与并发限制器。
 - `src/worker.ts`: 后台轮询调度、三区聚合、轻量 Token 健康微章摘要、按需头像缩略图与诊断 RPC、乐观锁校验、批复幂等投递与不确定状态回查。
 - `panel/index.html`, `panel/styles.css`, `panel/app.mjs`, `panel/controller.mjs`, `panel/markdown.mjs`: 零构建沙盒 HTML 三区态势面板、风险微章与懒加载 5 指标诊断抽屉、5 要素防裁切说明浮层、一键优化双动作、吸顶导航与调频、Node Inspector 与草稿保留。
@@ -38,7 +38,7 @@
 - [防复发] 宿主 SQLite 与三源 Agent 账单日志必须 100% 纯只读零锁访问 → 统一使用 `node:sqlite` `new DatabaseSync(path, { readOnly: true })` 并在 `finally` 立即 `close()`，严禁产生写事务或阻塞主快照与审批提交。
 - [防复发] 严禁在常规轮询期全量扫描 `journal_items`、把诊断重明细塞入 `InboxSnapshot` 或将动态 `nowMs`/浮动轮询终点拼入缓存键 → 缓存键仅能由内容指纹（`mtimeMs + size`）与稳定窗口起点/单据标识构成，未封口活跃窗口仅驻留内存缓存不每拍刷写 `storage`，突刺明细仅通过 `inbox.getTokenDiagnosis` 懒加载。
 - [防复发] 多源账单聚合须防流式翻倍、防 Codex 缓存双计、防 Home 串台与防坏帧漏算 → Claude 按 `message.id` 取末块、Codex `input_tokens` 扣减 `cached_input_tokens`、`session_id` 全局去重、复用 `Home Chat` 按时间窗切片；二进制/协议解析须严格区分合法缺省字段（跳过）与截断/损坏数据（任一步损坏整会话立即降级 `estimated`，严禁静默跳过坏帧仍标 `exact`）。
-- [防复发] 模型档位分类严禁裸子串 `.includes()` 匹配 → 必须按非字母数字词边界分词匹配词元（防 `gemini-3-pro` 误命中 `mini` 被错判为 `light`）。
+- [防复发] 禁止按整链累加呼叫误报 `high_calls`、混入首呼冷启动压低缓存命中率或把 Antigravity `.db` `>100KB` 快照大 Blob 折算为 `~244k` 估算步 → 呼叫判定须按单会话角色基线（常规 `<=25` / 实测类 `<=40`）逐节点取最差等级，缓存主口径须剔除各会话首呼并按 `300_000 ms` 区分 TTL 自然过期与热执行前缀击穿，Antigravity 优先读 `transcript.jsonl` 且严格跳过无精确 Usage 的 `>100KB` 快照块。
 - [防复发] 一键优化严禁污染原会话、直传易失效仓库选择器或遗漏敏感入参脱敏 → 须经 `orca agent launch --surface chat --focus`（`--worktree` 优先 `path:<dir>` 且失败自动无 `--worktree` 重试 1 次）新开会话；抽屉与 Prompt 入参脱敏须覆盖 `Authorization`（含 `Basic`/`Bearer`）、CLI 密码参数（`--password` 等）、裸 Token 前缀（`ghp_`/`AKIA`/JWT/`xox*-`/`sk-`）、邮箱及跨平台任意用户主目录（`/Users/<name>`、`/home/<name>`、`C:\Users\<name>`）并单行 `<=120` 字符截断。
 - [防复发] 禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片 → 突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`（JS 端显式校验有限数值防 `null < N` 隐式转换），模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`。
 - [防复发] 禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效 → Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉。

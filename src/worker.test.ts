@@ -43,7 +43,9 @@ import {
   classifyModelTier,
   createTokenDiagnosticsEngine,
   normalizeSessionModelField,
+  parseAntigravityGenMetadataBlob,
   parseAntigravityMetadataBlob,
+  parseAntigravityTranscriptJsonl,
   parseClaudeJsonlContent,
   parseCodexJsonlContent,
   sanitizeToolArgsForPrompt,
@@ -7043,10 +7045,11 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       const detailB = await engine.diagnosePipeline(targetTaskB)
       const detailC = await engine.diagnosePipeline(targetTaskC)
 
-      // Task B (In progress · 1m): 4 pre-create calls, 87% cache hit rate, ZERO mismatch between badge and detail!
+      // Task B (In progress · 1m): 4 pre-create calls, 92% warm-turn cache hit rate (87% overall raw), ZERO mismatch between badge and detail!
       assert.ok(badgeB)
       assert.equal(badgeB.llmCalls, 4, 'Task B badge must include 4 pre-create same-turn calls')
-      assert.equal(badgeB.cacheHitRate, 87)
+      assert.equal(badgeB.overallCacheHitRate, 87)
+      assert.equal(badgeB.cacheHitRate, 92)
       assert.deepEqual(detailB.badge, badgeB, 'Task B detail.badge must strictly equal card badge')
       assert.equal(detailB.degradedNodes.length, 0, 'Task B must NOT report 该 Home 时间窗内无匹配的模型调用步骤')
       assert.deepEqual(detailB.nodeCallsBreakdown, [{ nodeLabel: 'dev-bot', llmCalls: 4 }])
@@ -7447,6 +7450,806 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         releaseFirstPoll()
         await worker.deactivate()
       }
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-25 AC-01: evaluates per-node dynamic call baselines (regular <=25/40, experiential <=40/60) without false high_calls on multi-node low-call chains', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insertSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+
+      const writeClaudeCalls = async (id: string, count: number) => {
+        const lines: string[] = []
+        for (let i = 0; i < count; i++) {
+          lines.push(
+            JSON.stringify({
+              timestamp: new Date(1_710_000_000_000 + i * 10_000).toISOString(),
+              message: {
+                id: `msg-${id}-${i}`,
+                model: 'claude-sonnet-4-6',
+                usage: {
+                  input_tokens: i === 0 ? 15_000 : 2_000,
+                  cache_creation_input_tokens: 0,
+                  cache_read_input_tokens: i === 0 ? 0 : 15_000,
+                  output_tokens: 300
+                }
+              }
+            })
+          )
+        }
+        await fs.writeFile(
+          path.join(env.claudeProjectsDir, 'proj-demo', `${id}.jsonl`),
+          lines.join('\n'),
+          'utf8'
+        )
+      }
+
+      // 1) 4 regular nodes × 8 calls = 32 calls total, peak single node = 8 -> healthy, NO high_calls
+      for (let n = 1; n <= 4; n++) {
+        const cid = `cccccccc-2501-4000-8000-00000000000${n}`
+        await writeClaudeCalls(cid, 8)
+        insertSess.run(
+          `sess-r25-4x8-${n}`,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { nativeId: cid } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+
+      // 2) Experiential node (体验官) with 35 calls (<=40) + regular node with 20 calls (<=25) -> healthy, NO high_calls
+      const expHealthyId = 'cccccccc-2501-4000-8000-000000000011'
+      const regHealthyId = 'cccccccc-2501-4000-8000-000000000012'
+      await writeClaudeCalls(expHealthyId, 35)
+      await writeClaudeCalls(regHealthyId, 20)
+      insertSess.run(
+        'sess-r25-exp-35',
+        JSON.stringify({
+          provider: 'claude',
+          providerHandleChain: [{ handle: { nativeId: expHealthyId } }],
+          lastTurn: { state: 'settled' }
+        })
+      )
+      insertSess.run(
+        'sess-r25-reg-20',
+        JSON.stringify({
+          provider: 'claude',
+          providerHandleChain: [{ handle: { nativeId: regHealthyId } }],
+          lastTurn: { state: 'settled' }
+        })
+      )
+
+      // 3) Mixed chain: Experiential node 35 calls (<=40 healthy) + Regular node 30 calls (26..40 warning) -> MUST NOT mask regular node warning!
+      const regWarnId = 'cccccccc-2501-4000-8000-000000000013'
+      await writeClaudeCalls(regWarnId, 30)
+      insertSess.run(
+        'sess-r25-reg-30',
+        JSON.stringify({
+          provider: 'claude',
+          providerHandleChain: [{ handle: { nativeId: regWarnId } }],
+          lastTurn: { state: 'settled' }
+        })
+      )
+
+      // 4) Regular node > 40 calls (42 calls) -> danger; Experiential node > 40 calls (45 calls, <=60) -> warning
+      const regDangerId = 'cccccccc-2501-4000-8000-000000000014'
+      const expWarnId = 'cccccccc-2501-4000-8000-000000000015'
+      await writeClaudeCalls(regDangerId, 42)
+      await writeClaudeCalls(expWarnId, 45)
+      insertSess.run(
+        'sess-r25-reg-42',
+        JSON.stringify({
+          provider: 'claude',
+          providerHandleChain: [{ handle: { nativeId: regDangerId } }],
+          lastTurn: { state: 'settled' }
+        })
+      )
+      insertSess.run(
+        'sess-r25-exp-45',
+        JSON.stringify({
+          provider: 'claude',
+          providerHandleChain: [{ handle: { nativeId: expWarnId } }],
+          lastTurn: { state: 'settled' }
+        })
+      )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const makeBotNode = (idx: number, name: string, chatId: string) => ({
+        nodeId: `node-${idx}`,
+        roleKind: 'bot' as const,
+        botId: `bot-${idx}`,
+        displayName: name,
+        visualState: 'completed' as const,
+        chatId,
+        chatAvailable: true,
+        isCurrent: idx === 1,
+        round: idx,
+        itemNumber: null,
+        itemStatus: 'done' as const,
+        waitingOnText: null,
+        workerPods: [],
+        markdownBody: null,
+        links: [],
+        handedOffAt: null,
+        handoffSummary: null
+      })
+
+      // Case 1: 4 × 8 = 32 calls
+      const diag4x8 = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-4X8',
+        taskKey: 'PROJ-25-4X8',
+        title: '四节点低步数接力链',
+        isCompleted: true,
+        relayChain: [
+          makeBotNode(1, 'pm-bot', 'sess-r25-4x8-1'),
+          makeBotNode(2, 'dev-bot', 'sess-r25-4x8-2'),
+          makeBotNode(3, 'qa-bot', 'sess-r25-4x8-3'),
+          makeBotNode(4, 'release-bot', 'sess-r25-4x8-4')
+        ],
+        workerPods: [],
+        updatedAt: 1_710_000_500_000
+      })
+      assert.equal(diag4x8.badge.llmCalls, 32)
+      assert.equal(diag4x8.badge.peakNodeCalls, 8)
+      assert.equal(diag4x8.badge.alerts.includes('high_calls'), false, '4×8=32 calls must not false-alarm high_calls')
+      assert.equal(diag4x8.badge.tone, 'healthy')
+      assert.ok(diag4x8.optimizationPrompt.includes('单节点峰值 8 次'))
+      assert.ok(diag4x8.optimizationPrompt.includes('<=25'))
+      assert.ok(diag4x8.optimizationPrompt.includes('<=40'))
+
+      // Case 2: Experiential 35 + Regular 20 -> healthy
+      const diagExpOk = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-EXP-OK',
+        taskKey: 'PROJ-25-EXP-OK',
+        title: '体验官实测放宽基线验证',
+        isCompleted: true,
+        relayChain: [
+          makeBotNode(1, 'dev-bot', 'sess-r25-reg-20'),
+          makeBotNode(2, '体验官', 'sess-r25-exp-35')
+        ],
+        workerPods: [],
+        updatedAt: 1_710_000_500_000
+      })
+      assert.equal(diagExpOk.badge.llmCalls, 55)
+      assert.equal(diagExpOk.badge.peakNodeCalls, 35)
+      assert.equal(diagExpOk.badge.peakNodeLabel, '体验官')
+      assert.equal(diagExpOk.badge.alerts.includes('high_calls'), false, 'experiential 35 calls <= 40 must be healthy')
+      assert.equal(diagExpOk.badge.tone, 'healthy')
+
+      // Case 3: Mixed Experiential 35 (ok) + Regular 30 (warning >25) -> warning, high_calls triggered!
+      const diagMixed = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-MIXED',
+        taskKey: 'PROJ-25-MIXED',
+        title: '混合链常规节点超限不被实测掩盖',
+        isCompleted: true,
+        relayChain: [
+          makeBotNode(1, 'dev-bot', 'sess-r25-reg-30'),
+          makeBotNode(2, '体验官', 'sess-r25-exp-35')
+        ],
+        workerPods: [],
+        updatedAt: 1_710_000_500_000
+      })
+      assert.equal(diagMixed.badge.alerts.includes('high_calls'), true, 'regular 30 calls (>25) must trigger high_calls even alongside experiential 35')
+      assert.equal(diagMixed.badge.tone, 'warning')
+
+      // Case 4: Regular 42 (>40) -> danger; Experiential 45 (>40) -> warning
+      const diagRegDanger = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-REG-DANGER',
+        taskKey: 'PROJ-25-REG-DANGER',
+        title: '常规节点超 40 告警',
+        isCompleted: true,
+        relayChain: [makeBotNode(1, 'dev-bot', 'sess-r25-reg-42')],
+        workerPods: [],
+        updatedAt: 1_710_000_500_000
+      })
+      assert.equal(diagRegDanger.badge.alerts.includes('high_calls'), true)
+      assert.equal(diagRegDanger.badge.tone, 'danger')
+
+      const diagExpWarn = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-EXP-WARN',
+        taskKey: 'PROJ-25-EXP-WARN',
+        title: '实测节点超 40 关注',
+        isCompleted: true,
+        relayChain: [makeBotNode(1, 'UI 实测专员', 'sess-r25-exp-45')],
+        workerPods: [],
+        updatedAt: 1_710_000_500_000
+      })
+      assert.equal(diagExpWarn.badge.alerts.includes('high_calls'), true)
+      assert.equal(diagExpWarn.badge.tone, 'warning')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-25 AC-02: computes warm-turn cache hit rate excluding per-session cold start, guards all-single-call chains, and splits >5m TTL drops vs <=5m hot prefix breaks', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insertSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+
+      const writeClaudeSteps = async (
+        id: string,
+        steps: Array<{ tsMs: number; inp: number; cacheRead: number }>
+      ) => {
+        const lines = steps.map((s, idx) =>
+          JSON.stringify({
+            timestamp: new Date(s.tsMs).toISOString(),
+            message: {
+              id: `msg-${id}-${idx}`,
+              model: 'claude-sonnet-4-6',
+              usage: {
+                input_tokens: s.inp,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: s.cacheRead,
+                output_tokens: 250
+              }
+            }
+          })
+        )
+        await fs.writeFile(
+          path.join(env.claudeProjectsDir, 'proj-demo', `${id}.jsonl`),
+          lines.join('\n'),
+          'utf8'
+        )
+      }
+
+      const T0 = 1_710_100_000_000
+
+      // 1) Multi-session cold-start exclusion: 2 sessions, each has Step 1 (25k uncached, 0 cache) + Step 2 (3k uncached, 22k cacheRead)
+      // Raw total: 44k / 100k = 44% (<70%!), Warm-turn total: 44k / 50k = 88% (>=70% healthy!)
+      const multiWarm1 = 'cccccccc-2502-4000-8000-000000000001'
+      const multiWarm2 = 'cccccccc-2502-4000-8000-000000000002'
+      await writeClaudeSteps(multiWarm1, [
+        { tsMs: T0, inp: 25_000, cacheRead: 0 },
+        { tsMs: T0 + 15_000, inp: 3_000, cacheRead: 22_000 }
+      ])
+      await writeClaudeSteps(multiWarm2, [
+        { tsMs: T0 + 30_000, inp: 25_000, cacheRead: 0 },
+        { tsMs: T0 + 45_000, inp: 3_000, cacheRead: 22_000 }
+      ])
+      insertSess.run(
+        'sess-r25-warm-1',
+        JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: multiWarm1 } }], lastTurn: { state: 'settled' } })
+      )
+      insertSess.run(
+        'sess-r25-warm-2',
+        JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: multiWarm2 } }], lastTurn: { state: 'settled' } })
+      )
+
+      // 2) Multi-node all-single-call chain (3 nodes × 1 call each = 3 total calls, 0 warm turns) -> NO low_cache false alarm!
+      for (let i = 1; i <= 3; i++) {
+        const sid = `cccccccc-2502-4000-8000-00000000001${i}`
+        await writeClaudeSteps(sid, [{ tsMs: T0 + i * 5_000, inp: 20_000, cacheRead: 0 }])
+        insertSess.run(
+          `sess-r25-single-${i}`,
+          JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: sid } }], lastTurn: { state: 'settled' } })
+        )
+      }
+
+      // 3) TTL natural expiry (Δt = 6 min = 360_000 ms > 300_000 ms) -> ttlCacheDropCount = 1, hotCacheBreakCount = 0, NO low_cache alarm!
+      const ttlId = 'cccccccc-2502-4000-8000-000000000021'
+      await writeClaudeSteps(ttlId, [
+        { tsMs: T0, inp: 20_000, cacheRead: 0 },
+        { tsMs: T0 + 20_000, inp: 2_000, cacheRead: 20_000 },
+        { tsMs: T0 + 20_000 + 360_000, inp: 22_000, cacheRead: 0 } // Δt = 6m (>5m) TTL expiry
+      ])
+      insertSess.run(
+        'sess-r25-ttl',
+        JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: ttlId } }], lastTurn: { state: 'settled' } })
+      )
+
+      // 4) Hot prefix break (Δt = 40s <= 300_000 ms, relative cache_read drop > 70%: 30k -> 6k = 80% drop, overall warm hit rate still >70%) -> hotCacheBreakCount = 1, triggers low_cache warning!
+      const hotBreakId = 'cccccccc-2502-4000-8000-000000000022'
+      await writeClaudeSteps(hotBreakId, [
+        { tsMs: T0, inp: 30_000, cacheRead: 0 },
+        { tsMs: T0 + 15_000, inp: 2_000, cacheRead: 30_000 },
+        { tsMs: T0 + 30_000, inp: 2_000, cacheRead: 32_000 },
+        { tsMs: T0 + 70_000, inp: 28_000, cacheRead: 6_000 }, // Δt = 40s <= 5m, 32k -> 6k (>70% relative drop!)
+        { tsMs: T0 + 90_000, inp: 2_000, cacheRead: 34_000 }
+      ])
+      insertSess.run(
+        'sess-r25-hot-break',
+        JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: hotBreakId } }], lastTurn: { state: 'settled' } })
+      )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const makeNode = (idx: number, name: string, chatId: string) => ({
+        nodeId: `n-${idx}`,
+        roleKind: 'bot' as const,
+        botId: `b-${idx}`,
+        displayName: name,
+        visualState: 'completed' as const,
+        chatId,
+        chatAvailable: true,
+        isCurrent: idx === 1,
+        round: idx,
+        itemNumber: null,
+        itemStatus: 'done' as const,
+        waitingOnText: null,
+        workerPods: [],
+        markdownBody: null,
+        links: [],
+        handedOffAt: null,
+        handoffSummary: null
+      })
+
+      // Assert Case 1: Warm-turn hit rate 88%, raw 44%, healthy
+      const diagWarm = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-WARM',
+        taskKey: 'PROJ-25-WARM',
+        title: '多会话首呼剔除热轮次验证',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'pm-bot', 'sess-r25-warm-1'), makeNode(2, 'dev-bot', 'sess-r25-warm-2')],
+        workerPods: [],
+        updatedAt: T0 + 100_000
+      })
+      assert.equal(diagWarm.badge.cacheHitRate, 88)
+      assert.equal(diagWarm.badge.overallCacheHitRate, 44)
+      assert.equal(diagWarm.badge.alerts.includes('low_cache'), false)
+      assert.equal(diagWarm.badge.tone, 'healthy')
+      assert.ok(diagWarm.optimizationPrompt.includes('88%'))
+      assert.ok(diagWarm.optimizationPrompt.includes('44%'))
+
+      // Assert Case 2: 3 nodes × 1 call -> warmLlmCalls = 0, cacheHitRate = null, NO low_cache
+      const diagAllSingle = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-ALL-SINGLE',
+        taskKey: 'PROJ-25-ALL-SINGLE',
+        title: '多节点全单呼无热轮次',
+        isCompleted: true,
+        relayChain: [
+          makeNode(1, 'pm-bot', 'sess-r25-single-1'),
+          makeNode(2, 'dev-bot', 'sess-r25-single-2'),
+          makeNode(3, 'qa-bot', 'sess-r25-single-3')
+        ],
+        workerPods: [],
+        updatedAt: T0 + 100_000
+      })
+      assert.equal(diagAllSingle.badge.llmCalls, 3)
+      assert.equal(diagAllSingle.badge.warmLlmCalls, 0)
+      assert.equal(diagAllSingle.badge.cacheHitRate, null)
+      assert.equal(diagAllSingle.badge.alerts.includes('low_cache'), false)
+      assert.equal(diagAllSingle.badge.tone, 'healthy')
+      assert.ok(diagAllSingle.optimizationPrompt.includes('首轮冷启动（无热轮次）'))
+
+      // Assert Case 3: Δt > 5m -> TTL natural expiry 1, hot break 0, NO low_cache alarm
+      const diagTtl = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-TTL',
+        taskKey: 'PROJ-25-TTL',
+        title: '超过 5 分钟 TTL 自然过期',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'dev-bot', 'sess-r25-ttl')],
+        workerPods: [],
+        updatedAt: T0 + 500_000
+      })
+      assert.equal(diagTtl.badge.ttlCacheDropCount, 1)
+      assert.equal(diagTtl.badge.hotCacheBreakCount, 0)
+      assert.equal(diagTtl.cacheBreakpoints[0]?.category, 'ttl_expired')
+      assert.equal(diagTtl.badge.alerts.includes('low_cache'), false, 'Δt > 5m TTL natural expiry must NOT trigger low_cache alarm')
+      assert.equal(diagTtl.badge.tone, 'healthy')
+      assert.ok(diagTtl.optimizationPrompt.includes('TTL 自然过期 1 次'))
+      assert.ok(diagTtl.optimizationPrompt.includes('热执行前缀击穿 0 次'))
+
+      // Assert Case 4: Δt <= 5m -> Hot prefix break 1, triggers low_cache warning!
+      const diagHot = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-HOT',
+        taskKey: 'PROJ-25-HOT',
+        title: '5 分钟内热执行前缀击穿',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'dev-bot', 'sess-r25-hot-break')],
+        workerPods: [],
+        updatedAt: T0 + 500_000
+      })
+      assert.equal(diagHot.badge.ttlCacheDropCount, 0)
+      assert.equal(diagHot.badge.hotCacheBreakCount, 1)
+      assert.equal(diagHot.cacheBreakpoints[0]?.category, 'hot_prefix_break')
+      assert.equal(diagHot.badge.alerts.includes('low_cache'), true, 'Δt <= 5m hot prefix break MUST trigger low_cache alarm')
+      assert.equal(diagHot.badge.tone, 'warning')
+      assert.ok(diagHot.optimizationPrompt.includes('TTL 自然过期 0 次'))
+      assert.ok(diagHot.optimizationPrompt.includes('热执行前缀击穿 1 次'))
+
+      // Blast-radius exact boundary proof: Δt === 300_000 ms (<=5m) -> hot_prefix_break (warning), Δt === 300_001 ms (>5m) -> ttl_expired (healthy)
+      const exact300kId = 'cccccccc-2502-4000-8000-000000000031'
+      const exact300kPlus1Id = 'cccccccc-2502-4000-8000-000000000032'
+      await writeClaudeSteps(exact300kId, [
+        { tsMs: T0, inp: 20_000, cacheRead: 0 },
+        { tsMs: T0 + 300_000, inp: 20_000, cacheRead: 0 }
+      ])
+      await writeClaudeSteps(exact300kPlus1Id, [
+        { tsMs: T0, inp: 20_000, cacheRead: 0 },
+        { tsMs: T0 + 300_001, inp: 20_000, cacheRead: 0 }
+      ])
+      const boundaryDb = new DatabaseSync(env.sessDbPath)
+      boundaryDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run('sess-r25-300k', JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: exact300kId } }], lastTurn: { state: 'settled' } }))
+      boundaryDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run('sess-r25-300k1', JSON.stringify({ provider: 'claude', providerHandleChain: [{ handle: { nativeId: exact300kPlus1Id } }], lastTurn: { state: 'settled' } }))
+      boundaryDb.close()
+
+      const diagBoundaryHot = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-B300K',
+        taskKey: 'PROJ-25-B300K',
+        title: '5m 精确右闭边界',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'dev-bot', 'sess-r25-300k')],
+        workerPods: [],
+        updatedAt: T0 + 400_000
+      })
+      assert.equal(diagBoundaryHot.badge.hotCacheBreakCount, 1)
+      assert.equal(diagBoundaryHot.badge.alerts.includes('low_cache'), true)
+
+      const diagBoundaryTtl = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-B300K1',
+        taskKey: 'PROJ-25-B300K1',
+        title: '5m+1ms 精确开边界',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'dev-bot', 'sess-r25-300k1')],
+        workerPods: [],
+        updatedAt: T0 + 400_000
+      })
+      assert.equal(diagBoundaryTtl.badge.ttlCacheDropCount, 1)
+      assert.equal(diagBoundaryTtl.badge.hotCacheBreakCount, 0)
+      assert.equal(diagBoundaryTtl.badge.alerts.includes('low_cache'), false)
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-25 AC-03 & AC-04: reconciles Antigravity transcript.jsonl PLANNER_RESPONSE, filters >100KB gen_metadata snapshot blobs without ~244k false positives, and outputs per-node >200k breakdown', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      // Case A: Running Antigravity Worker with transcript.jsonl PLANNER_RESPONSE + .db with trailing >200KB gen_metadata snapshot blob + polluted 244k journal_items estimate
+      const agyLiveId = 'dddddddd-2503-4000-8000-000000000001'
+      const agyLiveDbPath = path.join(env.agyAccountHome, 'conversations', `${agyLiveId}.db`)
+      const agyLiveTrDir = path.join(
+        env.agyAccountHome,
+        'brain',
+        agyLiveId,
+        '.system_generated',
+        'logs'
+      )
+      await fs.mkdir(agyLiveTrDir, { recursive: true })
+      const agyLiveTrPath = path.join(agyLiveTrDir, 'transcript.jsonl')
+
+      await fs.writeFile(
+        agyLiveTrPath,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: '2026-12-23T02:00:00Z',
+            content: 'Execute task'
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-23T02:00:10Z',
+            model: 'gemini-4-carbon-medium',
+            input_tokens: 25_000,
+            cache_read_tokens: 0,
+            output_tokens: 800
+          }),
+          JSON.stringify({
+            step_index: 5,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-23T02:00:25Z',
+            model: 'gemini-4-carbon-medium',
+            input_tokens: 6_200,
+            cache_read_tokens: 25_000,
+            output_tokens: 650
+          }),
+          JSON.stringify({
+            step_index: 9,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-23T02:00:40Z',
+            model: 'gemini-4-carbon-medium',
+            input_tokens: 5_800,
+            cache_read_tokens: 31_200,
+            output_tokens: 720
+          })
+        ].join('\n'),
+        'utf8'
+      )
+
+      // Direct unit check on parseAntigravityTranscriptJsonl
+      const parsedTr = parseAntigravityTranscriptJsonl(await fs.readFile(agyLiveTrPath, 'utf8'))
+      assert.equal(parsedTr.steps.length, 3)
+      assert.equal(parsedTr.steps[2].totalInputTokens, 37_000)
+      assert.equal(parsedTr.logModel, 'gemini-4-carbon-medium')
+
+      // .db has steps + gen_metadata with trailing 260KB non-usage state snapshot blob
+      const bigSnapshotBlob = new Uint8Array(260_000)
+      bigSnapshotBlob.fill(0x5a)
+      assert.equal(
+        parseAntigravityGenMetadataBlob(bigSnapshotBlob).kind,
+        'empty',
+        '>100KB snapshot blob without exact usage must be skipped as empty'
+      )
+
+      const makeGenUsageRow = (opts: { uncached: number; cacheRead: number; out: number }) => {
+        const f4 = [
+          ...encodeProtoVarintField(2, opts.uncached),
+          ...encodeProtoVarintField(3, opts.out),
+          ...(opts.cacheRead > 0 ? encodeProtoVarintField(5, opts.cacheRead) : []),
+          ...encodeProtoVarintField(9, Math.floor(opts.out / 2)),
+          ...encodeProtoVarintField(10, opts.out - Math.floor(opts.out / 2))
+        ]
+        const f1 = encodeProtoLengthDelimited(4, f4)
+        return Uint8Array.from(encodeProtoLengthDelimited(1, f1))
+      }
+
+      const liveDb = new DatabaseSync(agyLiveDbPath)
+      liveDb.exec(
+        'CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);'
+      )
+      liveDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(0, makeGenUsageRow({ uncached: 25_000, cacheRead: 0, out: 800 }), 0)
+      liveDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, bigSnapshotBlob, bigSnapshotBlob.byteLength)
+      liveDb.close()
+
+      // Case B: Antigravity DB WITHOUT transcript.jsonl, only gen_metadata (2 exact rows + trailing 240KB snapshot blob without exact usage)
+      const agyDbOnlyId = 'dddddddd-2503-4000-8000-000000000002'
+      const agyDbOnlyPath = path.join(env.agyAccountHome, 'conversations', `${agyDbOnlyId}.db`)
+      const onlyDb = new DatabaseSync(agyDbOnlyPath)
+      onlyDb.exec(
+        'CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);'
+      )
+      onlyDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(0, makeGenUsageRow({ uncached: 22_000, cacheRead: 0, out: 500 }), 0)
+      onlyDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, makeGenUsageRow({ uncached: 6_000, cacheRead: 22_000, out: 600 }), 0)
+      const trailing240k = new Uint8Array(245_760)
+      trailing240k.fill(0x7b)
+      onlyDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(2, trailing240k, trailing240k.byteLength)
+      onlyDb.close()
+
+      // Case C (for AC-04): Truly >200k sub-worker node (2 calls >200k, peak 218.4k) alongside healthy Developer (51.0k) and PM (35.3k)
+      const workerOver200kId = 'dddddddd-2504-4000-8000-000000000003'
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${workerOver200kId}.jsonl`),
+        [
+          JSON.stringify({
+            timestamp: '2026-12-23T02:01:00Z',
+            message: { id: 'mw-1', model: 'claude-sonnet-4-6', usage: { input_tokens: 198_000, cache_read_input_tokens: 0, output_tokens: 900 } }
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-23T02:01:20Z',
+            message: { id: 'mw-2', model: 'claude-sonnet-4-6', usage: { input_tokens: 7_000, cache_read_input_tokens: 198_000, output_tokens: 800 } }
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-23T02:01:40Z',
+            message: { id: 'mw-3', model: 'claude-sonnet-4-6', usage: { input_tokens: 13_400, cache_read_input_tokens: 205_000, output_tokens: 850 } }
+          })
+        ].join('\n'),
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      // Notice object-shaped accountHome { variable, path } as observed in real Orca records
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-agy-live-tr',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: { variable: 'ORCA_DATA', path: path.relative(env.orcaDataDir, env.agyAccountHome) },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: agyLiveId } }],
+            lastTurn: { state: 'running' }
+          })
+        )
+      // Polluted 244k estimate in journal_items that MUST NOT be used!
+      sessDb
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'sess-agy-live-tr',
+          'e1',
+          'turn-polluted',
+          1,
+          'turn',
+          1_766_455_250_000,
+          JSON.stringify({
+            observedAt: 1_766_455_250_000,
+            body: {
+              kind: 'turn',
+              contextUsage: {
+                used: {
+                  kind: 'estimate',
+                  usage: { inputTokens: 244_200, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0 }
+                }
+              }
+            }
+          })
+        )
+
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-agy-gen-only',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: agyDbOnlyId } }],
+            lastTurn: { state: 'running' }
+          })
+        )
+
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-worker-over200k',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { nativeId: workerOver200kId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const makeBot = (idx: number, name: string, chatId: string) => ({
+        nodeId: `nb-${idx}`,
+        roleKind: 'bot' as const,
+        botId: `bb-${idx}`,
+        displayName: name,
+        visualState: 'working' as const,
+        chatId,
+        chatAvailable: true,
+        isCurrent: idx === 1,
+        round: idx,
+        itemNumber: null,
+        itemStatus: 'in_progress' as const,
+        waitingOnText: null,
+        workerPods: [],
+        markdownBody: null,
+        links: [],
+        handedOffAt: null,
+        handoffSummary: null
+      })
+
+      // Verify AC-03: No ~244k false positive or fake spike on either transcript-backed or gen_metadata-backed running worker
+      const diagAgy = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-AGY',
+        taskKey: 'PROJ-25-AGY',
+        title: 'Antigravity 运行中对账与快照过滤',
+        isCompleted: false,
+        relayChain: [
+          makeBot(1, '项目经理', 'sess-agy-live-tr'),
+          makeBot(2, 'Developer', 'sess-agy-gen-only')
+        ],
+        workerPods: [],
+        updatedAt: 1_766_455_300_000
+      })
+      assert.equal(diagAgy.badge.isEstimated, false, 'must use exact usage rather than ~244k estimate')
+      assert.equal(diagAgy.badge.over200kCalls, 0, 'must have zero >200k false positives')
+      assert.equal(diagAgy.badge.spikeCount, 0, 'must have zero fake spikes from snapshot blob')
+      assert.equal(diagAgy.badge.llmCalls, 5, '3 from transcript.jsonl + 2 from gen_metadata without double-counting')
+      assert.equal(diagAgy.badge.peakContextTokens, 37_000)
+
+      // Verify AC-04: Per-node >200k breakdown sorted by over200k desc & peak desc, carried into optimizationPrompt
+      const diagOver200k = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-OVER200K',
+        taskKey: 'PROJ-25-OVER200K',
+        title: '模块 1 按节点归因验证',
+        isCompleted: true,
+        relayChain: [
+          makeBot(1, '项目经理', 'sess-agy-gen-only'), // peak 28.0k (0 over200k)
+          makeBot(2, 'Developer', 'sess-agy-live-tr'), // peak 37.0k (0 over200k)
+          makeBot(3, 'Developer · Worker', 'sess-worker-over200k') // 2 calls >200k, peak 218.4k
+        ],
+        workerPods: [],
+        updatedAt: 1_766_455_300_000
+      })
+      assert.equal(diagOver200k.badge.over200kCalls, 2)
+      assert.ok(Array.isArray(diagOver200k.nodeOver200kBreakdown))
+      assert.equal(diagOver200k.nodeOver200kBreakdown?.length, 3)
+      assert.deepEqual(diagOver200k.nodeOver200kBreakdown?.[0], {
+        nodeLabel: 'Developer · Worker',
+        over200kCalls: 2,
+        peakContextTokens: 218_400,
+        isOver200k: true,
+        isEstimated: false
+      })
+      assert.deepEqual(diagOver200k.nodeOver200kBreakdown?.[1], {
+        nodeLabel: 'Developer',
+        over200kCalls: 0,
+        peakContextTokens: 37_000,
+        isOver200k: false,
+        isEstimated: false
+      })
+      assert.deepEqual(diagOver200k.nodeOver200kBreakdown?.[2], {
+        nodeLabel: '项目经理',
+        over200kCalls: 0,
+        peakContextTokens: 28_000,
+        isOver200k: false,
+        isEstimated: false
+      })
+      assert.ok(diagOver200k.optimizationPrompt.includes('Developer · Worker'))
+      assert.ok(diagOver200k.optimizationPrompt.includes('218.4k'))
+      assert.ok(diagOver200k.optimizationPrompt.includes('Developer'))
+      assert.ok(diagOver200k.optimizationPrompt.includes('37.0k'))
+      assert.ok(diagOver200k.optimizationPrompt.includes('项目经理'))
+      assert.ok(diagOver200k.optimizationPrompt.includes('28.0k'))
+
+      // Blast-radius companion fingerprint proof: when an active .db-only Antigravity session later writes transcript.jsonl,
+      // collectPipelineBadges MUST detect the companion transcript fingerprint change and switch to transcript.jsonl without stale cache freeze
+      const targetGenToTr = {
+        pipelineKey: 'task:PROJ-25-GEN-TO-TR',
+        taskKey: 'PROJ-25-GEN-TO-TR',
+        title: '伴生 transcript.jsonl 动态出现缓存自动失效',
+        isCompleted: false,
+        relayChain: [makeBot(1, 'Developer', 'sess-agy-gen-only')],
+        workerPods: [],
+        updatedAt: 1_766_455_300_000
+      }
+      const pollBeforeTr = await engine.collectPipelineBadges([targetGenToTr], {})
+      assert.equal(pollBeforeTr.badgesByPipelineKey.get('task:PROJ-25-GEN-TO-TR')?.llmCalls, 2)
+
+      const newTrDir = path.join(
+        env.agyAccountHome,
+        'brain',
+        agyDbOnlyId,
+        '.system_generated',
+        'logs'
+      )
+      await fs.mkdir(newTrDir, { recursive: true })
+      await fs.writeFile(
+        path.join(newTrDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-23T02:10:00Z', model: 'gemini-4-carbon-medium', input_tokens: 22_000, cache_read_tokens: 0, output_tokens: 500 }),
+          JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-23T02:10:15Z', model: 'gemini-4-carbon-medium', input_tokens: 6_000, cache_read_tokens: 22_000, output_tokens: 600 }),
+          JSON.stringify({ step_index: 8, type: 'PLANNER_RESPONSE', created_at: '2026-12-23T02:10:30Z', model: 'gemini-4-carbon-medium', input_tokens: 5_000, cache_read_tokens: 28_000, output_tokens: 450 })
+        ].join('\n'),
+        'utf8'
+      )
+
+      const pollAfterTr = await engine.collectPipelineBadges(
+        [targetGenToTr],
+        pollBeforeTr.nextPersistedCache
+      )
+      assert.equal(
+        pollAfterTr.badgesByPipelineKey.get('task:PROJ-25-GEN-TO-TR')?.llmCalls,
+        3,
+        'companion transcript.jsonl creation must invalidate cached .db fingerprint immediately'
+      )
+      assert.equal(
+        pollAfterTr.badgesByPipelineKey.get('task:PROJ-25-GEN-TO-TR')?.peakContextTokens,
+        33_000
+      )
     } finally {
       await env.cleanup()
     }
