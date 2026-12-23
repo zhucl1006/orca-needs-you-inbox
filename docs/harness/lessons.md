@@ -10,3 +10,6 @@
 - **模型档位分类必须按非字母数字词边界分词匹配**：严禁裸子串 `.includes()` 匹配，防止 `gemini-3-pro` 误命中 `mini` 被错判为 `light`（已固化于 `src/worker.test.ts` `classifyModelTier` 词边界单测）。
 - **沙盒 HTML 面板禁止在 `html` / `body` 上设置 `overflow-x: hidden`**：Blink 内核下会触发滚动容器劫持导致 `sticky` 吸顶失效，必须统一使用 `overflow-x: clip`（已固化于 `src/panel.test.ts` sticky 护栏单测）。
 - **严禁让静态 `waiting` 假转圈或截断 `description` 当等待说明**：仅真 `working` 会话或挂载 `running` 子 Worker 的当前轮次节点可展示动态旋转指示，`waitingNote` 仅读取 `rawItem.wait`（已固化于 `src/panel.test.ts` 与 `src/worker.test.ts` 旋转指示隔离单测）。
+- **严禁将派单上下文中的真实 Notion 32-hex 页面 ID、会话或仓库 UUID 复制进公开仓测试与文档**：统一使用明显虚构的合成占位串，并在根级 `AGENTS.md` `## 3.` 公开仓库脱敏要求中常驻执行。
+- **禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片**：突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`，模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`（已固化于 `src/worker.test.ts` 与 `src/panel.test.ts` `BUG-23` 回归单测）。
+- **禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效**：Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉（已固化于 `src/worker.test.ts` 与 `src/panel.test.ts` `BUG-24` 回归单测）。

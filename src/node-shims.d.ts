@@ -79,6 +79,7 @@ declare var process: {
   execPath: string
   platform: string
   pid: number
+  cwd(): string
 }
 
 interface NodeBuffer extends Uint8Array {
@@ -103,6 +104,7 @@ declare module 'node:fs/promises' {
     mtimeMs: number
     isFile(): boolean
     isDirectory(): boolean
+    isSymbolicLink(): boolean
   }
 
   export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
@@ -112,6 +114,10 @@ declare module 'node:fs/promises' {
   export function writeFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
   export function appendFile(path: string, data: string | Uint8Array, encoding?: 'utf8'): Promise<void>
   export function stat(path: string): Promise<FileStats>
+  export function lstat(path: string): Promise<FileStats>
+  export function realpath(path: string): Promise<string>
+  export function rename(oldPath: string, newPath: string): Promise<void>
+  export function symlink(target: string, path: string, type?: 'file' | 'dir' | 'junction'): Promise<void>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function mkdtemp(prefix: string): Promise<string>
   export function utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
@@ -135,6 +141,7 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export const sep: string
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
   export function normalize(p: string): string
@@ -142,4 +149,12 @@ declare module 'node:path' {
   export function dirname(p: string): string
   export function basename(p: string, suffix?: string): string
   export function isAbsolute(p: string): boolean
+}
+
+declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string | Uint8Array, inputEncoding?: 'utf8'): Hash
+    digest(encoding: 'hex' | 'base64'): string
+  }
+  export function createHash(algorithm: string): Hash
 }

@@ -97,10 +97,17 @@ function bootstrapPanel() {
   })
 
   root.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && ctrl.getState().isIntervalMenuOpen) {
-      ev.preventDefault()
-      ctrl.toggleIntervalMenu(false)
-      return
+    if (ev.key === 'Escape') {
+      if (ctrl.getState().hasAgentsMdPreviewModal) {
+        ev.preventDefault()
+        ctrl.closeAgentsMdWritePreview()
+        return
+      }
+      if (ctrl.getState().isIntervalMenuOpen) {
+        ev.preventDefault()
+        ctrl.toggleIntervalMenu(false)
+        return
+      }
     }
     const target = ev.target
     if (
@@ -129,6 +136,39 @@ function bootstrapPanel() {
       if (uid && Number.isInteger(qIdx) && Number.isInteger(optIdx)) {
         ctrl.toggleMultiOptionByIndex(uid, qIdx, optIdx, target.checked)
       }
+      return
+    }
+
+    if (
+      target instanceof HTMLSelectElement &&
+      target.dataset.action === 'select-agents-repo'
+    ) {
+      const scopeKey = target.dataset.scopeKey ?? ''
+      if (scopeKey) {
+        ctrl.selectAgentsMdRepo(scopeKey, target.value)
+      }
+      return
+    }
+
+    if (
+      target instanceof HTMLInputElement &&
+      target.type === 'checkbox' &&
+      target.dataset.action === 'toggle-agents-rule'
+    ) {
+      const scopeKey = target.dataset.scopeKey ?? ''
+      const ruleId = target.dataset.ruleId ?? ''
+      if (scopeKey && ruleId) {
+        ctrl.toggleAgentsMdRule(scopeKey, ruleId, target.checked)
+      }
+      return
+    }
+
+    if (
+      target instanceof HTMLInputElement &&
+      target.type === 'checkbox' &&
+      target.dataset.action === 'toggle-agents-dirty-ack'
+    ) {
+      ctrl.toggleAgentsMdDirtyAck(target.checked)
     }
   })
 
@@ -318,6 +358,60 @@ function bootstrapPanel() {
       if (pipelineKey) {
         void ctrl.launchOptimizationChat(pipelineKey)
       }
+      return
+    }
+
+    if (action === 'toggle-best-practice-panel') {
+      ev.preventDefault()
+      void ctrl.toggleBestPracticePanel()
+      return
+    }
+
+    if (action === 'open-best-practice-panel') {
+      ev.preventDefault()
+      void ctrl.toggleBestPracticePanel(true)
+      return
+    }
+
+    if (action === 'copy-agents-rules') {
+      ev.preventDefault()
+      const scopeKey = actionEl.dataset.scopeKey ?? ''
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      if (scopeKey) {
+        void ctrl.copyAgentsMdRules(scopeKey, { pipelineKey })
+      }
+      return
+    }
+
+    if (action === 'launch-agents-chat') {
+      ev.preventDefault()
+      const scopeKey = actionEl.dataset.scopeKey ?? ''
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      if (scopeKey) {
+        void ctrl.launchAgentsMdChat(scopeKey, { pipelineKey })
+      }
+      return
+    }
+
+    if (action === 'open-agents-write-preview') {
+      ev.preventDefault()
+      const scopeKey = actionEl.dataset.scopeKey ?? ''
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      if (scopeKey) {
+        void ctrl.openAgentsMdWritePreview(scopeKey, { pipelineKey })
+      }
+      return
+    }
+
+    if (action === 'confirm-agents-write') {
+      ev.preventDefault()
+      void ctrl.confirmAgentsMdWrite()
+      return
+    }
+
+    if (action === 'close-agents-write-preview') {
+      ev.preventDefault()
+      ctrl.closeAgentsMdWritePreview()
     }
   })
 
