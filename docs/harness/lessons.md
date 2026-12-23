@@ -13,3 +13,4 @@
 - **严禁将派单上下文中的真实 Notion 32-hex 页面 ID、会话或仓库 UUID 复制进公开仓测试与文档**：统一使用明显虚构的合成占位串，并在根级 `AGENTS.md` `## 3.` 公开仓库脱敏要求中常驻执行。
 - **禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片**：突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`，模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`（已固化于 `src/worker.test.ts` 与 `src/panel.test.ts` `BUG-23` 回归单测）。
 - **禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效**：Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉（已固化于 `src/worker.test.ts` 与 `src/panel.test.ts` `BUG-24` 回归单测）。
+- **禁止同名 `nodeLabel` 跨多轮返修/子 Worker 聚合 `nodeCallsBreakdown` 时丢失单会话峰值或手写未实际产出的 Mock 可选字段**：必须由生产者产出单会话 `peakSessionCalls` 与 `tone` 并经 Worker→Panel 真实产物联调单测校验（已固化于 `src/worker.test.ts` 与 `src/panel.test.ts` `REQ-25` 联调单测）。

@@ -217,6 +217,7 @@ export type AgentsMdGuardrailRule = {
   reason: string
   source: AgentsMdRuleSource
   alertCode: TokenAlertCode | null
+  evidenceTag?: string | null
 }
 
 export type RegisteredRepoOption = {

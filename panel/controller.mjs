@@ -820,7 +820,8 @@ export function createPanelController(options) {
       line: '- [防复发] 禁止对 >250 行源码、测试脚本或大 JSON/日志执行全量读取与连续 >150 行伪分页线性通读 → 必须先用 rg -n / jq 定位行号与字段，再按 <=120 行窗口精准切片读取（根因：单步大输出会瞬间撑爆上下文窗口）。',
       reason: '消除单步 >=10k tokens 读取突刺，将单次文件读取控制在 <4k tokens。',
       source: 'best_practice',
-      alertCode: null
+      alertCode: null,
+      evidenceTag: null
     },
     {
       id: 'bp_flash_subagent',
@@ -828,7 +829,8 @@ export function createPanelController(options) {
       line: '- [防复发] 禁止在主会话跨多段通读 >800 行巨型文件或执行全仓盲搜污染上下文 → 跨段调研与确定性检索必须委派轻量 flash 只读子代理并仅返回 <=30 行行号索引表（根因：读写隔离保护主会话缓存前缀与低水位）。',
       reason: '保持主会话低上下文水位与热轮次 Prompt Cache 前缀稳定。',
       source: 'best_practice',
-      alertCode: null
+      alertCode: null,
+      evidenceTag: null
     },
     {
       id: 'bp_one_call_gates',
@@ -836,7 +838,8 @@ export function createPanelController(options) {
       line: '- [防复发] 禁止将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整构建日志 → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘，stdout 仅输出 <=15 行汇总表（根因：压缩往返呼叫轮次并阻断噪音日志堆积）。',
       reason: '将 4~6 次串行检查合并为 1 次调用，显著降低单会话呼叫轮次。',
       source: 'best_practice',
-      alertCode: null
+      alertCode: null,
+      evidenceTag: null
     },
     {
       id: 'bp_relay_handoff',
@@ -844,11 +847,19 @@ export function createPanelController(options) {
       line: '- [防复发] 禁止单会话突破 25 步或 100k tokens 硬水位继续长跑及向协调会话回灌长日志 → 触达水位或跨阶段边界必须写 <1.5k 交接卡收口拆棒，子任务最终仅回传 <=15 行结构化结论卡与证据路径（根因：阻断跨轮次 >200k 上下文滚雪球）。',
       reason: '将 >200k 高耗调用压至 0 次，避免协调主会话上下文跨轮次膨胀。',
       source: 'best_practice',
-      alertCode: null
+      alertCode: null,
+      evidenceTag: null
     }
   ]
 
-  let isBestPracticePanelOpen = false
+  /** @type {{ scopeKey: string; pipelineKey: string | null } | null} */
+  let agentsMdModal = null
+  /** @type {Record<string, boolean>} */
+  const supplementOpenByScope = {}
+  /** @type {Record<string, string>} */
+  const manualCopyTextByScope = {}
+  /** @type {Record<string, string>} */
+  const manualCopyPromptByPipelineKey = {}
   /** @type {RegisteredRepoOption[]} */
   let registeredRepos = []
   /** @type {AgentsMdGuardrailRule[]} */
@@ -1019,63 +1030,280 @@ export function createPanelController(options) {
   }
 
   /**
-   * Fallback client-side rule derivation when detail.diagnosticRules is absent (e.g. legacy mock tests).
+   * Browser fallback copy via hidden `<textarea>` selection + `document.execCommand('copy')`.
+   * @param {string} text
+   * @returns {boolean}
+   */
+  function tryExecCommandCopy(text) {
+    if (!text) return false
+    const doc = typeof globalThis.document !== 'undefined' ? globalThis.document : null
+    if (
+      !doc ||
+      typeof doc.createElement !== 'function' ||
+      typeof doc.execCommand !== 'function' ||
+      !doc.body
+    ) {
+      return false
+    }
+    const prevActive = doc.activeElement
+    const ta = doc.createElement('textarea')
+    try {
+      ta.value = text
+      if (typeof ta.setAttribute === 'function') {
+        ta.setAttribute('readonly', '')
+        ta.setAttribute('aria-hidden', 'true')
+      }
+      if (ta.style) {
+        ta.style.position = 'fixed'
+        ta.style.top = '-9999px'
+        ta.style.left = '-9999px'
+        ta.style.opacity = '0'
+        ta.style.pointerEvents = 'none'
+      }
+      doc.body.appendChild(ta)
+      if (typeof ta.focus === 'function') {
+        ta.focus({ preventScroll: true })
+      }
+      if (typeof ta.select === 'function') {
+        ta.select()
+      }
+      if (typeof ta.setSelectionRange === 'function') {
+        ta.setSelectionRange(0, text.length)
+      }
+      return Boolean(doc.execCommand('copy'))
+    } catch {
+      return false
+    } finally {
+      try {
+        if (ta.parentNode && typeof ta.parentNode.removeChild === 'function') {
+          ta.parentNode.removeChild(ta)
+        } else if (typeof ta.remove === 'function') {
+          ta.remove()
+        } else if (doc.body && typeof doc.body.removeChild === 'function') {
+          doc.body.removeChild(ta)
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+      try {
+        if (prevActive && typeof /** @type {any} */ (prevActive).focus === 'function') {
+          /** @type {any} */ (prevActive).focus({ preventScroll: true })
+        }
+      } catch {
+        // ignore focus restore failure
+      }
+    }
+  }
+
+  /**
+   * Attempts `navigator.clipboard.writeText` first, then hidden `<textarea>` + `execCommand('copy')`.
+   * @param {string} text
+   * @returns {Promise<boolean>}
+   */
+  async function tryBrowserClipboardWrite(text) {
+    if (!text) return false
+    try {
+      const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined
+      if (nav?.clipboard?.writeText) {
+        await nav.clipboard.writeText(text)
+        return true
+      }
+    } catch {
+      // fall through to execCommand('copy')
+    }
+    return tryExecCommandCopy(text)
+  }
+
+  /**
+   * @param {unknown} raw
+   * @param {string} fallback
+   */
+  function sanitizeClientRuleLabel(raw, fallback) {
+    if (typeof raw !== 'string') return fallback
+    const cleaned = raw
+      .replace(/[\r\n`]+/g, ' ')
+      .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\)\S+/g, '<path>')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!cleaned) return fallback
+    return cleaned.length > 40 ? `${cleaned.slice(0, 39)}…` : cleaned
+  }
+
+  /**
+   * Client-side dynamic 5-dimension attribution rule synthesis mirroring `deriveDiagnosticGuardrailRules`.
+   * Returns `[]` on healthy 0-anomaly pipelines so healthy chains never render fake lesions.
    * @param {any} detail
    * @returns {AgentsMdGuardrailRule[]}
    */
   function deriveFallbackDiagnosticRules(detail) {
-    if (Array.isArray(detail?.diagnosticRules) && detail.diagnosticRules.length > 0) {
+    if (!detail || typeof detail !== 'object') {
+      return []
+    }
+    if (Array.isArray(detail.diagnosticRules)) {
       return detail.diagnosticRules
     }
-    const b = detail?.badge ?? {}
+    const b = detail.badge ?? {}
     const alerts = new Set(Array.isArray(b.alerts) ? b.alerts : [])
     /** @type {AgentsMdGuardrailRule[]} */
     const out = []
-    if (alerts.has('over_200k') || (b.over200kCalls ?? 0) > 0) {
+
+    const rawOverNodes = Array.isArray(detail.nodeOver200kBreakdown)
+      ? detail.nodeOver200kBreakdown
+      : Array.isArray(detail.over200kByNode)
+        ? detail.over200kByNode
+        : []
+    const overNodes = [...rawOverNodes]
+      .filter((n) => n && (n.isOver200k || (n.over200kCalls ?? 0) > 0))
+      .sort((a, b2) => (b2.peakContextTokens ?? 0) - (a.peakContextTokens ?? 0))
+    if (alerts.has('over_200k') || (b.over200kCalls ?? 0) > 0 || overNodes.length > 0) {
+      const topOver = overNodes[0]
+      const overLabel = topOver ? sanitizeClientRuleLabel(topOver.nodeLabel, '') : ''
+      const peakTok = Math.max(topOver?.peakContextTokens ?? 0, b.peakContextTokens ?? 0)
+      const peakStr = peakTok > 0 ? formatCompactTokens(peakTok) : '>200k'
+      const overCalls = (b.over200kCalls ?? 0) > 0 ? b.over200kCalls : Math.max(1, topOver?.over200kCalls ?? 1)
+      const targetStr = overLabel
+        ? `${overLabel}${overNodes.length > 1 ? ` 等 ${overNodes.length} 个` : ' 等'}节点`
+        : '执行节点'
+      const evidenceTag = overLabel
+        ? `实测证据：${overLabel} 峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
+        : `实测证据：峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
       out.push({
-        ...DEFAULT_BEST_PRACTICE_RULES[3],
         id: 'diag_over_200k_split',
+        title: `硬水位拆棒熔断：${overLabel ? `${overLabel} 峰值 ${peakStr}` : `峰值 ${peakStr}`}（>200k ${overCalls} 次）`,
+        line: `- [防复发] 禁止 ${targetStr} 单会话突破 25 步或 100k tokens 硬水位继续跨阶段长跑导致跨入 >200k 区间（本链实测峰值 ${peakStr} · 越界 ${overCalls} 次） → 触达水位或阶段边界必须立即写 <1.5k 交接卡收口拆棒，子任务最终仅回传 <=15 行结构化结论卡。`,
+        reason: `${evidenceTag}，需通过 25 步 / 100k 硬水位拆棒熔断阻断超长上下文重放。`,
         source: 'diagnostic_alert',
-        alertCode: 'over_200k'
+        alertCode: 'over_200k',
+        evidenceTag
       })
     }
-    if (alerts.has('context_spike') || (b.spikeCount ?? 0) > 0 || (detail?.spikes?.length ?? 0) > 0) {
-      out.push({
-        ...DEFAULT_BEST_PRACTICE_RULES[0],
-        id: 'diag_context_spike_slice',
-        source: 'diagnostic_alert',
-        alertCode: 'context_spike'
-      })
+
+    const sortedSpikes = Array.isArray(detail.spikes)
+      ? [...detail.spikes].sort((a, b2) => (b2.deltaTokens ?? 0) - (a.deltaTokens ?? 0))
+      : []
+    if (alerts.has('context_spike') || (b.spikeCount ?? 0) > 0 || sortedSpikes.length > 0) {
+      const topSpike = sortedSpikes[0]
+      const totalSpikes = Math.max(b.spikeCount ?? 0, sortedSpikes.length)
+      if (topSpike) {
+        const spNode = sanitizeClientRuleLabel(topSpike.nodeLabel, '执行节点')
+        const spTool = sanitizeClientRuleLabel(topSpike.toolName, '工具调用')
+        const deltaStr = `+${formatCompactTokens(topSpike.deltaTokens ?? 0)}`
+        const stepStr = (topSpike.stepTokens ?? 0) > 0 ? `步水位 ${formatCompactTokens(topSpike.stepTokens)}` : ''
+        const evidenceTag = `实测证据：${spNode} 调用 ${spTool} 单步暴涨 ${deltaStr}${
+          stepStr ? `（${stepStr}${totalSpikes > 1 ? ` · 共 ${totalSpikes} 处` : ''}）` : ''
+        }`
+        out.push({
+          id: 'diag_context_spike_slice',
+          title: `消除 ${spNode} 单步突刺（${deltaStr}）：大文件 rg -n 切片与大 JSON jq 投影`,
+          line: `- [防复发] 禁止在 ${spNode} 等节点通过 ${spTool} 对 >250 行源码/脚本或大 JSON/日志执行全量读取与连续 >150 行伪分页线性通读（本链实测单步暴涨 ${deltaStr}${stepStr ? ` · ${stepStr}` : ''}） → 必须先用 rg -n 定位行号或 jq 按字段投影，再按 <=120 行窗口精准切片读取。`,
+          reason: `${evidenceTag}，需将大文件读取与大 JSON 输出收敛为符号定位切片及字段投影。`,
+          source: 'diagnostic_alert',
+          alertCode: 'context_spike',
+          evidenceTag
+        })
+      } else {
+        const evidenceTag = `实测证据：检出 ${totalSpikes} 处 >=10k 单步上下文突刺`
+        out.push({
+          id: 'diag_context_spike_slice',
+          title: `消除单步读取突刺（实测 ${totalSpikes} 处）：rg -n 切片与 jq 字段投影`,
+          line: `- [防复发] 禁止对 >250 行源码、测试脚本或大 JSON/日志执行全量读取与连续 >150 行伪分页线性通读（本链实测 ${totalSpikes} 处 >=10k 突刺） → 必须先用 rg -n 定位行号或 jq 按字段投影，再按 <=120 行窗口精准切片读取。`,
+          reason: `${evidenceTag}，需改为符号定位后小窗口切片读取。`,
+          source: 'diagnostic_alert',
+          alertCode: 'context_spike',
+          evidenceTag
+        })
+      }
     }
-    if (
-      alerts.has('high_calls') ||
-      (Array.isArray(detail?.nodeCallsBreakdown) &&
-        detail.nodeCallsBreakdown.some(
-          /** @param {{ tone?: string }} n */ (n) => n.tone === 'warning' || n.tone === 'danger'
-        ))
-    ) {
+
+    const offendingCallNodes = Array.isArray(detail.nodeCallsBreakdown)
+      ? detail.nodeCallsBreakdown
+          .map(/** @param {any} n */ (n) => {
+            const peak = n.peakSessionCalls ?? n.llmCalls ?? 0
+            const limit = n.baselineLimit ?? (n.isExperiential ? 40 : 25)
+            return { ...n, peak, limit, excess: peak - limit }
+          })
+          .filter(/** @param {any} n */ (n) => n.tone === 'warning' || n.tone === 'danger' || n.peak > n.limit)
+          .sort(/** @param {any} a @param {any} b2 */ (a, b2) => b2.excess - a.excess || b2.peak - a.peak)
+      : []
+    if (alerts.has('high_calls') || offendingCallNodes.length > 0) {
+      const topCall = offendingCallNodes[0]
+      const callNode = topCall
+        ? sanitizeClientRuleLabel(topCall.nodeLabel, '高频节点')
+        : sanitizeClientRuleLabel(b.peakNodeLabel, '执行节点')
+      const compareStr = topCall
+        ? `${topCall.peak} 呼 > ${topCall.limit} 呼基线`
+        : `${b.peakNodeCalls ?? b.llmCalls ?? 26} 呼超出基线`
+      const evidenceTag = `实测证据：${callNode} 单会话 ${compareStr}`
       out.push({
-        ...DEFAULT_BEST_PRACTICE_RULES[2],
         id: 'diag_high_calls_batch',
+        title: `收敛 ${callNode} 高频呼叫（${compareStr}）：探查与硬门禁 1-Call 聚合落盘`,
+        line: `- [防复发] 禁止 ${callNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${compareStr}） → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
+        reason: `${evidenceTag}，需通过 1-Call 聚合探查与聚合门禁落盘压缩呼叫轮次。`,
         source: 'diagnostic_alert',
-        alertCode: 'high_calls'
+        alertCode: 'high_calls',
+        evidenceTag
       })
     }
-    if (
-      alerts.has('low_cache') ||
-      (b.hotCacheBreakCount ?? 0) > 0 ||
-      (detail?.cacheBreakpoints?.length ?? 0) > 0
-    ) {
+
+    const allBps = Array.isArray(detail.cacheBreakpoints) ? detail.cacheBreakpoints : []
+    const ttlBps = allBps.filter(
+      /** @param {any} bp */ (bp) =>
+        bp &&
+        (bp.category === 'ttl_expired' ||
+          (bp.pauseSeconds !== null && bp.pauseSeconds >= 300) ||
+          (typeof bp.deltaMs === 'number' && bp.deltaMs >= 300_000))
+    )
+    const hotBps = allBps.filter(
+      /** @param {any} bp */ (bp) =>
+        bp && (bp.category === 'hot_prefix_break' || (!ttlBps.includes(bp) && bp.category !== 'ttl_expired'))
+    )
+    const rawTtl = b.ttlBreakCount ?? b.ttlCacheDropCount
+    const ttlCount = typeof rawTtl === 'number' ? Math.max(rawTtl, ttlBps.length) : ttlBps.length
+    const hotCount =
+      typeof b.hotCacheBreakCount === 'number'
+        ? Math.max(b.hotCacheBreakCount, hotBps.length)
+        : hotBps.length
+    const rawRate = b.hotCacheHitRate ?? b.cacheHitRate
+    const hotRate = typeof rawRate === 'number' && Number.isFinite(rawRate) ? Math.round(rawRate) : null
+
+    if (ttlCount > 0) {
+      const coldSum = ttlBps.reduce(/** @param {number} acc @param {any} bp */ (acc, bp) => acc + ((bp.coldInputTokens ?? 0) > 0 ? bp.coldInputTokens : 0), 0)
+      const ttlNode = ttlBps[0]?.nodeLabel ? sanitizeClientRuleLabel(ttlBps[0].nodeLabel, '') : ''
+      const coldStr = coldSum > 0 ? ` · 冷重放 +${formatCompactTokens(coldSum)}` : ''
+      const evidenceTag = `实测证据：>5m 冷却断层 ${ttlCount} 次${coldSum > 0 ? `（冷重放 +${formatCompactTokens(coldSum)}${ttlNode ? ` · ${ttlNode}` : ''}）` : ''}`
       out.push({
-        ...DEFAULT_BEST_PRACTICE_RULES[1],
-        id: 'diag_low_cache_prefix',
+        id: 'diag_cache_ttl_cooldown',
+        title: `防 >5m 冷却断层冷重放（实测 ${ttlCount} 次${coldStr}）：主会话瘦身与跨等待期拆棒`,
+        line: `- [防复发] 禁止${ttlNode ? ` ${ttlNode} 等` : ''}长上下文会话携带臃肿历史跨 >5m 外部等待期（审批/CI/子任务）原会话续跑引发 Prompt Cache TTL 冷却断层冷重放（本链实测断层 ${ttlCount} 次${coldStr}） → 跨等待期前必须先沉淀精简交接摘要瘦身主会话或拆棒启新会话承接。`,
+        reason: `${evidenceTag}，需在跨 >5m 等待期前瘦身主会话或拆棒阻断历史前缀全量冷重放。`,
         source: 'diagnostic_alert',
-        alertCode: 'low_cache'
+        alertCode: 'low_cache',
+        evidenceTag
       })
     }
-    return out.length > 0
-      ? out
-      : [DEFAULT_BEST_PRACTICE_RULES[0], DEFAULT_BEST_PRACTICE_RULES[2]]
+
+    const isHotLow =
+      hotCount > 0 ||
+      (hotRate !== null && hotRate < 70 && (alerts.has('low_cache') || hotRate < 50)) ||
+      (alerts.has('low_cache') && ttlCount === 0)
+    if (isHotLow) {
+      const hotBp = hotBps[0]
+      const hotNode = hotBp?.nodeLabel ? sanitizeClientRuleLabel(hotBp.nodeLabel, '') : ''
+      const ratePhrase = hotRate !== null ? `热命中率 ${hotRate}%` : '热轮次前缀击穿'
+      const breakPhrase = hotCount > 0 ? ` · 热前缀击穿 ${hotCount} 次` : ''
+      const evidenceTag = `实测证据：${ratePhrase}${breakPhrase}${hotNode ? `（${hotNode}${hotBp?.stepLabel ? ` ${hotBp.stepLabel}` : ''}）` : ''}`
+      out.push({
+        id: 'diag_cache_hot_prefix',
+        title: `锁定热轮次缓存前缀（实测 ${ratePhrase}）：禁止中途动态切工具或改系统前缀`,
+        line: `- [防复发] 禁止在${hotNode ? ` ${hotNode} 等` : ''}热执行轮次中途动态切换工具集/MCP 或注入浮动时间戳改写系统前缀击穿 Prompt Cache（本链实测${ratePhrase}${breakPhrase}） → 必须全程锁定静态系统提示词与工具前缀，保持连续热轮次高缓存复用。`,
+        reason: `${evidenceTag}，需锁定静态前缀并杜绝热轮次中途动态增删工具或改写系统提示词。`,
+        source: 'diagnostic_alert',
+        alertCode: 'low_cache',
+        evidenceTag
+      })
+    }
+
+    return out
   }
 
   /**
@@ -1099,10 +1327,12 @@ export function createPanelController(options) {
         selectedRepoIdByScope['best-practice'] = registeredRepos[0].repoId
       }
       if (pipelineKey) {
-        const diagRules =
-          Array.isArray(ctx.diagnosticRules) && ctx.diagnosticRules.length > 0
+        const detailRef = knownDetail ?? tokenDetailByPipelineKey[pipelineKey]
+        const diagRules = Array.isArray(ctx.diagnosticRules)
+          ? ctx.diagnosticRules.length > 0
             ? ctx.diagnosticRules
-            : deriveFallbackDiagnosticRules(knownDetail ?? tokenDetailByPipelineKey[pipelineKey])
+            : deriveFallbackDiagnosticRules(detailRef)
+          : deriveFallbackDiagnosticRules(detailRef)
         agentsMdContextByPipelineKey[pipelineKey] = {
           inferredRepoId: typeof ctx.inferredRepoId === 'string' ? ctx.inferredRepoId : null,
           diagnosticRules: diagRules
@@ -1126,20 +1356,73 @@ export function createPanelController(options) {
   }
 
   /**
+   * @param {AgentsMdGuardrailRule[]} attributedRules
+   * @param {AgentsMdGuardrailRule} bpRule
+   */
+  function isClientBaselineCoveredByAttributed(attributedRules, bpRule) {
+    if (bpRule.id === 'bp_slice_read' && attributedRules.some((r) => r.alertCode === 'context_spike')) {
+      return true
+    }
+    if (bpRule.id === 'bp_one_call_gates' && attributedRules.some((r) => r.alertCode === 'high_calls')) {
+      return true
+    }
+    if (bpRule.id === 'bp_relay_handoff' && attributedRules.some((r) => r.alertCode === 'over_200k')) {
+      return true
+    }
+    return attributedRules.some((r) => r.id === bpRule.id || r.line === bpRule.line)
+  }
+
+  /**
    * @param {string} scopeKey
    * @param {string | null} [pipelineKey]
-   * @returns {AgentsMdGuardrailRule[]}
    */
-  function getRulesForScope(scopeKey, pipelineKey) {
+  function getCategorizedRulesForScope(scopeKey, pipelineKey) {
+    const pKey =
+      scopeKey === 'best-practice'
+        ? null
+        : pipelineKey || (scopeKey.startsWith('diag:') ? scopeKey.slice(5) : null)
+    if (!pKey) {
+      return {
+        isGlobal: true,
+        pipelineKey: null,
+        attributedRules: /** @type {AgentsMdGuardrailRule[]} */ ([]),
+        supplementRules: bestPracticeRules,
+        allRules: bestPracticeRules
+      }
+    }
+    const ctx = agentsMdContextByPipelineKey[pKey]
+    const detail = tokenDetailByPipelineKey[pKey]
+    const attributedRules =
+      ctx && Array.isArray(ctx.diagnosticRules)
+        ? ctx.diagnosticRules.length > 0
+          ? ctx.diagnosticRules
+          : deriveFallbackDiagnosticRules(detail)
+        : deriveFallbackDiagnosticRules(detail)
+    const supplementRules = bestPracticeRules.filter(
+      (bp) => !isClientBaselineCoveredByAttributed(attributedRules, bp)
+    )
+    return {
+      isGlobal: false,
+      pipelineKey: pKey,
+      attributedRules,
+      supplementRules,
+      allRules: [...attributedRules, ...supplementRules]
+    }
+  }
+
+  /**
+   * @param {string} scopeKey
+   * @param {AgentsMdGuardrailRule} rule
+   */
+  function isRuleCheckedForScope(scopeKey, rule) {
+    const map = selectedRuleIdsByScope[scopeKey]
+    if (map && rule.id in map) {
+      return Boolean(map[rule.id])
+    }
     if (scopeKey === 'best-practice') {
-      return bestPracticeRules
+      return true
     }
-    const pKey = pipelineKey || (scopeKey.startsWith('diag:') ? scopeKey.slice(5) : '')
-    const ctx = pKey ? agentsMdContextByPipelineKey[pKey] : null
-    if (ctx && Array.isArray(ctx.diagnosticRules) && ctx.diagnosticRules.length > 0) {
-      return ctx.diagnosticRules
-    }
-    return deriveFallbackDiagnosticRules(pKey ? tokenDetailByPipelineKey[pKey] : null)
+    return rule.source === 'diagnostic_alert'
   }
 
   /**
@@ -1148,9 +1431,8 @@ export function createPanelController(options) {
    * @returns {AgentsMdGuardrailRule[]}
    */
   function getSelectedRulesForScope(scopeKey, pipelineKey) {
-    const allRules = getRulesForScope(scopeKey, pipelineKey)
-    const map = selectedRuleIdsByScope[scopeKey]
-    return allRules.filter((r) => (map && r.id in map ? Boolean(map[r.id]) : true))
+    const { allRules } = getCategorizedRulesForScope(scopeKey, pipelineKey)
+    return allRules.filter((r) => isRuleCheckedForScope(scopeKey, r))
   }
 
   /**
@@ -1351,10 +1633,11 @@ export function createPanelController(options) {
         <div class="telemetry-actions">
           <button
             type="button"
-            class="bp-trigger-btn ${isBestPracticePanelOpen ? 'is-open' : ''}"
-            data-action="toggle-best-practice-panel"
-            aria-expanded="${isBestPracticePanelOpen ? 'true' : 'false'}"
-            title="一键导入 Token 最佳实践护栏到任意本地项目 AGENTS.md"
+            class="bp-trigger-btn ${agentsMdModal && !agentsMdModal.pipelineKey ? 'is-open' : ''}"
+            data-action="open-agents-md-modal"
+            aria-haspopup="dialog"
+            aria-expanded="${agentsMdModal && !agentsMdModal.pipelineKey ? 'true' : 'false'}"
+            title="打开弹窗，一键导入 Token 最佳实践护栏到任意本地项目 AGENTS.md"
             ${disableControls ? 'disabled' : ''}
           >📦 导入最佳实践</button>
           <div class="interval-control">
@@ -1837,16 +2120,202 @@ export function createPanelController(options) {
    *   isTopPanel?: boolean
    * }} opts
    */
-  function renderAgentsMdCrystallizeBoxHtml(opts) {
-    const { scopeKey, pipelineKey, heading, subtitle, isTopPanel } = opts
-    const rules = getRulesForScope(scopeKey, pipelineKey)
-    const selectedMap = selectedRuleIdsByScope[scopeKey] ?? {}
-    const selectedCount = rules.filter((r) => (r.id in selectedMap ? Boolean(selectedMap[r.id]) : true)).length
+  /**
+   * Resolves human-readable pipeline metadata & attribution summary for the modal header.
+   * @param {string} pipelineKey
+   */
+  function resolvePipelineModalMeta(pipelineKey) {
+    const detail = tokenDetailByPipelineKey[pipelineKey] ?? null
+    const snap = snapshot
+    let title = detail?.title || ''
+    let taskKey = detail?.taskKey || null
+    let badge = detail?.badge ?? null
+    let zoneLabel = '执行链'
+
+    if (snap) {
+      const matchItem = (snap.items ?? []).find(
+        (it) => (it.pipelineKey ?? `needs:${it.uid}`) === pipelineKey
+      )
+      if (matchItem) {
+        title = title || matchItem.title
+        badge = badge ?? matchItem.tokenBadge ?? null
+        zoneLabel = '🟠 待你拍板'
+      } else {
+        const matchActive = (snap.activePipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
+        if (matchActive) {
+          title = title || matchActive.title
+          taskKey = taskKey || matchActive.taskKey || null
+          badge = badge ?? matchActive.tokenBadge ?? null
+          zoneLabel = '🔵 正在执行'
+        } else {
+          const matchDone = (snap.completedPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
+          if (matchDone) {
+            title = title || matchDone.title
+            taskKey = taskKey || matchDone.taskKey || null
+            badge = badge ?? matchDone.tokenBadge ?? null
+            zoneLabel = '🟢 已完成'
+          }
+        }
+      }
+    }
+
+    const displayTitle = title || taskKey || pipelineKey
+    return { displayTitle, taskKey, badge, detail, zoneLabel }
+  }
+
+  /**
+   * @param {string} scopeKey
+   * @param {AgentsMdGuardrailRule} r
+   */
+  function renderModalRuleItemHtml(scopeKey, r) {
+    const isChecked = isRuleCheckedForScope(scopeKey, r)
+    const badgeTag =
+      r.alertCode === 'over_200k'
+        ? '<span class="agents-rule-tag tag-red">&gt;200k</span>'
+        : r.alertCode === 'context_spike'
+          ? '<span class="agents-rule-tag tag-amber">防突刺</span>'
+          : r.alertCode === 'high_calls'
+            ? '<span class="agents-rule-tag tag-amber">控轮次</span>'
+            : r.alertCode === 'low_cache'
+              ? '<span class="agents-rule-tag tag-cyan">保缓存</span>'
+              : '<span class="agents-rule-tag tag-cyan">最佳实践</span>'
+    const evidenceHtml =
+      typeof r.evidenceTag === 'string' && r.evidenceTag.trim()
+        ? `<span class="agents-evidence-tag">${escapeHtml(r.evidenceTag)}</span>`
+        : ''
+    return `
+      <label class="agents-rule-item ${isChecked ? 'is-checked' : ''}">
+        <input
+          type="checkbox"
+          class="agents-rule-checkbox"
+          data-action="toggle-agents-rule"
+          data-scope-key="${escapeHtml(scopeKey)}"
+          data-rule-id="${escapeHtml(r.id)}"
+          ${isChecked ? 'checked' : ''}
+        />
+        <span class="agents-rule-body">
+          <span class="agents-rule-title-row">${badgeTag}<span class="agents-rule-title">${escapeHtml(r.title)}</span>${evidenceHtml}</span>
+          <code class="agents-rule-code">${escapeHtml(r.line)}</code>
+        </span>
+      </label>
+    `
+  }
+
+  /**
+   * Compact attribution entry bar rendered at the bottom of each pipeline's Token Diagnosis drawer.
+   * @param {string} pipelineKey
+   * @param {any} detail
+   */
+  function renderAgentsMdCompactEntryBarHtml(pipelineKey, detail) {
+    const scopeKey = `diag:${pipelineKey}`
+    const { attributedRules } = getCategorizedRulesForScope(scopeKey, pipelineKey)
+    const inferredRepoId = agentsMdContextByPipelineKey[pipelineKey]?.inferredRepoId ?? null
+    const matchedRepo = inferredRepoId
+      ? registeredRepos.find((r) => r.repoId === inferredRepoId)
+      : null
+    const feedback = agentsMdFeedbackByScope[scopeKey] ?? null
+
+    const summaryText =
+      attributedRules.length > 0
+        ? `🛡️ 已基于本链全景归因生成 ${attributedRules.length} 条专属防复发护栏`
+        : '✨ 本链未检出异常归因病灶（可按需选装通用最佳实践基线）'
+
+    return `
+      <div class="agents-compact-entry-bar">
+        <div class="agents-compact-entry-info">
+          <span class="agents-compact-entry-title">${escapeHtml(summaryText)}</span>
+          ${
+            matchedRepo
+              ? `<span class="mono-tag">关联仓库：${escapeHtml(matchedRepo.displayName)}/AGENTS.md</span>`
+              : ''
+          }
+        </div>
+        <button
+          type="button"
+          class="opt-btn opt-btn-direct-write agents-compact-entry-btn"
+          data-action="open-best-practice-panel"
+          data-pipeline-key="${escapeHtml(pipelineKey)}"
+        >📦 沉淀规则到 AGENTS.md</button>
+        ${
+          feedback && !agentsMdModal
+            ? `<div class="opt-feedback ${feedback.ok ? 'is-ok' : 'is-err'}" style="width:100%">${escapeHtml(feedback.msg)}</div>`
+            : ''
+        }
+      </div>
+    `
+  }
+
+  /**
+   * Unified centered Modal for both Pipeline-bound Dynamic Attribution Rule Crystallization
+   * and Top-bar Global Token Best-Practice Injection.
+   */
+  function renderAgentsMdModalHtml() {
+    if (!agentsMdModal) {
+      return ''
+    }
+    const { scopeKey, pipelineKey } = agentsMdModal
+    const { isGlobal, attributedRules, supplementRules, allRules } = getCategorizedRulesForScope(
+      scopeKey,
+      pipelineKey
+    )
+    const selectedCount = allRules.filter((r) => isRuleCheckedForScope(scopeKey, r)).length
     const activeRepoId = getSelectedRepoIdForScope(scopeKey, pipelineKey)
-    const inferredRepoId = pipelineKey ? agentsMdContextByPipelineKey[pipelineKey]?.inferredRepoId : null
+    const inferredRepoId = pipelineKey
+      ? agentsMdContextByPipelineKey[pipelineKey]?.inferredRepoId ?? null
+      : null
     const busy = agentsMdBusyByScope[scopeKey] ?? null
     const isCopied = Boolean(agentsMdCopiedByScope[scopeKey])
     const feedback = agentsMdFeedbackByScope[scopeKey] ?? null
+    const manualFallbackText = manualCopyTextByScope[scopeKey] ?? ''
+
+    const modalTitle = isGlobal
+      ? '📦 导入 Token 最佳实践到项目 AGENTS.md'
+      : '📦 沉淀执行链专属防复发规则到项目 AGENTS.md'
+
+    let pipelineContextHtml = ''
+    if (!isGlobal && pipelineKey) {
+      const meta = resolvePipelineModalMeta(pipelineKey)
+      const b = meta.badge
+      const chips = []
+      if (b) {
+        const approx = b.isEstimated ? '≈' : ''
+        chips.push(
+          `输入 ${approx}${formatCompactTokens(b.totalInputTokens ?? 0)} / 输出 ${approx}${formatCompactTokens(b.totalOutputTokens ?? 0)}`
+        )
+        const peakCalls = b.peakNodeCalls ?? b.llmCalls ?? 0
+        chips.push(`呼叫 ${b.llmCalls ?? 0} 次（单节点峰值 ${peakCalls} 次）`)
+        const cacheRate = normalizeFiniteCacheHitRate(b.cacheHitRate)
+        const ttlDrops =
+          typeof b.ttlCacheDropCount === 'number'
+            ? b.ttlCacheDropCount
+            : (meta.detail?.cacheBreakpoints ?? []).filter(
+                /** @param {any} bp */ (bp) => bp.category === 'ttl_expired'
+              ).length
+        const hotBreaks =
+          typeof b.hotCacheBreakCount === 'number'
+            ? b.hotCacheBreakCount
+            : (meta.detail?.cacheBreakpoints ?? []).filter(
+                /** @param {any} bp */ (bp) => bp.category === 'hot_prefix_break'
+              ).length
+        chips.push(
+          `热缓存 ${cacheRate !== null ? `${approx}${cacheRate}%` : 'N/A'}${ttlDrops > 0 ? ` · TTL断层 ${ttlDrops}次` : ''}${hotBreaks > 0 ? ` · 热击穿 ${hotBreaks}次` : ''}`
+        )
+        chips.push(`>200k ${b.over200kCalls ?? 0} 次`)
+        chips.push(`突刺 ${b.spikeCount ?? 0} 处`)
+      }
+      pipelineContextHtml = `
+        <div class="agents-pipeline-context-bar">
+          <div class="agents-pipeline-context-title">${escapeHtml(meta.zoneLabel)} · ${escapeHtml(meta.displayTitle)}</div>
+          ${
+            chips.length > 0
+              ? `<div class="agents-attr-chips">${chips.map((c) => `<span class="agents-attr-chip">${escapeHtml(c)}</span>`).join('')}</div>`
+              : ''
+          }
+        </div>
+      `
+    } else {
+      pipelineContextHtml = `<div class="agents-md-sub">选择任意已登记本地项目并勾选通用上下文防爆护栏（自动双层指纹去重 · 严格遵循 &lt;=120 行 / &lt;=15 条护栏门禁）</div>`
+    }
 
     const repoSelectHtml =
       registeredRepos.length > 0
@@ -1871,102 +2340,121 @@ export function createPanelController(options) {
         `
         : `<div class="agents-repo-empty">未检测到 Orca 已登记本地仓库，仍可直接点击「复制规则」手动粘贴至项目 AGENTS.md。</div>`
 
-    const rulesListHtml = rules
-      .map((r) => {
-        const isChecked = r.id in selectedMap ? Boolean(selectedMap[r.id]) : true
-        const badgeTag =
-          r.alertCode === 'over_200k'
-            ? '<span class="agents-rule-tag tag-red">&gt;200k</span>'
-            : r.alertCode === 'context_spike'
-              ? '<span class="agents-rule-tag tag-amber">防突刺</span>'
-              : r.alertCode === 'high_calls'
-                ? '<span class="agents-rule-tag tag-amber">控轮次</span>'
-                : r.alertCode === 'low_cache'
-                  ? '<span class="agents-rule-tag tag-cyan">保缓存</span>'
-                  : '<span class="agents-rule-tag tag-cyan">最佳实践</span>'
-        return `
-          <label class="agents-rule-item ${isChecked ? 'is-checked' : ''}">
-            <input
-              type="checkbox"
-              class="agents-rule-checkbox"
-              data-action="toggle-agents-rule"
-              data-scope-key="${escapeHtml(scopeKey)}"
-              data-rule-id="${escapeHtml(r.id)}"
-              ${isChecked ? 'checked' : ''}
-            />
-            <span class="agents-rule-body">
-              <span class="agents-rule-title-row">${badgeTag}<span class="agents-rule-title">${escapeHtml(r.title)}</span></span>
-              <code class="agents-rule-code">${escapeHtml(r.line)}</code>
-            </span>
-          </label>
-        `
-      })
-      .join('')
+    let rulesSectionsHtml = ''
+    if (isGlobal) {
+      rulesSectionsHtml = `
+        <div class="agents-rule-group">
+          <div class="agents-rule-group-head">📚 通用 Token 最佳实践护栏包（共 ${supplementRules.length} 条）</div>
+          <div class="agents-rule-list">${supplementRules.map((r) => renderModalRuleItemHtml(scopeKey, r)).join('')}</div>
+        </div>
+      `
+    } else if (attributedRules.length > 0) {
+      const isSuppOpen = Boolean(supplementOpenByScope[scopeKey])
+      const supplementHtml =
+        supplementRules.length > 0
+          ? `
+            <div class="agents-rule-group">
+              <button
+                type="button"
+                class="agents-supplement-toggle"
+                data-action="toggle-agents-supplement"
+                data-scope-key="${escapeHtml(scopeKey)}"
+                aria-expanded="${isSuppOpen ? 'true' : 'false'}"
+              >${isSuppOpen ? '▾' : '▸'} 📚 其他通用最佳实践补充（可选 · ${supplementRules.length} 条默认未勾选）</button>
+              <div class="agents-rule-list" ${isSuppOpen ? '' : 'hidden'}>
+                ${supplementRules.map((r) => renderModalRuleItemHtml(scopeKey, r)).join('')}
+              </div>
+            </div>
+          `
+          : ''
+      rulesSectionsHtml = `
+        <div class="agents-rule-group">
+          <div class="agents-rule-group-head">🎯 基于本链 Token 全景归因自动生成（${attributedRules.length} 条 · 默认勾选）</div>
+          <div class="agents-rule-list">${attributedRules.map((r) => renderModalRuleItemHtml(scopeKey, r)).join('')}</div>
+        </div>
+        ${supplementHtml}
+      `
+    } else {
+      rulesSectionsHtml = `
+        <div class="agents-healthy-banner">✨ 当前执行链 Token 健康度良好，未检出异常归因病灶。如需为目标仓库预置防护基线，可按需勾选下方通用最佳实践：</div>
+        <div class="agents-rule-group">
+          <div class="agents-rule-group-head">📚 其他通用最佳实践补充（可选 · 默认未勾选）</div>
+          <div class="agents-rule-list">${supplementRules.map((r) => renderModalRuleItemHtml(scopeKey, r)).join('')}</div>
+        </div>
+      `
+    }
 
     const pKeyAttr = pipelineKey ? `data-pipeline-key="${escapeHtml(pipelineKey)}"` : ''
     const canRepoWrite = registeredRepos.length > 0 && Boolean(activeRepoId) && selectedCount > 0
 
     return `
-      <div class="agents-md-box ${isTopPanel ? 'is-top-panel' : ''}" aria-label="${escapeHtml(heading)}">
-        <div class="agents-md-head">
-          <div class="agents-md-title-wrap">
-            <div class="agents-md-title">${escapeHtml(heading)}</div>
-            <div class="agents-md-sub">${escapeHtml(subtitle)}</div>
+      <div
+        class="agents-modal-backdrop agents-crystallize-backdrop"
+        data-action="close-agents-md-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="${escapeHtml(modalTitle)}"
+      >
+        <div class="agents-modal-dialog agents-crystallize-dialog">
+          <div class="agents-modal-header">
+            <div class="agents-modal-title">${escapeHtml(modalTitle)}</div>
+            <button type="button" class="btn btn-xs btn-outline" data-action="close-agents-md-modal">✕ 关闭</button>
           </div>
-          ${
-            isTopPanel
-              ? `<button type="button" class="btn btn-xs btn-outline" data-action="toggle-best-practice-panel">收起 ▴</button>`
-              : ''
-          }
+          <div class="agents-modal-body">
+            ${pipelineContextHtml}
+            ${repoSelectHtml}
+            ${rulesSectionsHtml}
+            ${
+              feedback
+                ? `<div class="opt-feedback ${feedback.ok ? 'is-ok' : 'is-err'}">${escapeHtml(feedback.msg)}</div>`
+                : ''
+            }
+            ${
+              manualFallbackText
+                ? `
+                  <div class="agents-manual-copy-wrap">
+                    <div class="agents-manual-copy-hint">请点击下方只读文本框全选手动复制（Cmd/Ctrl + A → Cmd/Ctrl + C）：</div>
+                    <textarea
+                      class="agents-manual-copy-box"
+                      readonly
+                      rows="4"
+                      data-action="select-manual-copy"
+                      aria-label="手动复制防复发规则文本框"
+                    >${escapeHtml(manualFallbackText)}</textarea>
+                  </div>
+                `
+                : ''
+            }
+          </div>
+          <div class="agents-modal-footer">
+            <button
+              type="button"
+              class="opt-btn opt-btn-copy ${isCopied ? 'is-copied' : ''}"
+              data-action="copy-agents-rules"
+              data-scope-key="${escapeHtml(scopeKey)}"
+              ${pKeyAttr}
+              ${selectedCount === 0 || busy === 'copy' ? 'disabled' : ''}
+            >${isCopied ? '✓ 已复制规则' : '📋 复制规则'}</button>
+            <button
+              type="button"
+              class="opt-btn opt-btn-launch"
+              data-action="launch-agents-chat"
+              data-scope-key="${escapeHtml(scopeKey)}"
+              ${pKeyAttr}
+              ${!canRepoWrite || busy === 'launch' ? 'disabled' : ''}
+            >${busy === 'launch' ? '启动中…' : '🚀 启动 Chat 写入 AGENTS.md'}</button>
+            <button
+              type="button"
+              class="opt-btn opt-btn-direct-write"
+              data-action="open-agents-write-preview"
+              data-scope-key="${escapeHtml(scopeKey)}"
+              ${pKeyAttr}
+              ${!canRepoWrite || busy === 'preview' ? 'disabled' : ''}
+            >${busy === 'preview' ? '校验中…' : '🛡️ 一键写入 AGENTS.md'}</button>
+          </div>
         </div>
-        ${repoSelectHtml}
-        <div class="agents-rule-list">${rulesListHtml}</div>
-        <div class="agents-btn-row">
-          <button
-            type="button"
-            class="opt-btn opt-btn-copy ${isCopied ? 'is-copied' : ''}"
-            data-action="copy-agents-rules"
-            data-scope-key="${escapeHtml(scopeKey)}"
-            ${pKeyAttr}
-            ${selectedCount === 0 || busy === 'copy' ? 'disabled' : ''}
-          >${isCopied ? '✓ 已复制规则' : '📋 复制规则'}</button>
-          <button
-            type="button"
-            class="opt-btn opt-btn-launch"
-            data-action="launch-agents-chat"
-            data-scope-key="${escapeHtml(scopeKey)}"
-            ${pKeyAttr}
-            ${!canRepoWrite || busy === 'launch' ? 'disabled' : ''}
-          >${busy === 'launch' ? '启动中…' : '🚀 启动 Chat 写入 AGENTS.md'}</button>
-          <button
-            type="button"
-            class="opt-btn opt-btn-direct-write"
-            data-action="open-agents-write-preview"
-            data-scope-key="${escapeHtml(scopeKey)}"
-            ${pKeyAttr}
-            ${!canRepoWrite || busy === 'preview' ? 'disabled' : ''}
-          >${busy === 'preview' ? '校验中…' : '🛡️ 一键写入 AGENTS.md'}</button>
-        </div>
-        ${
-          feedback
-            ? `<div class="opt-feedback ${feedback.ok ? 'is-ok' : 'is-err'}">${escapeHtml(feedback.msg)}</div>`
-            : ''
-        }
       </div>
     `
-  }
-
-  function renderBestPracticePanelHtml() {
-    if (!isBestPracticePanelOpen) {
-      return ''
-    }
-    return renderAgentsMdCrystallizeBoxHtml({
-      scopeKey: 'best-practice',
-      pipelineKey: null,
-      heading: '📦 导入 Token 最佳实践到项目 AGENTS.md',
-      subtitle: '选择任意已登记本地项目并勾选通用上下文防爆护栏（自动去重 · 严格遵循 <=120 行 / <=15 条护栏门禁）',
-      isTopPanel: true
-    })
   }
 
   function renderAgentsMdPreviewModalHtml() {
@@ -2070,7 +2558,7 @@ export function createPanelController(options) {
       (!pv?.dirtyStatus?.agentsMdDirty || m.acknowledgeDirty)
 
     return `
-      <div class="agents-modal-backdrop" role="dialog" aria-modal="true" aria-label="AGENTS.md 写入预览确认">
+      <div class="agents-modal-backdrop agents-preview-backdrop" role="dialog" aria-modal="true" aria-label="AGENTS.md 写入预览确认">
         <div class="agents-modal-dialog">
           <div class="agents-modal-header">
             <div class="agents-modal-title">🛡️ AGENTS.md 写入预览与安全门禁确认</div>
@@ -2632,7 +3120,8 @@ export function createPanelController(options) {
               type="button"
               class="btn btn-xs btn-outline"
               data-action="open-best-practice-panel"
-              title="打开顶部最佳实践面板，一键注入任意本地项目 AGENTS.md"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+              title="打开本链专属归因规则弹窗，一键沉淀防复发护栏到目标项目 AGENTS.md"
             >📦 导入最佳实践</button>
             <button
               type="button"
@@ -2708,14 +3197,25 @@ export function createPanelController(options) {
               ? `<div class="opt-feedback ${feedback.ok ? 'is-ok' : 'is-err'}">${escapeHtml(feedback.msg)}</div>`
               : ''
           }
+          ${
+            manualCopyPromptByPipelineKey[pipelineKey]
+              ? `
+                <div class="agents-manual-copy-wrap">
+                  <div class="agents-manual-copy-hint">请点击下方只读文本框全选手动复制优化 Prompt：</div>
+                  <textarea
+                    class="agents-manual-copy-box"
+                    readonly
+                    rows="4"
+                    data-action="select-manual-copy"
+                    aria-label="手动复制优化 Prompt 文本框"
+                  >${escapeHtml(manualCopyPromptByPipelineKey[pipelineKey])}</textarea>
+                </div>
+              `
+              : ''
+          }
         </div>
 
-        ${renderAgentsMdCrystallizeBoxHtml({
-          scopeKey: `diag:${pipelineKey}`,
-          pipelineKey,
-          heading: '🛡️ 沉淀防复发规则到项目 AGENTS.md',
-          subtitle: '自动映射本次命中告警并推断关联本地仓库（支持一键复制、启动独立 Chat 合入、或安全 Diff 预览直写）'
-        })}
+        ${renderAgentsMdCompactEntryBarHtml(pipelineKey, detail)}
       </section>
     `
   }
@@ -3083,7 +3583,6 @@ export function createPanelController(options) {
           snap.pollIntervalSeconds,
           false
         )}
-        ${renderBestPracticePanelHtml()}
         ${pollErrorBanner}
         ${partialBanner}
         ${noticeBanner}
@@ -3091,6 +3590,7 @@ export function createPanelController(options) {
         ${needsSection}
         ${activeSection}
         ${completedSection}
+        ${renderAgentsMdModalHtml()}
         ${renderAgentsMdPreviewModalHtml()}
       </div>
     `
@@ -3635,16 +4135,65 @@ export function createPanelController(options) {
     /**
      * @param {boolean} [forceOpen]
      */
-    async toggleBestPracticePanel(forceOpen) {
-      const nextOpen = typeof forceOpen === 'boolean' ? forceOpen : !isBestPracticePanelOpen
-      isBestPracticePanelOpen = nextOpen
+    /**
+     * Opens the unified centered AGENTS.md Rule Crystallization / Best-Practice Modal.
+     * @param {string | null} [pipelineKey]
+     */
+    async openAgentsMdModal(pipelineKey = null) {
+      const pKey = typeof pipelineKey === 'string' && pipelineKey.trim() ? pipelineKey.trim() : null
+      const scopeKey = pKey ? `diag:${pKey}` : 'best-practice'
+      agentsMdModal = { scopeKey, pipelineKey: pKey }
       notifyRender()
-      if (nextOpen) {
-        await loadAgentsMdContext(null)
-        if (!disposed) {
-          notifyRender()
+
+      if (pKey && !tokenDetailByPipelineKey[pKey]) {
+        try {
+          const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', {
+            pipelineKey: pKey
+          })
+          if (!disposed && detail && typeof detail === 'object') {
+            tokenDetailByPipelineKey[pKey] = detail
+          }
+        } catch {
+          // loadAgentsMdContext below handles fallback gracefully
         }
       }
+      await loadAgentsMdContext(pKey, pKey ? tokenDetailByPipelineKey[pKey] : undefined)
+      if (!disposed) {
+        notifyRender()
+      }
+    },
+
+    closeAgentsMdModal() {
+      if (!agentsMdModal) return
+      agentsMdModal = null
+      notifyRender()
+    },
+
+    /**
+     * @param {string} scopeKey
+     * @param {boolean} [forceOpen]
+     */
+    toggleAgentsMdSupplement(scopeKey, forceOpen) {
+      if (!scopeKey) return
+      const next =
+        typeof forceOpen === 'boolean' ? forceOpen : !Boolean(supplementOpenByScope[scopeKey])
+      supplementOpenByScope[scopeKey] = next
+      notifyRender()
+    },
+
+    /**
+     * @param {boolean} [forceOpen]
+     * @param {string | null} [pipelineKey]
+     */
+    async toggleBestPracticePanel(forceOpen, pipelineKey = null) {
+      const pKey = typeof pipelineKey === 'string' && pipelineKey.trim() ? pipelineKey.trim() : null
+      const isCurrentlySameModal = Boolean(agentsMdModal && agentsMdModal.pipelineKey === pKey)
+      const nextOpen = typeof forceOpen === 'boolean' ? forceOpen : !isCurrentlySameModal
+      if (!nextOpen) {
+        this.closeAgentsMdModal()
+        return
+      }
+      await this.openAgentsMdModal(pKey)
     },
 
     /**
@@ -3665,11 +4214,19 @@ export function createPanelController(options) {
      */
     toggleAgentsMdRule(scopeKey, ruleId, checked) {
       if (!scopeKey || !ruleId) return
+      const pKey = scopeKey.startsWith('diag:') ? scopeKey.slice(5) : null
+      const { allRules } = getCategorizedRulesForScope(scopeKey, pKey)
+      const matchedRule = allRules.find((r) => r.id === ruleId)
       const map = selectedRuleIdsByScope[scopeKey] ?? {}
-      const current = ruleId in map ? Boolean(map[ruleId]) : true
+      const current = matchedRule
+        ? isRuleCheckedForScope(scopeKey, matchedRule)
+        : ruleId in map
+          ? Boolean(map[ruleId])
+          : scopeKey === 'best-practice'
       map[ruleId] = typeof checked === 'boolean' ? checked : !current
       selectedRuleIdsByScope[scopeKey] = map
       delete agentsMdCopiedByScope[scopeKey]
+      delete manualCopyTextByScope[scopeKey]
       notifyRender()
     },
 
@@ -3682,6 +4239,7 @@ export function createPanelController(options) {
       const pipelineKey = opts.pipelineKey ?? (scopeKey.startsWith('diag:') ? scopeKey.slice(5) : null)
       const selectedRules = getSelectedRulesForScope(scopeKey, pipelineKey)
       if (selectedRules.length === 0) {
+        delete agentsMdCopiedByScope[scopeKey]
         agentsMdFeedbackByScope[scopeKey] = {
           ok: false,
           msg: '⚠️ 请至少勾选 1 条待复制的防复发护栏规则。'
@@ -3696,17 +4254,6 @@ export function createPanelController(options) {
       agentsMdBusyByScope[scopeKey] = 'copy'
       notifyRender()
 
-      let browserCopied = false
-      try {
-        const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined
-        if (nav?.clipboard?.writeText && fallbackText) {
-          await nav.clipboard.writeText(fallbackText)
-          browserCopied = true
-        }
-      } catch {
-        // Host RPC fallback handles sandboxed clipboard
-      }
-
       try {
         const res = await orcaApi.plugin.request('inbox.copyAgentsMdRules', {
           repoId,
@@ -3715,15 +4262,9 @@ export function createPanelController(options) {
         })
         if (disposed) return
         if (res?.copiedText) {
-          try {
-            const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined
-            if (nav?.clipboard?.writeText) {
-              await nav.clipboard.writeText(res.copiedText)
-            }
-          } catch {
-            // ignore
-          }
+          await tryBrowserClipboardWrite(res.copiedText)
         }
+        delete manualCopyTextByScope[scopeKey]
         agentsMdCopiedByScope[scopeKey] = true
         agentsMdFeedbackByScope[scopeKey] = {
           ok: true,
@@ -3731,16 +4272,21 @@ export function createPanelController(options) {
         }
       } catch (err) {
         if (disposed) return
+        const browserCopied = await tryBrowserClipboardWrite(fallbackText)
+        if (disposed) return
         if (browserCopied) {
+          delete manualCopyTextByScope[scopeKey]
           agentsMdCopiedByScope[scopeKey] = true
           agentsMdFeedbackByScope[scopeKey] = {
             ok: true,
-            msg: `✓ 已复制 ${selectedRules.length} 条防复发护栏到剪贴板。`
+            msg: `✓ 已通过浏览器剪贴板复制 ${selectedRules.length} 条防复发护栏。`
           }
         } else {
+          delete agentsMdCopiedByScope[scopeKey]
+          manualCopyTextByScope[scopeKey] = fallbackText
           agentsMdFeedbackByScope[scopeKey] = {
             ok: false,
-            msg: `⚠️ 复制规则失败（${toPanelError(err).message}）。`
+            msg: `⚠️ 复制规则失败（${toPanelError(err).message}），请在下方只读文本框全选手动复制。`
           }
         }
       } finally {
@@ -3973,16 +4519,6 @@ export function createPanelController(options) {
       if (!pipelineKey) return
       const detail = tokenDetailByPipelineKey[pipelineKey]
       const text = detail?.optimizationPrompt ?? ''
-      let browserCopied = false
-      try {
-        const nav = typeof globalThis.navigator !== 'undefined' ? globalThis.navigator : undefined
-        if (nav?.clipboard?.writeText && text) {
-          await nav.clipboard.writeText(text)
-          browserCopied = true
-        }
-      } catch {
-        // Sandboxed frame may reject navigator.clipboard; host RPC fallback below handles it
-      }
 
       try {
         await orcaApi.plugin.request('inbox.copyDiagnosticPrompt', {
@@ -3990,6 +4526,10 @@ export function createPanelController(options) {
           ...(text ? { text } : {})
         })
         if (disposed) return
+        if (text) {
+          await tryBrowserClipboardWrite(text)
+        }
+        delete manualCopyPromptByPipelineKey[pipelineKey]
         copiedPromptByPipelineKey[pipelineKey] = true
         optFeedbackByPipelineKey[pipelineKey] = {
           ok: true,
@@ -3998,16 +4538,23 @@ export function createPanelController(options) {
         notifyRender()
       } catch (err) {
         if (disposed) return
+        const browserCopied = await tryBrowserClipboardWrite(text)
+        if (disposed) return
         if (browserCopied) {
+          delete manualCopyPromptByPipelineKey[pipelineKey]
           copiedPromptByPipelineKey[pipelineKey] = true
           optFeedbackByPipelineKey[pipelineKey] = {
             ok: true,
-            msg: '✓ 已复制到剪贴板，可直接粘贴至任意分析会话。'
+            msg: '✓ 已通过浏览器剪贴板复制优化 Prompt，可直接粘贴至任意分析会话。'
           }
         } else {
+          delete copiedPromptByPipelineKey[pipelineKey]
+          if (text) {
+            manualCopyPromptByPipelineKey[pipelineKey] = text
+          }
           optFeedbackByPipelineKey[pipelineKey] = {
             ok: false,
-            msg: `⚠️ 复制失败（${toPanelError(err).message}），请展开上方 Prompt 预览手动全选复制。`
+            msg: `⚠️ 复制失败（${toPanelError(err).message}），请在下方只读文本框全选手动复制。`
           }
         }
         notifyRender()
@@ -4111,7 +4658,10 @@ export function createPanelController(options) {
         isRefreshing,
         actionNotice,
         isIntervalMenuOpen,
-        isBestPracticePanelOpen,
+        isBestPracticePanelOpen: Boolean(agentsMdModal),
+        isAgentsMdModalOpen: Boolean(agentsMdModal),
+        agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
+        agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,
         hasAgentsMdPreviewModal: Boolean(agentsMdPreviewModal),
         collapsedZones: { ...collapsedZones },
         avatarsByBotId: { ...avatarsByBotId },

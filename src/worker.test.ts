@@ -9040,7 +9040,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
         assert.equal(ctx.repos.length, 2)
         assert.equal(ctx.inferredRepoId, 'repo-beta-id')
         assert.ok(ctx.bestPracticeRules.length >= 4)
-        assert.ok(ctx.diagnosticRules.length >= 1)
+        assert.equal(ctx.diagnosticRules.length, 0)
 
         // 2. copyAgentsMdRules supports both raw markdown rules and AI merge prompt
         const copyMdRes = await worker.request('inbox.copyAgentsMdRules', {
@@ -9120,6 +9120,170 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
       }
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('REQ-28 AC-01 & AC-03: macOS pbcopy injects UTF-8 env, falls back on ENOENT, verifies non-empty pbpaste read-back, and getAgentsMdContext returns [] without pipelineKey', async () => {
+    // 1) buildUtf8ClipboardEnv upgrades C / missing LANG to en_US.UTF-8 + LC_CTYPE=UTF-8 while preserving existing UTF-8 LANG
+    const upgradedFromC = workerModule.buildUtf8ClipboardEnv({ PATH: '/usr/bin', LANG: 'C' })
+    assert.equal(upgradedFromC.LANG, 'en_US.UTF-8')
+    assert.equal(upgradedFromC.LC_CTYPE, 'UTF-8')
+    const preservedZh = workerModule.buildUtf8ClipboardEnv({ LANG: 'zh_CN.UTF-8' })
+    assert.equal(preservedZh.LANG, 'zh_CN.UTF-8')
+    assert.equal(preservedZh.LC_CTYPE, 'UTF-8')
+
+    // 2) Fake spawn simulating /usr/bin/pbcopy + /usr/bin/pbpaste UTF-8 round-trip, ENOENT fallback, and empty readback rejection
+    type EnvMap = Record<string, string | undefined>
+    const spawnCalls: Array<{ cmd: string; env: EnvMap | undefined; stdinText: string }> = []
+    let clipboardBuffer = ''
+    let forceEmptyPbpaste = false
+    let simulateUsrBinMissing = false
+
+    const fakeSpawn = ((command: string, _args: readonly string[], options?: { env?: EnvMap }) => {
+      const errorListeners: Array<(err: Error) => void> = []
+      const closeListeners: Array<(code: number | null, signal: string | null) => void> = []
+      const stdoutDataListeners: Array<(chunk: NodeBuffer | string) => void> = []
+      const chunks: Uint8Array[] = []
+
+      const proc = {
+        stdin: {
+          write(chunk: string | Uint8Array) {
+            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk)
+            return true
+          },
+          end() {
+            const written = Buffer.concat(chunks).toString('utf8')
+            spawnCalls.push({ cmd: command, env: options?.env, stdinText: written })
+            if (simulateUsrBinMissing && command.startsWith('/usr/bin/')) {
+              const enoent = Object.assign(new Error(`spawn ${command} ENOENT`), { code: 'ENOENT' })
+              queueMicrotask(() => errorListeners.forEach((cb) => cb(enoent)))
+              return
+            }
+            // Simulate real LaunchServices C-locale bug: drop non-ASCII when LC_CTYPE !== 'UTF-8'
+            if (options?.env?.LC_CTYPE !== 'UTF-8' || !options?.env?.LANG?.includes('UTF-8')) {
+              clipboardBuffer = written.replace(/[^\x00-\x7F]/g, '')
+            } else {
+              clipboardBuffer = written
+            }
+            queueMicrotask(() => closeListeners.forEach((cb) => cb(0, null)))
+          },
+          on() {}
+        },
+        stdout: {
+          on(_event: 'data', cb: (chunk: NodeBuffer | string) => void) {
+            stdoutDataListeners.push(cb)
+          }
+        },
+        on(event: 'error' | 'close', cb: ((err: Error) => void) | ((code: number | null, signal: string | null) => void)) {
+          if (event === 'error') {
+            errorListeners.push(cb as (err: Error) => void)
+          } else {
+            closeListeners.push(cb as (code: number | null, signal: string | null) => void)
+          }
+          return proc
+        },
+        kill: () => true
+      }
+
+      if (command.endsWith('pbpaste')) {
+        queueMicrotask(() => {
+          spawnCalls.push({ cmd: command, env: options?.env, stdinText: '' })
+          if (simulateUsrBinMissing && command.startsWith('/usr/bin/')) {
+            const enoent = Object.assign(new Error(`spawn ${command} ENOENT`), { code: 'ENOENT' })
+            errorListeners.forEach((cb) => cb(enoent))
+            return
+          }
+          const outText = forceEmptyPbpaste ? '' : clipboardBuffer
+          if (outText) {
+            const buf = Buffer.from(outText, 'utf8')
+            stdoutDataListeners.forEach((cb) => cb(buf))
+          }
+          closeListeners.forEach((cb) => cb(0, null))
+        })
+      }
+
+      return proc
+    }) as unknown as workerModule.ClipboardSpawnFn
+
+    const writer = workerModule.createSystemClipboardWriter({
+      platform: 'darwin',
+      baseEnv: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      spawnFn: fakeSpawn
+    })
+
+    const chineseRule = '- [防复发] 禁止对 >250 行大文件执行全量通读 → 必须先 rg -n 切片读取。'
+    await writer(chineseRule)
+    assert.equal(clipboardBuffer, chineseRule)
+    assert.equal(spawnCalls[0].cmd, '/usr/bin/pbcopy')
+    assert.equal(spawnCalls[0].env?.LANG, 'en_US.UTF-8')
+    assert.equal(spawnCalls[0].env?.LC_CTYPE, 'UTF-8')
+    assert.equal(spawnCalls[1].cmd, '/usr/bin/pbpaste')
+
+    // Fallback to bare pbcopy / pbpaste when /usr/bin/* throws ENOENT
+    spawnCalls.length = 0
+    simulateUsrBinMissing = true
+    await writer('中文回退路径校验')
+    assert.equal(clipboardBuffer, '中文回退路径校验')
+    assert.ok(spawnCalls.some((c) => c.cmd === 'pbcopy'))
+    assert.ok(spawnCalls.some((c) => c.cmd === 'pbpaste'))
+
+    // Empty pbpaste read-back MUST reject with InboxRpcError so neither rules copy nor prompt copy reports false success
+    simulateUsrBinMissing = false
+    forceEmptyPbpaste = true
+    await assert.rejects(
+      () => writer(chineseRule),
+      (err: unknown) => err instanceof Error && /剪贴板|回读为空/.test(err.message)
+    )
+
+    // Global getAgentsMdContext(undefined) must return diagnosticRules: [] (strict JSON) without leaking fake pipeline rules
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return okJson({ repos: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      return okJson({})
+    })
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      clipboardWriter: writer
+    })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const globalCtx = await worker.request('inbox.getAgentsMdContext', undefined)
+      assert.equal(Object.values(globalCtx).some((v) => v === undefined), false)
+      assert.deepEqual(globalCtx.diagnosticRules, [])
+      assert.ok(globalCtx.bestPracticeRules.length >= 4)
+      assert.equal(
+        globalCtx.bestPracticeRules.some((r) => Object.values(r).some((v) => v === undefined)),
+        false
+      )
+
+      // Both copyAgentsMdRules and copyDiagnosticPrompt reject when pbpaste read-back is empty
+      await assert.rejects(() =>
+        worker.request('inbox.copyAgentsMdRules', {
+          repoId: null,
+          rules: [globalCtx.bestPracticeRules[0]]
+        })
+      )
+      await assert.rejects(() =>
+        worker.request('inbox.copyDiagnosticPrompt', {
+          pipelineKey: 'task:PROJ-88',
+          text: '# 优化提示词中文测试'
+        })
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
     }
   })
 })

@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
 import { createPanelController } from '../panel/controller.mjs'
+import {
+  BEST_PRACTICE_GUARDRAIL_RULES,
+  deriveDiagnosticGuardrailRules
+} from './agents-md-rules.ts'
 import type { CliRunner } from './cli.ts'
 import type {
   ActivePipelineItem,
@@ -3368,7 +3372,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
             html = h
           }
         }) as ReturnType<typeof createPanelController> & {
-          toggleBestPracticePanel: (forceOpen?: boolean) => Promise<void>
+          openAgentsMdModal: (pipelineKey?: string | null) => Promise<void>
+          closeAgentsMdModal: () => void
+          toggleBestPracticePanel: (forceOpen?: boolean, pipelineKey?: string | null) => Promise<void>
           selectAgentsMdRepo: (scopeKey: string, repoId: string) => void
           toggleAgentsMdRule: (scopeKey: string, ruleId: string, checked?: boolean) => void
           copyAgentsMdRules: (
@@ -3398,12 +3404,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         const pKey = snap.items[0].pipelineKey ?? `needs:${snap.items[0].uid}`
         const diagScope = `diag:${pKey}`
 
-        // 1. Open Token Drawer -> auto-loads AGENTS.md context & infers beta-api
+        // 1. Open Token Drawer -> shows compact entry bar (no duplicate inline full form), then open pipeline-bound modal -> infers beta-api
         await ctrl.toggleTokenDrawer('needs:uid-270', pKey)
-        assert.ok(html.includes('复制规则'))
-        assert.ok(html.includes('启动 Chat 写入 AGENTS.md'))
-        assert.ok(html.includes('一键写入 AGENTS.md'))
+        assert.equal(html.includes('is-top-panel'), false)
+        assert.ok(html.includes('沉淀规则到 AGENTS.md') || html.includes('导入最佳实践'))
+
+        await ctrl.openAgentsMdModal(pKey)
         assert.ok(html.includes('beta-api'))
+        // uid-270 has 0 billing anomalies -> shows healthy 0-lesion banner and optional unchecked baselines; check 2 baselines to test copy/launch/write
+        assert.ok(html.includes('当前执行链 Token 健康度良好，未检出异常归因病灶'))
+        ctrl.toggleAgentsMdRule(diagScope, 'bp_slice_read', true)
+        ctrl.toggleAgentsMdRule(diagScope, 'bp_one_call_gates', true)
 
         // AC-01: Copy rules shows visual feedback
         await ctrl.copyAgentsMdRules(diagScope, { pipelineKey: pKey })
@@ -3493,6 +3504,395 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       }
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('REQ-28 AC-01, AC-02 & AC-03: unified Modal replaces inline top panel, binds pipelineKey with dynamic 5-dim attribution & supplement layering, and falls back to execCommand(copy) then readonly manual textarea without false copied badge', async () => {
+    const NOW = 1_700_000_200_000
+    const baseSnap: InboxSnapshot = {
+      lastSyncedAt: NOW,
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true,
+      partialWarnings: [],
+      pollError: null,
+      items: [
+        makeItem({
+          uid: 'uid-801',
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          number: 801,
+          taskKey: 'PROJ-801',
+          title: '[PROJ-801] 修复归因链路 A',
+          context: '待审批 A',
+          questions: [
+            {
+              prompt: '是否推进？',
+              recommended: 0,
+              multi: false,
+              options: [{ label: '推进', detail: '继续' }]
+            }
+          ],
+          externalLinks: [],
+          pipelineKey: 'task:PROJ-801',
+          relayChain: [],
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-801',
+            tone: 'warning',
+            llmCalls: 34,
+            totalInputTokens: 320_000,
+            totalOutputTokens: 12_000,
+            peakContextTokens: 148_000,
+            over200kCalls: 0,
+            cacheHitRate: 85,
+            spikeCount: 1,
+            isEstimated: false,
+            alerts: ['context_spike', 'high_calls'],
+            ttlCacheDropCount: 2,
+            hotCacheBreakCount: 0
+          }
+        }),
+        makeItem({
+          uid: 'uid-802',
+          botId: 'bot-qa',
+          botName: 'qa-bot',
+          number: 802,
+          taskKey: 'PROJ-802',
+          title: '[PROJ-802] 验证归因链路 B',
+          context: '待审批 B',
+          questions: [],
+          externalLinks: [],
+          pipelineKey: 'task:PROJ-802',
+          relayChain: [],
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-802',
+            tone: 'danger',
+            llmCalls: 14,
+            totalInputTokens: 510_000,
+            totalOutputTokens: 15_000,
+            peakContextTokens: 242_000,
+            over200kCalls: 3,
+            cacheHitRate: 32,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: ['over_200k', 'low_cache'],
+            ttlCacheDropCount: 0,
+            hotCacheBreakCount: 2
+          }
+        })
+      ],
+      activePipelines: [
+        {
+          pipelineKey: 'task:PROJ-803',
+          taskKey: 'PROJ-803',
+          title: '[PROJ-803] 健康零告警链路 C',
+          status: 'working',
+          currentBotId: 'bot-dev',
+          currentBotName: 'dev-bot',
+          currentChatId: null,
+          itemNumber: null,
+          workerPods: [],
+          waitingNote: null,
+          updatedAt: NOW - 1_000,
+          externalLinks: [],
+          relayChain: [],
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-803',
+            tone: 'healthy',
+            llmCalls: 7,
+            totalInputTokens: 48_000,
+            totalOutputTokens: 2_400,
+            peakContextTokens: 31_000,
+            over200kCalls: 0,
+            cacheHitRate: 92,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: [],
+            ttlCacheDropCount: 0,
+            hotCacheBreakCount: 0
+          }
+        }
+      ],
+      completedPipelines: []
+    }
+
+    const detailsByKey: Record<string, Record<string, unknown>> = {
+      'task:PROJ-801': {
+        pipelineKey: 'task:PROJ-801',
+        taskKey: 'PROJ-801',
+        title: '[PROJ-801] 修复归因链路 A',
+        badge: baseSnap.items[0].tokenBadge,
+        sources: ['Claude Code'],
+        cacheHitCount: 1,
+        totalSessionsCount: 1,
+        degradedNodes: [],
+        nodeOver200kBreakdown: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'dev-bot', llmCalls: 34, peakSessionCalls: 34, baselineLimit: 25, tone: 'warning' }
+        ],
+        cacheBreakpoints: [
+          {
+            nodeLabel: 'coord-bot',
+            stepLabel: '第 4 呼',
+            prevHitRatePct: 90,
+            currHitRatePct: 12,
+            coldInputTokens: 64_200,
+            pauseSeconds: 660,
+            reason: '等待 >5m TTL 过期',
+            category: 'ttl_expired',
+            deltaMs: 660_000
+          }
+        ],
+        spikes: [
+          {
+            nodeLabel: 'dev-bot',
+            toolName: 'read_file',
+            argsSummary: 'panel/controller.mjs (1..1600)',
+            deltaTokens: 38_400,
+            stepTokens: 142_000,
+            timestampMs: NOW - 4_000
+          }
+        ],
+        nodeModels: [],
+        optimizationPrompt: '# Prompt PROJ-801'
+      },
+      'task:PROJ-802': {
+        pipelineKey: 'task:PROJ-802',
+        taskKey: 'PROJ-802',
+        title: '[PROJ-802] 验证归因链路 B',
+        badge: baseSnap.items[1].tokenBadge,
+        sources: ['Codex'],
+        cacheHitCount: 1,
+        totalSessionsCount: 1,
+        degradedNodes: [],
+        nodeOver200kBreakdown: [
+          {
+            nodeLabel: 'arch-bot',
+            over200kCalls: 3,
+            peakContextTokens: 242_000,
+            isOver200k: true,
+            isEstimated: false
+          }
+        ],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'qa-bot', llmCalls: 14, peakSessionCalls: 14, baselineLimit: 40, isExperiential: true, tone: 'healthy' }
+        ],
+        cacheBreakpoints: [
+          {
+            nodeLabel: 'qa-bot',
+            stepLabel: '第 3 呼',
+            prevHitRatePct: 85,
+            currHitRatePct: 18,
+            coldInputTokens: 36_000,
+            pauseSeconds: 6,
+            reason: '热执行中途切换工具集',
+            category: 'hot_prefix_break',
+            deltaMs: 6_000
+          }
+        ],
+        spikes: [],
+        nodeModels: [],
+        optimizationPrompt: '# Prompt PROJ-802'
+      },
+      'task:PROJ-803': {
+        pipelineKey: 'task:PROJ-803',
+        taskKey: 'PROJ-803',
+        title: '[PROJ-803] 健康零告警链路 C',
+        badge: baseSnap.activePipelines[0].tokenBadge,
+        sources: ['Antigravity'],
+        cacheHitCount: 1,
+        totalSessionsCount: 1,
+        degradedNodes: [],
+        nodeOver200kBreakdown: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'dev-bot', llmCalls: 7, peakSessionCalls: 7, baselineLimit: 25, tone: 'healthy' }
+        ],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        optimizationPrompt: '# Prompt PROJ-803'
+      }
+    }
+
+    let shouldFailHostCopy = false
+    const hostCopiedRules: unknown[] = []
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': async () => baseSnap,
+        'inbox.getTokenDiagnosis': async (input) => {
+          const pKey = (input as { pipelineKey: string }).pipelineKey
+          const d = detailsByKey[pKey]
+          return {
+            ...d,
+            diagnosticRules: deriveDiagnosticGuardrailRules(d as never)
+          }
+        },
+        'inbox.getAgentsMdContext': async (input) => {
+          const pKey = (input as { pipelineKey?: string | null } | undefined)?.pipelineKey ?? null
+          const d = pKey ? detailsByKey[pKey] : null
+          return {
+            repos: [
+              { repoId: 'repo-a', displayName: 'service-a', repoPath: '/workspace/service-a' },
+              { repoId: 'repo-b', displayName: 'service-b', repoPath: '/workspace/service-b' }
+            ],
+            inferredRepoId: pKey === 'task:PROJ-802' ? 'repo-b' : pKey === 'task:PROJ-801' ? 'repo-a' : null,
+            diagnosticRules: d ? deriveDiagnosticGuardrailRules(d as never) : [],
+            bestPracticeRules: [...BEST_PRACTICE_GUARDRAIL_RULES]
+          }
+        },
+        'inbox.copyAgentsMdRules': async (input) => {
+          if (shouldFailHostCopy) {
+            throw new Error('macOS pbcopy read-back empty')
+          }
+          const req = input as { rules: Array<{ line: string }> }
+          hostCopiedRules.push(req.rules)
+          return { ok: true, copiedText: req.rules.map((r) => r.line).join('\n') }
+        },
+        'inbox.copyDiagnosticPrompt': async () => {
+          if (shouldFailHostCopy) {
+            throw new Error('macOS pbcopy read-back empty')
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (h) => {
+        html = h
+      }
+    }) as ReturnType<typeof createPanelController> & {
+      openAgentsMdModal: (pipelineKey?: string | null) => Promise<void>
+      closeAgentsMdModal: () => void
+      toggleAgentsMdSupplement: (scopeKey: string, forceOpen?: boolean) => void
+      copyAgentsMdRules: (scopeKey: string, opts?: { pipelineKey?: string | null }) => Promise<void>
+      copyDiagnosticPrompt: (pipelineKey: string) => Promise<void>
+    }
+
+    await ctrl.init()
+    ctrl.selectSingleOptionByIndex('uid-801', 0, 0)
+    ctrl.setDraft('uid-801', '重要审批草稿绝不丢失')
+
+    // 1) Open Token Drawer for PROJ-801 -> button carries data-pipeline-key="task:PROJ-801", no inline full form
+    await ctrl.toggleTokenDrawer('needs:uid-801', 'task:PROJ-801')
+    assert.match(html, /data-action="open-best-practice-panel"[^>]*data-pipeline-key="task:PROJ-801"/)
+
+    // 2) Open pipeline-bound Modal for PROJ-801 -> shows PROJ-801 header, TTL cooldown + +38.4k spike + 34 呼 > 25 呼 rules, and unchecked supplements
+    await ctrl.openAgentsMdModal('task:PROJ-801')
+    assert.equal(html.includes('is-top-panel'), false, 'Inline top push-down panel must be completely removed')
+    assert.ok(html.includes('agents-crystallize-backdrop'))
+    assert.ok(html.includes('PROJ-801'))
+    assert.ok(html.includes('基于本链 Token 全景归因自动生成'))
+    assert.ok(html.includes('其他通用最佳实践补充（可选'))
+    assert.ok(html.includes('+38.4k'))
+    assert.ok(html.includes('34 呼 &gt; 25 呼') || html.includes('34 呼 > 25 呼'))
+    assert.ok(html.includes('64.2k'))
+
+    // Copying default selections for PROJ-801 copies ONLY the 3 attributed rules (not unchecked optional supplements)
+    await ctrl.copyAgentsMdRules('diag:task:PROJ-801', { pipelineKey: 'task:PROJ-801' })
+    assert.equal((hostCopiedRules.at(-1) as unknown[]).length, 3)
+
+    // 3) Open pipeline-bound Modal for PROJ-802 -> auto-selects repo-b and renders completely different rules (arch-bot 242.0k + 32% hot cache prefix lock)
+    await ctrl.openAgentsMdModal('task:PROJ-802')
+    const modal802Html = html.slice(html.indexOf('agents-crystallize-backdrop'))
+    assert.ok(modal802Html.includes('PROJ-802'))
+    assert.ok(modal802Html.includes('service-b (自动关联)'))
+    assert.ok(modal802Html.includes('arch-bot'))
+    assert.ok(modal802Html.includes('242.0k'))
+    assert.ok(modal802Html.includes('32%'))
+    assert.equal(modal802Html.includes('+38.4k'), false, 'PROJ-802 modal must not leak PROJ-801 spike rules')
+
+    // 4) Open pipeline-bound Modal for healthy PROJ-803 -> shows 0-lesion healthy banner and 0 pre-checked rules
+    await ctrl.openAgentsMdModal('task:PROJ-803')
+    assert.ok(html.includes('当前执行链 Token 健康度良好，未检出异常归因病灶'))
+    assert.ok(html.includes('disabled')) // Copy button disabled until user explicitly opts into a baseline rule
+
+    // 5) Close Modal & verify 100% draft preservation
+    ctrl.closeAgentsMdModal()
+    assert.equal(html.includes('agents-crystallize-backdrop'), false)
+    assert.equal(ctrl.getState().draftsByUid['uid-801'], '重要审批草稿绝不丢失')
+    assert.deepEqual(ctrl.getState().selectionsByUid['uid-801'], { 0: ['推进'] })
+
+    // 6) AC-01.2 Clipboard fallback: execCommand('copy') succeeds when navigator.clipboard & Host RPC fail; readonly manual textarea renders when ALL fail without false "✓ 已复制"
+    await ctrl.openAgentsMdModal('task:PROJ-801')
+    shouldFailHostCopy = true
+    const prevDoc = (globalThis as Record<string, unknown>).document
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    let execCommandResult = true
+    let execCopiedValue = ''
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async () => {
+              throw new Error('NotAllowedError: sandbox blocked clipboard')
+            }
+          }
+        }
+      })
+      let currentSelectedText = ''
+      ;(globalThis as Record<string, unknown>).document = {
+        activeElement: null,
+        body: {
+          appendChild: () => {},
+          removeChild: () => {}
+        },
+        createElement: () => {
+          const el = {
+            value: '',
+            style: {},
+            parentNode: null,
+            setAttribute: () => {},
+            focus: () => {},
+            select: () => {
+              currentSelectedText = el.value
+            },
+            setSelectionRange: () => {},
+            remove: () => {}
+          }
+          return el
+        },
+        execCommand: (cmd: string) => {
+          if (cmd === 'copy' && execCommandResult) {
+            execCopiedValue = currentSelectedText
+            return true
+          }
+          return false
+        }
+      }
+
+      // 6a) execCommand('copy') fallback succeeds
+      await ctrl.copyAgentsMdRules('diag:task:PROJ-801', { pipelineKey: 'task:PROJ-801' })
+      assert.ok(execCopiedValue.includes('[防复发]'))
+      assert.ok(html.includes('已复制'))
+      assert.equal(html.includes('agents-manual-copy-box'), false)
+
+      // 6b) Both Host RPC and browser clipboard (navigator.clipboard + execCommand) fail -> NO "✓ 已复制", renders readonly manual textarea
+      execCommandResult = false
+      execCopiedValue = ''
+      await ctrl.copyAgentsMdRules('diag:task:PROJ-801', { pipelineKey: 'task:PROJ-801' })
+      assert.equal(html.includes('✓ 已复制规则'), false, 'Must NEVER falsely claim copied when clipboard failed')
+      assert.ok(html.includes('agents-manual-copy-box'))
+      assert.ok(html.includes('readonly'))
+
+      // Also verify copyDiagnosticPrompt exhibits the exact same dual-failure safety + manual textarea fallback
+      await ctrl.copyDiagnosticPrompt('task:PROJ-801')
+      assert.equal(html.includes('✓ 已复制 Prompt'), false)
+      assert.ok(html.includes('# Prompt PROJ-801'))
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as Record<string, unknown>).document
+      } else {
+        ;(globalThis as Record<string, unknown>).document = prevDoc
+      }
+      if (prevNav) {
+        Object.defineProperty(globalThis, 'navigator', prevNav)
+      }
+      ctrl.dispose()
     }
   })
 })
