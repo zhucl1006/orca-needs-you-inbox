@@ -33,7 +33,6 @@
 - **严禁折叠接力链 `+N 站`、引入横向滚动条或单击节点直接跳走屏幕**：接力链必须流式折行全量展示；仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile`/`spawn(..., { shell: false })`；面板动态文本经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI / SQLite 解析前须以本机实跑输出核对；声明无参/可选参 RPC 须写 `{ input: T | undefined; output: R }`。
-- [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下会触发滚动容器劫持导致 sticky 吸顶失效）。
 - [防复发] 严禁把派单上下文中的真实 Notion 页面 32-hex ID、会话或仓库 UUID 复制进公开仓测试与文档 → 统一使用明显虚构的合成占位串。
 - [防复发] 宿主 SQLite 与三源 Agent 账单日志必须 100% 纯只读零锁访问 → 统一使用 `node:sqlite` `new DatabaseSync(path, { readOnly: true })` 并在 `finally` 立即 `close()`，严禁产生写事务或阻塞主快照与审批提交。
 - [防复发] 严禁在常规轮询期全量扫描 `journal_items`、把诊断重明细塞入 `InboxSnapshot` 或将动态 `nowMs`/浮动轮询终点拼入缓存键 → 缓存键仅能由内容指纹（`mtimeMs + size`）与稳定窗口起点/单据标识构成，未封口活跃窗口仅驻留内存缓存不每拍刷写 `storage`，突刺明细仅通过 `inbox.getTokenDiagnosis` 懒加载。
@@ -42,3 +41,4 @@
 - [防复发] 一键优化严禁污染原会话、直传易失效仓库选择器或遗漏敏感入参脱敏 → 须经 `orca agent launch --surface chat --focus`（`--worktree` 优先 `path:<dir>` 且失败自动无 `--worktree` 重试 1 次）新开会话；抽屉与 Prompt 入参脱敏须覆盖 `Authorization`（含 `Basic`/`Bearer`）、CLI 密码参数（`--password` 等）、裸 Token 前缀（`ghp_`/`AKIA`/JWT/`xox*-`/`sk-`）、邮箱及跨平台任意用户主目录（`/Users/<name>`、`/home/<name>`、`C:\Users\<name>`）并单行 `<=120` 字符截断。
 - [防复发] 禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片 → 突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`（JS 端显式校验有限数值防 `null < N` 隐式转换），模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`。
 - [防复发] 禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效 → Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉。
+- [防复发] 禁止同名 nodeLabel 跨多轮返修/子 Worker 聚合 nodeCallsBreakdown 时丢失单会话峰值或由面板用全局 peakNodeCalls/节点累加值反推告警，亦禁止 panel.test.ts 手写 token-diagnostics.ts 未实际产出的可选字段 → 必须由生产者产出单会话 peakSessionCalls 与 tone 并经 Worker→Panel 真实产物联调单测校验（根因：R1+R2 各 15 呼合并为 30 呼误报单会话超限且被手写 Mock 掩盖）。

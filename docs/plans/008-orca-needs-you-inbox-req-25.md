@@ -78,3 +78,27 @@
 | [x] | T02 | 已完成 | 11:08 | 11:16 | `src/token-diagnostics.ts` 实现 `v4` 指纹、单会话动态呼叫基线、热轮次命中率与 5m TTL 二分类、Antigravity `transcript.jsonl` 对账与 `>100KB` `gen_metadata` 快照过滤及模块 1 节点归因 |
 | [x] | T03 | 已完成 | 11:16 | 11:22 | `panel/controller.mjs` 与 `panel/styles.css` 完成模块 1 按节点归因标红 + XSS 转义、模块 2 峰值节点格式与 0 呼回退、模块 3 热轮次主指标与断层二分类，52/52 单测全绿 |
 | [x] | T04 | 已完成 | 11:22 | 11:27 | 升版 `orca-plugin.json` 至 `0.6.3`，同步 `README.md`/`docs/README.md`/`AGENTS.md`/`docs/harness/lessons.md`，完成 `blast-radius` 边界实证、脱敏检查与全部 5 项 Hard Gates（退出码全 0） |
+
+---
+
+## 5. Round 1 QA-Reject 返修子任务拆解与 TDD 追踪（B-01 + Harness 防复发 + S-01..03 / N-01）
+
+### 5.1 返修范围
+1. **`[B-01]` `diagnosePipeline` 补填 `nodeCallsBreakdown` 单会话峰值与 `tone`，面板严禁由节点累加值或全局峰值反推告警**：
+   - `src/token-diagnostics.ts` 聚合同名 `nodeLabel`（如 R1+R2 返修或 `item_links` 关联子 Worker）时，跟踪该 `nodeLabel` 下各独立会话呼叫数，产出 `peakSessionCalls`、`baselineLimit`、`isExperiential`、`tone`（按 `peakSessionCalls` 与自身角色基线判定），并同步修正 `buildOptimizationPrompt` 的节点呼叫回退与明细表述。
+   - `panel/controller.mjs` 直接消费生产者给出的 `peakSessionCalls` / `baselineLimit` / `isExperiential` / `tone`，严禁用 `Math.min(nc.llmCalls, b.peakNodeCalls)` 或 `nc.llmCalls` 反推单节点告警；同名多会话合并（`nc.llmCalls > nc.peakSessionCalls`）时清晰展示 `Developer (30 次 · 单会话峰值 15 次)`；极旧快照缺单会话峰值时保持中性/健康回退不误染 `tone-warning`/`tone-danger`。
+   - 新增「Worker → Panel 真实 `diagnosePipeline(...)` 产物原样喂给 `createPanelController(...)`」端到端联调单测，并对齐 `src/panel.test.ts` 既有 Mock 契约。
+2. **`[Harness]` 根级 `AGENTS.md` 防复发立法**：下沉 1 条早期已固化旧条目至 `docs/harness/lessons.md`（保持 `<=15 条`），新增 `B-01` 同名节点单会话峰值聚合与真实产物联调防复发护栏。
+3. **`[S-01..03 & N-01]` 质量加固**：
+   - `S-01`：`parseAntigravityGenMetadataBlob` Layout B 将 `isOversizedSnapshot` 下移至 `!f4 || f4.buf.byteLength > 1024` 之后，保留 `>100KB` 但携带紧凑 `field 1.4` 精确 Usage 的合法记录。
+   - `S-02`：`panel/controller.mjs` 移除 `m.key === 'llmCalls'` 绕过 `escapeHtml(m.sub)` 的特判并将裸 `<=` 升级为安全字符 `≤`，确保所有 `m.sub` 100% 统一经过 `escapeHtml` 转义。
+   - `S-03`：读取伴生 `transcript.jsonl` 前通过 `statSync` 校验体积上限（`<= 64MB`），超限安全跳过并回退 `.db`。
+   - `N-01`：`adoptedNativeId` / 会话文件 ID 拼接本地路径前校验 `path.basename(id) === id`（拒绝 `/`、`\`、`..`）；各排序 breakdown 列表在主排序键同分时统一追加 `a.nodeLabel.localeCompare(b.nodeLabel)` 确定性次级排序。
+
+### 5.2 TDD 子任务与状态追踪
+
+| 状态 | 任务ID | 任务描述 | 依赖 | 写入边界 | 开始/完成 | 验证证据 |
+|---|---|---|---|---|---|---|
+| [x] | T05 | `RED`：在 `src/worker.test.ts` 与 `src/panel.test.ts` 编写 `B-01`（含真实 `diagnosePipeline` → `createPanelController` 联调）、`S-01`、`S-02`、`S-03`、`N-01` 失败单测并对齐 `panel.test.ts` 契约 | T04 | 修改 `src/worker.test.ts`, `src/panel.test.ts`, 本计划文档 | 11:37 / 11:39 | `orca plugin test . --json` 既有 52/52 全绿，新增 2 项 Round 1 测试按预期在 `B-01` 与 `S-01` 断言处 `RED` 失败 |
+| [x] | T06 | `GREEN`：在 `src/token-diagnostics.ts` 与 `panel/controller.mjs` 实现 `B-01`、`S-01..03`、`N-01`，同步既有 `nodeCallsBreakdown` 精确断言使全量测试转绿 | T05 | 修改 `src/token-diagnostics.ts`, `panel/controller.mjs`, `src/worker.test.ts` | 11:39 / 11:43 | `orca plugin test . --json` 54/54 全绿通过，QA `B-01` 单行复现脚本断言通过 |
+| [x] | T07 | `REFACTOR` & 门禁推送：更新 `AGENTS.md` 与 `docs/harness/lessons.md`，执行 `blast-radius` 代码实证、5 项 Hard Gates 与脱敏检查，推送更新 Draft PR #13 | T06 | 修改 `AGENTS.md`, `docs/harness/lessons.md`, `src/node-shims.d.ts`, 本计划文档 | 11:43 / 11:46 | `blast-radius` 四项跨跳实证通过，5 项 Hard Gates（`types+tsc` / `validate` / `test 54/54` / `check` / `release-entry`）全退出码 0，`git diff` 零敏感泄露且未暂存 `scratch/` |

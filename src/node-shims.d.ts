@@ -115,8 +115,18 @@ declare module 'node:fs/promises' {
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function mkdtemp(prefix: string): Promise<string>
   export function utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
+  export function truncate(path: string, len?: number): Promise<void>
   export function unlink(path: string): Promise<void>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+}
+
+declare module 'node:fs' {
+  export function statSync(path: string): {
+    size: number
+    mtimeMs: number
+    isFile(): boolean
+    isDirectory(): boolean
+  }
 }
 
 declare module 'node:os' {

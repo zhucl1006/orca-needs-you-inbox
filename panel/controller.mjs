@@ -1699,18 +1699,28 @@ export function createPanelController(options) {
     let derivedCallSeverity = 0
     let fallbackPeakCalls = 0
     let fallbackPeakLabel = ''
+    let hasSingleSessionPeak = false
     for (const nc of breakdownList) {
-      const ev = nc.tone
-        ? {
-            tone: nc.tone,
-            severity: nc.tone === 'danger' ? 2 : nc.tone === 'warning' ? 1 : 0
-          }
-        : evaluateNodeCallSeverity(nc.nodeLabel, nc.llmCalls)
-      if (ev.severity > derivedCallSeverity) {
-        derivedCallSeverity = ev.severity
+      const peakVal =
+        typeof nc.peakSessionCalls === 'number' && Number.isFinite(nc.peakSessionCalls)
+          ? nc.peakSessionCalls
+          : null
+      let severity = 0
+      if (nc.tone === 'danger') {
+        severity = 2
+      } else if (nc.tone === 'warning') {
+        severity = 1
+      } else if (nc.tone === 'healthy') {
+        severity = 0
+      } else if (peakVal !== null) {
+        severity = evaluateNodeCallSeverity(nc.nodeLabel, peakVal).severity
       }
-      if (nc.llmCalls > fallbackPeakCalls) {
-        fallbackPeakCalls = nc.llmCalls
+      if (severity > derivedCallSeverity) {
+        derivedCallSeverity = severity
+      }
+      if (peakVal !== null && peakVal > fallbackPeakCalls) {
+        hasSingleSessionPeak = true
+        fallbackPeakCalls = peakVal
         fallbackPeakLabel = nc.nodeLabel
       }
     }
@@ -1736,35 +1746,66 @@ export function createPanelController(options) {
           ? 'tone-warning'
           : ''
 
-    const peakNodeCalls =
+    const hasBadgePeakCalls =
       typeof b?.peakNodeCalls === 'number' && Number.isFinite(b.peakNodeCalls)
-        ? b.peakNodeCalls
-        : fallbackPeakCalls || calls
+    const isLegacySingleSessionOnly =
+      !hasBadgePeakCalls &&
+      !hasSingleSessionPeak &&
+      detail.totalSessionsCount === 1 &&
+      breakdownList.length === 1
+    const peakNodeCalls = hasBadgePeakCalls
+      ? b.peakNodeCalls
+      : hasSingleSessionPeak
+        ? fallbackPeakCalls
+        : isLegacySingleSessionOnly
+          ? breakdownList[0].llmCalls
+          : null
     const peakNodeLabel =
       (typeof b?.peakNodeLabel === 'string' && b.peakNodeLabel.trim()
         ? b.peakNodeLabel.trim()
-        : fallbackPeakLabel) || (calls > 0 ? '单会话' : '暂无活跃节点')
+        : hasSingleSessionPeak
+          ? fallbackPeakLabel
+          : isLegacySingleSessionOnly
+            ? breakdownList[0].nodeLabel
+            : '') || (calls > 0 ? '单会话' : '暂无活跃节点')
     const callsValText =
-      calls > 0
-        ? `整链共 ${calls} 次 · 单节点峰值 ${peakNodeCalls} 次（${peakNodeLabel}）`
-        : '整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'
+      calls <= 0
+        ? '整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'
+        : peakNodeCalls !== null
+          ? `整链共 ${calls} 次 · 单节点峰值 ${peakNodeCalls} 次（${peakNodeLabel}）`
+          : `整链共 ${calls} 次`
 
-    const callsBreakdownHtml =
+    const callsBreakdownText =
       breakdownList.length > 0
         ? breakdownList
             .map((nc) => {
-              const effectiveSingleSessionCalls =
-                typeof b?.peakNodeCalls === 'number' &&
-                Number.isFinite(b.peakNodeCalls) &&
-                b.peakNodeCalls > 0
-                  ? Math.min(nc.llmCalls, b.peakNodeCalls)
-                  : nc.llmCalls
-              const ev = evaluateNodeCallSeverity(nc.nodeLabel, effectiveSingleSessionCalls)
-              const nodeTone = nc.tone ?? ev.tone
+              const peakVal =
+                typeof nc.peakSessionCalls === 'number' && Number.isFinite(nc.peakSessionCalls)
+                  ? nc.peakSessionCalls
+                  : null
+              const nodeTone =
+                nc.tone === 'danger' || nc.tone === 'warning' || nc.tone === 'healthy'
+                  ? nc.tone
+                  : peakVal !== null
+                    ? evaluateNodeCallSeverity(nc.nodeLabel, peakVal).tone
+                    : 'healthy'
               const mark = nodeTone === 'danger' ? ' 🔴' : nodeTone === 'warning' ? ' 🟠' : ''
-              const expHint =
-                nc.isExperiential ?? ev.isExperiential ? ' [实测<=40]' : ''
-              return `${escapeHtml(nc.nodeLabel)} (${nc.llmCalls} 次${mark}${expHint})`
+              const isExp =
+                typeof nc.isExperiential === 'boolean'
+                  ? nc.isExperiential
+                  : isExperientialNodeLabel(nc.nodeLabel)
+              const limit =
+                typeof nc.baselineLimit === 'number' && Number.isFinite(nc.baselineLimit)
+                  ? nc.baselineLimit
+                  : isExp
+                    ? 40
+                    : 25
+              const expHint = isExp ? ` [实测≤${limit}]` : ''
+              const callsDesc =
+                peakVal !== null && nc.llmCalls > peakVal
+                  ? `${nc.llmCalls} 次 · 单会话峰值 ${peakVal} 次`
+                  : `${nc.llmCalls} 次`
+              return `${nc.nodeLabel} (${callsDesc}${mark}${expHint})`
             })
             .join(' · ')
         : '暂无节点分布'
@@ -1946,7 +1987,7 @@ export function createPanelController(options) {
         boxTone: callsBoxTone,
         valTone: callsValTone,
         val: callsValText,
-        sub: `节点分布：${callsBreakdownHtml} · 跨站拆棒重在控制单会话步数而非限制整链总步数（基线：常规 &lt;=25 次 / 实测类 &lt;=40 次）`,
+        sub: `节点分布：${callsBreakdownText} · 跨站拆棒重在控制单会话步数而非限制整链总步数（基线：常规 ≤25 次 / 实测类 ≤40 次）`,
         extra: ''
       },
       {
@@ -2036,7 +2077,7 @@ export function createPanelController(options) {
                 </div>
                 <span class="metric-val ${m.valTone}">${escapeHtml(m.val)}</span>
               </div>
-              <div class="metric-sub">${m.key === 'llmCalls' ? m.sub : escapeHtml(m.sub)}</div>
+              <div class="metric-sub">${escapeHtml(m.sub)}</div>
               ${m.extra}
               ${openMetric === m.key ? renderExplainerPopoverHtml(cardKey, m.key) : ''}
             </div>

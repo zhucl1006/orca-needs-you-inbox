@@ -6627,7 +6627,14 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
 
       assert.equal(detail.nodeCallsBreakdown.length, 4)
       assert.equal(detail.nodeCallsBreakdown.some((n) => n.llmCalls <= 0), false)
-      assert.deepEqual(detail.nodeCallsBreakdown[0], { nodeLabel: 'dev-bot', llmCalls: 5 })
+      assert.deepEqual(detail.nodeCallsBreakdown[0], {
+        nodeLabel: 'dev-bot',
+        llmCalls: 5,
+        peakSessionCalls: 3,
+        baselineLimit: 25,
+        isExperiential: false,
+        tone: 'healthy'
+      })
     } finally {
       await env.cleanup()
     }
@@ -7052,7 +7059,16 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       assert.equal(badgeB.cacheHitRate, 92)
       assert.deepEqual(detailB.badge, badgeB, 'Task B detail.badge must strictly equal card badge')
       assert.equal(detailB.degradedNodes.length, 0, 'Task B must NOT report 该 Home 时间窗内无匹配的模型调用步骤')
-      assert.deepEqual(detailB.nodeCallsBreakdown, [{ nodeLabel: 'dev-bot', llmCalls: 4 }])
+      assert.deepEqual(detailB.nodeCallsBreakdown, [
+        {
+          nodeLabel: 'dev-bot',
+          llmCalls: 4,
+          peakSessionCalls: 4,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'healthy'
+        }
+      ])
 
       // Task A (Completed): 2 pre-create + 1 mid + 1 post-close final reply = 4 calls, isolated from Turn 0 (95k) and Task B
       assert.ok(badgeA)
@@ -8249,6 +8265,308 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       assert.equal(
         pollAfterTr.badgesByPipelineKey.get('task:PROJ-25-GEN-TO-TR')?.peakContextTokens,
         33_000
+      )
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-25 Round 1 (B-01, S-01, S-03, N-01): populates per-node peakSessionCalls/tone across R1+R2 & item_links, retains >100KB Layout B compact exact usage, guards >64MB transcript.jsonl, blocks path-traversal IDs, and sorts ties deterministically', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      // 1. S-01: >100KB gen_metadata record carrying compact field 1.4 (<=1024B) exact usage MUST return step, while >100KB without field 1.4 stays empty
+      const bigPadding = new Uint8Array(120_000)
+      bigPadding.fill(0x41)
+      const compactF4 = [
+        ...encodeProtoVarintField(2, 14_000),
+        ...encodeProtoVarintField(3, 600),
+        ...encodeProtoVarintField(5, 26_000),
+        ...encodeProtoVarintField(9, 250),
+        ...encodeProtoVarintField(10, 350)
+      ]
+      const f1WithLargeTextAndCompactF4 = [
+        ...encodeProtoLengthDelimited(2, Array.from(bigPadding)),
+        ...encodeProtoLengthDelimited(4, compactF4)
+      ]
+      const layoutBOversizedWithExactUsage = Uint8Array.from(
+        encodeProtoLengthDelimited(1, f1WithLargeTextAndCompactF4)
+      )
+      assert.ok(layoutBOversizedWithExactUsage.byteLength > 102_400)
+      const parsedLayoutBExact = parseAntigravityGenMetadataBlob(layoutBOversizedWithExactUsage)
+      assert.equal(
+        parsedLayoutBExact.kind,
+        'step',
+        'S-01: >100KB Layout B record with compact field 1.4 exact usage must NOT be discarded'
+      )
+      if (parsedLayoutBExact.kind === 'step') {
+        assert.equal(parsedLayoutBExact.totalInputTokens, 40_000)
+        assert.equal(parsedLayoutBExact.cacheReadInputTokens, 26_000)
+        assert.equal(parsedLayoutBExact.totalOutputTokens, 600)
+        assert.equal(parsedLayoutBExact.thinkingTokens, 250)
+      }
+
+      const f1OversizedWithoutF4 = encodeProtoLengthDelimited(2, Array.from(bigPadding))
+      const layoutBOversizedSnapshotOnly = Uint8Array.from(
+        encodeProtoLengthDelimited(1, f1OversizedWithoutF4)
+      )
+      assert.ok(layoutBOversizedSnapshotOnly.byteLength > 102_400)
+      assert.equal(
+        parseAntigravityGenMetadataBlob(layoutBOversizedSnapshotOnly).kind,
+        'empty',
+        'S-01: >100KB Layout B snapshot blob without compact field 1.4 usage must still be filtered out'
+      )
+
+      // 2. B-01 & N-01 tie-break sorting: R1(15) + R2(15) Developer + 体验官(35) + tie-breaking sibling nodes
+      await fs.mkdir(path.join(env.claudeProjectsDir, 'proj-r1'), { recursive: true })
+      const writeClaudeCalls = async (cid: string, count: number) => {
+        const lines = Array.from({ length: count }, (_, idx) =>
+          JSON.stringify({
+            timestamp: new Date(1_766_460_000_000 + idx * 5_000).toISOString(),
+            message: {
+              id: `msg-${cid}-${idx}`,
+              model: 'claude-sonnet-4-6',
+              usage: {
+                input_tokens: idx === 0 ? 20_000 : 2_000,
+                cache_read_input_tokens: idx === 0 ? 0 : 20_000,
+                output_tokens: 120
+              }
+            }
+          })
+        )
+        await fs.writeFile(
+          path.join(env.claudeProjectsDir, 'proj-r1', `${cid}.jsonl`),
+          lines.join('\n'),
+          'utf8'
+        )
+      }
+
+      const cidDevR1 = 'eeeeeeee-2501-4000-8000-000000000001'
+      const cidDevR2 = 'eeeeeeee-2501-4000-8000-000000000002'
+      const cidExp = 'eeeeeeee-2501-4000-8000-000000000003'
+      const cidZebra = 'eeeeeeee-2501-4000-8000-000000000004'
+      const cidAlpha = 'eeeeeeee-2501-4000-8000-000000000005'
+      await writeClaudeCalls(cidDevR1, 15)
+      await writeClaudeCalls(cidDevR2, 15)
+      await writeClaudeCalls(cidExp, 35)
+      await writeClaudeCalls(cidZebra, 10)
+      await writeClaudeCalls(cidAlpha, 10)
+
+      // 3. S-03: >64MB sparse transcript.jsonl safely skipped via statSync and falls back to .db exact usage
+      const agyHugeTrId = 'eeeeeeee-2503-4000-8000-000000000006'
+      const hugeTrDir = path.join(
+        env.agyAccountHome,
+        'brain',
+        agyHugeTrId,
+        '.system_generated',
+        'logs'
+      )
+      await fs.mkdir(hugeTrDir, { recursive: true })
+      const hugeTrPath = path.join(hugeTrDir, 'transcript.jsonl')
+      await fs.writeFile(
+        hugeTrPath,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-23T03:00:00Z',
+          model: 'gemini-4-carbon-medium',
+          input_tokens: 199_000,
+          cache_read_tokens: 0,
+          output_tokens: 500
+        }) + '\n',
+        'utf8'
+      )
+      // Expand sparse file size to 65MB (> 64MB limit) without physical 65MB memory allocation
+      await fs.truncate(hugeTrPath, 65 * 1024 * 1024)
+
+      const hugeFallbackDbPath = path.join(
+        env.agyAccountHome,
+        'conversations',
+        `${agyHugeTrId}.db`
+      )
+      const fallbackDb = new DatabaseSync(hugeFallbackDbPath)
+      fallbackDb.exec(
+        'CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);'
+      )
+      const dbStepF4 = [
+        ...encodeProtoVarintField(2, 18_000),
+        ...encodeProtoVarintField(3, 400),
+        ...encodeProtoVarintField(9, 100),
+        ...encodeProtoVarintField(10, 300)
+      ]
+      fallbackDb
+        .prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)')
+        .run(
+          0,
+          Uint8Array.from(encodeProtoLengthDelimited(1, encodeProtoLengthDelimited(4, dbStepF4))),
+          0
+        )
+      fallbackDb.close()
+
+      // 4. N-01: Path traversal adoptedNativeId ("../traversal-victim") MUST be rejected even if target file exists in parent dir
+      await fs.writeFile(
+        path.join(env.agyAccountHome, 'traversal-victim.db'),
+        await fs.readFile(hugeFallbackDbPath)
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insRec = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, cid] of [
+        ['sess-r1-dev1', cidDevR1],
+        ['sess-r1-dev2', cidDevR2],
+        ['sess-r1-exp', cidExp],
+        ['sess-r1-zebra', cidZebra],
+        ['sess-r1-alpha', cidAlpha]
+      ] as const) {
+        insRec.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            adoptedNativeId: cid,
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      insRec.run(
+        'sess-r1-huge-tr',
+        JSON.stringify({
+          provider: 'antigravity',
+          adoptedNativeId: agyHugeTrId,
+          accountHome: env.agyAccountHome,
+          lastTurn: { state: 'settled' }
+        })
+      )
+      insRec.run(
+        'sess-r1-traversal',
+        JSON.stringify({
+          provider: 'antigravity',
+          adoptedNativeId: '../traversal-victim',
+          accountHome: env.agyAccountHome,
+          lastTurn: { state: 'settled' }
+        })
+      )
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+
+      const makeNode = (
+        idx: number,
+        name: string,
+        chatId: string,
+        round = 1
+      ): import('./protocol.ts').RelayNode => ({
+        nodeId: `n-${idx}`,
+        roleKind: 'bot',
+        botId: `bot-${idx}`,
+        displayName: name,
+        visualState: 'completed',
+        round,
+        chatId,
+        chatAvailable: true,
+        handedOffAt: 1_766_460_100_000 + idx * 1000,
+        handoffSummary: null,
+        links: []
+      })
+
+      const diagMerged = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-R1-B01',
+        taskKey: 'PROJ-25-R1-B01',
+        title: '同名节点多轮合并与同分次级排序',
+        isCompleted: true,
+        // Intentionally pass Zebra before Alpha to verify localeCompare deterministic tie-breaker
+        relayChain: [
+          makeNode(1, 'Developer', 'sess-r1-dev1', 1),
+          makeNode(2, '体验官', 'sess-r1-exp', 1),
+          makeNode(3, 'Developer', 'sess-r1-dev2', 2),
+          makeNode(4, 'Zebra-Bot', 'sess-r1-zebra', 1),
+          makeNode(5, 'Alpha-Bot', 'sess-r1-alpha', 1)
+        ],
+        workerPods: [],
+        updatedAt: 1_766_460_200_000
+      })
+
+      assert.equal(diagMerged.badge.alerts.includes('high_calls'), false)
+      assert.equal(diagMerged.badge.callAlertTone, 'healthy')
+      assert.deepEqual(diagMerged.nodeCallsBreakdown, [
+        {
+          nodeLabel: '体验官',
+          llmCalls: 35,
+          peakSessionCalls: 35,
+          baselineLimit: 40,
+          isExperiential: true,
+          tone: 'healthy'
+        },
+        {
+          nodeLabel: 'Developer',
+          llmCalls: 30,
+          peakSessionCalls: 15,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'healthy'
+        },
+        {
+          nodeLabel: 'Alpha-Bot',
+          llmCalls: 10,
+          peakSessionCalls: 10,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'healthy'
+        },
+        {
+          nodeLabel: 'Zebra-Bot',
+          llmCalls: 10,
+          peakSessionCalls: 10,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'healthy'
+        }
+      ])
+      const over200kLabels = diagMerged.nodeOver200kBreakdown?.map((n) => n.nodeLabel) ?? []
+      assert.deepEqual(
+        over200kLabels,
+        [...over200kLabels].sort((a, b) => a.localeCompare(b)),
+        'N-01: tied peakContextTokens in nodeOver200kBreakdown must sort deterministically by nodeLabel.localeCompare'
+      )
+      assert.ok(over200kLabels.indexOf('Alpha-Bot') < over200kLabels.indexOf('Zebra-Bot'))
+
+      // Verify S-03 (>64MB transcript skipped -> .db 18k step used instead of 199k transcript line)
+      const diagHugeTr = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-R1-S03',
+        taskKey: 'PROJ-25-R1-S03',
+        title: '超大 transcript.jsonl 安全回退 .db',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'Developer', 'sess-r1-huge-tr')],
+        workerPods: [],
+        updatedAt: 1_766_460_200_000
+      })
+      assert.equal(diagHugeTr.badge.llmCalls, 1)
+      assert.equal(
+        diagHugeTr.badge.peakContextTokens,
+        18_000,
+        'S-03: >64MB transcript.jsonl must be skipped before readFile and cleanly fall back to .db'
+      )
+
+      // Verify N-01 (path traversal adoptedNativeId "../traversal-victim" rejected)
+      const diagTraversal = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-R1-N01',
+        taskKey: 'PROJ-25-R1-N01',
+        title: '路径穿越 ID 拦截',
+        isCompleted: true,
+        relayChain: [makeNode(1, 'Developer', 'sess-r1-traversal')],
+        workerPods: [],
+        updatedAt: 1_766_460_200_000
+      })
+      assert.equal(
+        diagTraversal.badge.llmCalls,
+        0,
+        'N-01: adoptedNativeId containing ../ must never resolve to ../traversal-victim.db'
       )
     } finally {
       await env.cleanup()

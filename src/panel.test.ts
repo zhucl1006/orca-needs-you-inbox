@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
 import { createPanelController } from '../panel/controller.mjs'
@@ -10,8 +11,10 @@ import type {
   CompletedPipelineItem,
   InboxItem,
   InboxSnapshot,
+  RelayNode,
   SubmitReplyInput
 } from './protocol.ts'
+import { createTokenDiagnosticsEngine } from './token-diagnostics.ts'
 import * as workerModule from './worker.ts'
 
 const NOW = 1_700_300_000_000
@@ -2525,8 +2528,22 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
                 }
               ],
               nodeCallsBreakdown: [
-                { nodeLabel: '项目经理', llmCalls: 1, tone: 'healthy' },
-                { nodeLabel: 'Developer', llmCalls: 1, tone: 'healthy' }
+                {
+                  nodeLabel: '项目经理',
+                  llmCalls: 1,
+                  peakSessionCalls: 1,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                },
+                {
+                  nodeLabel: 'Developer',
+                  llmCalls: 1,
+                  peakSessionCalls: 1,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                }
               ],
               cacheBreakpoints: [],
               spikes: [],
@@ -2601,5 +2618,262 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'), '0-call chain must gracefully render fallback peak node text')
 
     ctrl.dispose()
+  })
+
+  test('REQ-25 Round 1 (B-01 & S-02): end-to-end diagnosePipeline -> createPanelController integration keeps R1(15)+R2(15) Developer + 35 体验官 healthy without false 🟠, flags real R1(28)+R2(10) exceedance, protects legacy snapshots, and eliminates unescaped < in metric-sub', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-inbox-r25-e2e-'))
+    try {
+      const orcaDataDir = path.join(tmpRoot, 'orca')
+      const claudeProjDir = path.join(tmpRoot, 'claude', 'proj')
+      const codexDir = path.join(tmpRoot, 'codex')
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(claudeProjDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
+
+      const db = new DatabaseSync(path.join(orcaDataDir, 'agent-session-domain.db'))
+      db.exec(
+        'CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL); CREATE TABLE journal_items (id INTEGER PRIMARY KEY, session_id TEXT, kind TEXT, created_at TEXT, item_json TEXT);'
+      )
+      const writeSession = async (sid: string, cid: string, calls: number) => {
+        const lines = Array.from({ length: calls }, (_, idx) =>
+          JSON.stringify({
+            timestamp: new Date(1_766_500_000_000 + idx * 8_000).toISOString(),
+            message: {
+              id: `m-${cid}-${idx}`,
+              model: 'claude-sonnet-4-6',
+              usage: {
+                input_tokens: idx === 0 ? 20_000 : 2_000,
+                cache_read_input_tokens: idx === 0 ? 0 : 20_000,
+                output_tokens: 100
+              }
+            }
+          })
+        )
+        await fs.writeFile(path.join(claudeProjDir, `${cid}.jsonl`), lines.join('\n'), 'utf8')
+        db.prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)').run(
+          sid,
+          cid,
+          JSON.stringify({
+            provider: 'claude',
+            adoptedNativeId: cid,
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+
+      await writeSession('s-dev-r1-15', 'ffffffff-2501-4000-8000-000000000001', 15)
+      await writeSession('s-exp-35', 'ffffffff-2501-4000-8000-000000000002', 35)
+      await writeSession('s-dev-r2-15', 'ffffffff-2501-4000-8000-000000000003', 15)
+      await writeSession('s-dev-r1-28', 'ffffffff-2501-4000-8000-000000000004', 28)
+      await writeSession('s-dev-r2-10', 'ffffffff-2501-4000-8000-000000000005', 10)
+      db.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir,
+          claudeProjectsDir: path.join(tmpRoot, 'claude'),
+          codexSessionsDir: codexDir
+        }
+      })
+
+      const makeRelayNode = (id: string, name: string, chatId: string, round: number): RelayNode => ({
+        nodeId: id,
+        roleKind: 'bot',
+        botId: `bot-${name}`,
+        displayName: name,
+        visualState: 'completed',
+        round,
+        chatId,
+        chatAvailable: true,
+        handedOffAt: null,
+        handoffSummary: null,
+        links: []
+      })
+
+      // Real diagnosePipeline output #1: Healthy R1(15) + R2(15) Developer + 35 体验官 (ZERO hand-crafted detail mock!)
+      const healthyDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-E2E-HEALTHY',
+        taskKey: 'PROJ-25-E2E-HEALTHY',
+        title: '真实产物联调：健康多轮合并',
+        isCompleted: true,
+        updatedAt: 1_766_500_500_000,
+        workerPods: [],
+        relayChain: [
+          makeRelayNode('n1', 'Developer', 's-dev-r1-15', 1),
+          makeRelayNode('n2', '体验官', 's-exp-35', 1),
+          makeRelayNode('n3', 'Developer', 's-dev-r2-15', 2)
+        ]
+      })
+
+      // Real diagnosePipeline output #2: True single-session exceedance R1(28) + R2(10) Developer
+      const warnDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-E2E-WARN',
+        taskKey: 'PROJ-25-E2E-WARN',
+        title: '真实产物联调：单会话真超限',
+        isCompleted: true,
+        updatedAt: 1_766_500_500_000,
+        workerPods: [],
+        relayChain: [
+          makeRelayNode('w1', 'Developer', 's-dev-r1-28', 1),
+          makeRelayNode('w2', 'Developer', 's-dev-r2-10', 2)
+        ]
+      })
+
+      // Legacy historical snapshot without peakNodeCalls / callAlertTone / peakSessionCalls / tone
+      const legacyBadge = {
+        pipelineKey: 'task:PROJ-25-LEGACY',
+        tone: 'healthy' as const,
+        llmCalls: 36,
+        totalInputTokens: 120_000,
+        totalOutputTokens: 3_000,
+        peakContextTokens: 40_000,
+        over200kCalls: 0,
+        cacheHitRate: 88,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+      const legacyDetail = {
+        pipelineKey: 'task:PROJ-25-LEGACY',
+        taskKey: 'PROJ-25-LEGACY',
+        title: '极旧快照回退无误报验证',
+        badge: legacyBadge,
+        sources: ['Claude Code'],
+        cacheHitCount: 0,
+        totalSessionsCount: 3,
+        degradedNodes: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'Developer', llmCalls: 30 },
+          { nodeLabel: 'QA', llmCalls: 6 }
+        ],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        optimizationPrompt: '# Legacy'
+      }
+
+      const makeActive = (pKey: string, title: string, badge: ActivePipelineItem['tokenBadge']): ActivePipelineItem => ({
+        pipelineKey: pKey,
+        taskKey: pKey.replace('task:', ''),
+        title,
+        status: 'working',
+        currentBotId: 'bot-dev',
+        currentBotName: 'Developer',
+        currentChatId: 's-dev-r2-15',
+        itemNumber: 1,
+        relayChain: [],
+        workerPods: [],
+        waitingNote: null,
+        externalLinks: [],
+        updatedAt: 1_766_500_500_000,
+        tokenBadge: badge
+      })
+
+      const bridge = createFakeFrameBridge({
+        requests: {
+          'inbox.getState': () =>
+            makeSnapshot({
+              items: [],
+              activePipelines: [
+                makeActive('task:PROJ-25-E2E-HEALTHY', healthyDetail.title, healthyDetail.badge),
+                makeActive('task:PROJ-25-E2E-WARN', warnDetail.title, warnDetail.badge),
+                makeActive('task:PROJ-25-LEGACY', legacyDetail.title, legacyBadge)
+              ],
+              completedPipelines: []
+            }),
+          'inbox.getTokenDiagnosis': (rawInput) => {
+            const { pipelineKey } = rawInput as { pipelineKey: string }
+            if (pipelineKey === 'task:PROJ-25-E2E-HEALTHY') return healthyDetail
+            if (pipelineKey === 'task:PROJ-25-E2E-WARN') return warnDetail
+            return legacyDetail
+          }
+        }
+      })
+
+      let html = ''
+      const ctrl = createPanelController({
+        orcaApi: bridge.orcaApi,
+        now: () => 1_766_500_500_000,
+        onRender: (next) => {
+          html = next
+        }
+      })
+      await ctrl.init()
+      await flushMicrotasks()
+
+      const extractOpenDrawerHtml = (fullHtml: string): string => {
+        const start = fullHtml.indexOf('<section class="token-diag-drawer')
+        assert.ok(start >= 0, 'token diagnosis drawer must be rendered')
+        const end = fullHtml.indexOf('</section>', start)
+        return fullHtml.slice(start, end + '</section>'.length)
+      }
+
+      // Case 1: Healthy merged Developer (15+15=30) + 体验官 (35)
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-HEALTHY', 'task:PROJ-25-E2E-HEALTHY')
+      await flushMicrotasks()
+      const healthyDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.equal(healthyDetail.badge.alerts.includes('high_calls'), false)
+      assert.equal(healthyDrawerHtml.includes('tone-warning'), false, 'Healthy chain must have zero tone-warning box')
+      assert.equal(healthyDrawerHtml.includes('tone-danger'), false, 'Healthy chain must have zero tone-danger box')
+      assert.ok(healthyDrawerHtml.includes('整链共 65 次 · 单节点峰值 35 次（体验官）'))
+      assert.ok(
+        healthyDrawerHtml.includes('Developer (30 次 · 单会话峰值 15 次)'),
+        'Merged healthy Developer must show total calls + single-session peak without 🟠'
+      )
+      assert.equal(
+        healthyDrawerHtml.includes('Developer (30 次 🟠)'),
+        false,
+        'Healthy R1(15)+R2(15) Developer must NEVER be flagged 🟠'
+      )
+      assert.equal(healthyDrawerHtml.includes('🟠'), false, 'Healthy chain drawer must contain zero 🟠 warning icons')
+      assert.ok(
+        healthyDetail.optimizationPrompt.includes('单会话峰值 15 次'),
+        'Prompt must also clarify merged node single-session peak'
+      )
+
+      // S-02: Zero raw unescaped "<" inside any .metric-sub inner content
+      const metricSubs = Array.from(
+        healthyDrawerHtml.matchAll(/<div class="metric-sub">([\s\S]*?)<\/div>/g)
+      ).map((m) => m[1])
+      assert.ok(metricSubs.length === 5)
+      for (const subInner of metricSubs) {
+        assert.equal(
+          subInner.includes('<'),
+          false,
+          `S-02: .metric-sub innerHTML must never contain raw unescaped '<': ${subInner}`
+        )
+      }
+
+      // Case 2: True single-session exceedance R1(28) + R2(10) Developer
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-HEALTHY', 'task:PROJ-25-E2E-HEALTHY')
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-WARN', 'task:PROJ-25-E2E-WARN')
+      await flushMicrotasks()
+      const warnDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.ok(warnDetail.badge.alerts.includes('high_calls'))
+      assert.ok(warnDrawerHtml.includes('tone-warning'), 'True single-session exceedance (28 > 25) must render tone-warning')
+      assert.ok(
+        warnDrawerHtml.includes('Developer (38 次 · 单会话峰值 28 次 🟠)'),
+        'Exceeded merged Developer must show total 38, single-session peak 28, and 🟠'
+      )
+
+      // Case 3: Legacy snapshot lacking peakNodeCalls / peakSessionCalls / tone must stay healthy without false warning
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-WARN', 'task:PROJ-25-E2E-WARN')
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-LEGACY', 'task:PROJ-25-LEGACY')
+      await flushMicrotasks()
+      const legacyDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.equal(
+        legacyDrawerHtml.includes('tone-warning'),
+        false,
+        'Legacy historical snapshot without single-session peak evidence must NOT be tainted tone-warning'
+      )
+      assert.equal(legacyDrawerHtml.includes('🟠'), false, 'Legacy historical snapshot must NOT fabricate 🟠 on merged total')
+
+      ctrl.dispose()
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
   })
 })
