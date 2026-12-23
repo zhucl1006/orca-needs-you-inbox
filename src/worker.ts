@@ -327,9 +327,19 @@ export type ClipboardSpawnFn = typeof spawn
 export function buildUtf8ClipboardEnv(
   baseEnv: ClipboardEnv = process.env
 ): ClipboardEnv {
+  const next: ClipboardEnv = { ...baseEnv }
+  if (
+    next.LC_ALL === undefined ||
+    (typeof next.LC_ALL === 'string' && !/utf-?8/i.test(next.LC_ALL))
+  ) {
+    delete next.LC_ALL
+  }
   return {
-    ...baseEnv,
-    LANG: baseEnv.LANG?.includes('UTF-8') ? baseEnv.LANG : 'en_US.UTF-8',
+    ...next,
+    LANG:
+      typeof baseEnv.LANG === 'string' && /utf-?8/i.test(baseEnv.LANG)
+        ? baseEnv.LANG
+        : 'en_US.UTF-8',
     LC_CTYPE: 'UTF-8'
   }
 }

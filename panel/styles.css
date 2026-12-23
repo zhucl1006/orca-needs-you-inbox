@@ -1983,7 +1983,7 @@ html.light .agents-pipeline-context-bar {
   font-size: 10px;
   font-weight: 600;
   background: rgba(245, 158, 11, 0.14);
-  color: var(--ny-amber-fg);
+  color: var(--ny-amber);
   border: 1px solid rgba(245, 158, 11, 0.28);
 }
 
@@ -1994,7 +1994,7 @@ html.light .agents-pipeline-context-bar {
   line-height: 1.45;
   background: var(--ny-green-bg);
   border: 1px solid var(--ny-green-border);
-  color: var(--ny-green-fg);
+  color: var(--ny-green);
 }
 
 .agents-supplement-toggle {
@@ -2088,10 +2088,15 @@ html.light .agents-manual-copy-box {
   padding: 4px 7px;
   border-radius: 6px;
   border: 1px solid var(--ny-card-border);
-  background: var(--ny-card-bg);
+  background: var(--ny-input-bg);
   color: var(--ny-fg);
   font: inherit;
   font-size: 11px;
+}
+
+.agents-repo-select option {
+  background: var(--ny-popover-bg);
+  color: var(--ny-fg);
 }
 
 .agents-repo-empty {
@@ -2106,6 +2111,10 @@ html.light .agents-manual-copy-box {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.agents-rule-list[hidden] {
+  display: none;
 }
 
 .agents-rule-item {
@@ -2152,9 +2161,9 @@ html.light .agents-manual-copy-box {
 }
 
 .agents-rule-tag.tag-red {
-  background: var(--ny-red-bg);
-  border: 1px solid var(--ny-red-border);
-  color: var(--ny-red);
+  background: var(--ny-danger-bg);
+  border: 1px solid var(--ny-danger-border);
+  color: var(--ny-danger);
 }
 
 .agents-rule-tag.tag-amber {
@@ -2213,7 +2222,7 @@ html.light .agents-manual-copy-box {
   flex-direction: column;
   border-radius: 10px;
   border: 1px solid var(--ny-card-border);
-  background: var(--ny-card-bg);
+  background: var(--ny-popover-bg);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
@@ -2310,8 +2319,8 @@ html.light .agents-manual-copy-box {
 }
 
 .agents-dirty-banner.is-critical {
-  background: var(--ny-red-bg);
-  border: 1px solid var(--ny-red-border);
+  background: var(--ny-danger-bg);
+  border: 1px solid var(--ny-danger-border);
 }
 
 .agents-dirty-ack {

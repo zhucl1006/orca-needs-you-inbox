@@ -9124,10 +9124,33 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
   })
 
   test('REQ-28 AC-01 & AC-03: macOS pbcopy injects UTF-8 env, falls back on ENOENT, verifies non-empty pbpaste read-back, and getAgentsMdContext returns [] without pipelineKey', async () => {
-    // 1) buildUtf8ClipboardEnv upgrades C / missing LANG to en_US.UTF-8 + LC_CTYPE=UTF-8 while preserving existing UTF-8 LANG
-    const upgradedFromC = workerModule.buildUtf8ClipboardEnv({ PATH: '/usr/bin', LANG: 'C' })
+    // 1) buildUtf8ClipboardEnv strips non-UTF-8 LC_ALL (preventing POSIX LC_ALL > LC_CTYPE > LANG override), upgrades C / missing LANG to en_US.UTF-8 + LC_CTYPE=UTF-8, and preserves case-insensitive UTF-8 LANG / LC_ALL
+    const upgradedFromC = workerModule.buildUtf8ClipboardEnv({
+      PATH: '/usr/bin',
+      LANG: 'C',
+      LC_ALL: 'C'
+    })
+    assert.equal(upgradedFromC.LC_ALL, undefined)
+    assert.equal('LC_ALL' in upgradedFromC, false)
     assert.equal(upgradedFromC.LANG, 'en_US.UTF-8')
     assert.equal(upgradedFromC.LC_CTYPE, 'UTF-8')
+
+    const lowercaseUtf8WithPosixLcAll = workerModule.buildUtf8ClipboardEnv({
+      LANG: 'en_US.utf8',
+      LC_ALL: 'POSIX'
+    })
+    assert.equal(lowercaseUtf8WithPosixLcAll.LC_ALL, undefined)
+    assert.equal('LC_ALL' in lowercaseUtf8WithPosixLcAll, false)
+    assert.equal(lowercaseUtf8WithPosixLcAll.LANG, 'en_US.utf8')
+    assert.equal(lowercaseUtf8WithPosixLcAll.LC_CTYPE, 'UTF-8')
+
+    const preservedUtf8LcAll = workerModule.buildUtf8ClipboardEnv({
+      LC_ALL: 'zh_CN.UTF-8'
+    })
+    assert.equal(preservedUtf8LcAll.LC_ALL, 'zh_CN.UTF-8')
+    assert.equal(preservedUtf8LcAll.LANG, 'en_US.UTF-8')
+    assert.equal(preservedUtf8LcAll.LC_CTYPE, 'UTF-8')
+
     const preservedZh = workerModule.buildUtf8ClipboardEnv({ LANG: 'zh_CN.UTF-8' })
     assert.equal(preservedZh.LANG, 'zh_CN.UTF-8')
     assert.equal(preservedZh.LC_CTYPE, 'UTF-8')
@@ -9159,8 +9182,12 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
               queueMicrotask(() => errorListeners.forEach((cb) => cb(enoent)))
               return
             }
-            // Simulate real LaunchServices C-locale bug: drop non-ASCII when LC_CTYPE !== 'UTF-8'
-            if (options?.env?.LC_CTYPE !== 'UTF-8' || !options?.env?.LANG?.includes('UTF-8')) {
+            // Simulate real POSIX setlocale(3) precedence (LC_ALL > LC_CTYPE > LANG): drop non-ASCII when effective locale is not UTF-8
+            const effectiveCtype =
+              (options?.env?.LC_ALL && options.env.LC_ALL.length > 0
+                ? options.env.LC_ALL
+                : options?.env?.LC_CTYPE || options?.env?.LANG) ?? 'C'
+            if (!/utf-?8/i.test(effectiveCtype) || !/utf-?8/i.test(options?.env?.LANG ?? '')) {
               clipboardBuffer = written.replace(/[^\x00-\x7F]/g, '')
             } else {
               clipboardBuffer = written
@@ -9207,7 +9234,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
 
     const writer = workerModule.createSystemClipboardWriter({
       platform: 'darwin',
-      baseEnv: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      baseEnv: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
       spawnFn: fakeSpawn
     })
 
@@ -9215,6 +9242,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
     await writer(chineseRule)
     assert.equal(clipboardBuffer, chineseRule)
     assert.equal(spawnCalls[0].cmd, '/usr/bin/pbcopy')
+    assert.equal(spawnCalls[0].env?.LC_ALL, undefined)
     assert.equal(spawnCalls[0].env?.LANG, 'en_US.UTF-8')
     assert.equal(spawnCalls[0].env?.LC_CTYPE, 'UTF-8')
     assert.equal(spawnCalls[1].cmd, '/usr/bin/pbpaste')

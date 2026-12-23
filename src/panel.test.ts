@@ -3507,6 +3507,56 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     }
   })
 
+  test('REQ-28 AC-02, AC-03 & AC-04 CSS guardrails: all var(--ny-*) references are defined, .agents-rule-list[hidden] collapses cleanly, and modal/select surfaces never use transparent --ny-card-bg', async () => {
+    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const rawCss = await fs.readFile(cssPath, 'utf8')
+    const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '')
+
+    // 1) Every var(--ny-*) referenced in panel/styles.css must be defined in :root/theme blocks (except runtime --ny-telemetry-offset)
+    const definedVars = new Set(
+      [...css.matchAll(/(--ny-[a-z0-9-]+)\s*:/g)].map((m) => m[1])
+    )
+    definedVars.add('--ny-telemetry-offset')
+    const undefinedVars = [...css.matchAll(/var\(\s*(--ny-[a-z0-9-]+)/g)]
+      .map((m) => m[1])
+      .filter((name) => !definedVars.has(name))
+    assert.deepEqual(
+      undefinedVars,
+      [],
+      `panel/styles.css contains undefined --ny-* CSS variables: ${undefinedVars.join(', ')}`
+    )
+
+    // 2) .agents-rule-list[hidden] must explicitly enforce display: none so .agents-rule-list { display: flex } never breaks supplement collapsing
+    const hiddenRuleMatch = css.match(/\.agents-rule-list\[hidden\]\s*\{([^}]*)\}/)
+    assert.ok(hiddenRuleMatch, 'Expected .agents-rule-list[hidden] rule in panel/styles.css')
+    assert.match(hiddenRuleMatch[1], /display\s*:\s*none\b/)
+
+    // 3) .agents-modal-dialog and .agents-repo-select must use opaque/input surfaces rather than transparent --ny-card-bg
+    const modalDialogMatch = css.match(/\.agents-modal-dialog\s*\{([^}]*)\}/)
+    assert.ok(modalDialogMatch, 'Expected .agents-modal-dialog rule in panel/styles.css')
+    assert.equal(
+      modalDialogMatch[1].includes('--ny-card-bg'),
+      false,
+      '.agents-modal-dialog must not use transparent --ny-card-bg'
+    )
+    assert.ok(
+      modalDialogMatch[1].includes('var(--ny-popover-bg)'),
+      '.agents-modal-dialog must use opaque var(--ny-popover-bg)'
+    )
+
+    const repoSelectMatch = css.match(/\.agents-repo-select\s*\{([^}]*)\}/)
+    assert.ok(repoSelectMatch, 'Expected .agents-repo-select rule in panel/styles.css')
+    assert.equal(
+      repoSelectMatch[1].includes('--ny-card-bg'),
+      false,
+      '.agents-repo-select must not use transparent --ny-card-bg'
+    )
+    assert.ok(
+      repoSelectMatch[1].includes('var(--ny-input-bg)'),
+      '.agents-repo-select must use var(--ny-input-bg)'
+    )
+  })
+
   test('REQ-28 AC-01, AC-02 & AC-03: unified Modal replaces inline top panel, binds pipelineKey with dynamic 5-dim attribution & supplement layering, and falls back to execCommand(copy) then readonly manual textarea without false copied badge', async () => {
     const NOW = 1_700_000_200_000
     const baseSnap: InboxSnapshot = {

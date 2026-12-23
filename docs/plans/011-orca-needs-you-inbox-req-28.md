@@ -78,3 +78,14 @@
 | [x] | T02 | 已完成 | `src/worker.ts` 实现 `buildUtf8ClipboardEnv` + `createSystemClipboardWriter`（`/usr/bin/pbcopy` UTF-8 + `/usr/bin/pbpaste` 非空回读防假成功），`src/worker.test.ts` 66/66 全绿 |
 | [x] | T03 | 已完成 | `panel/controller.mjs` + `panel/app.mjs` + `panel/styles.css` 移除顶部 `isTopPanel`，升级统一居中 Modal（绑定 `pipelineKey`、分层勾选、健康链 0 病灶提示、紧凑抽屉入口条、`execCommand('copy')` 与只读文本框兜底），67/67 全绿 |
 | [x] | T04 | 已完成 | 递增 `orca-plugin.json` 至 `0.7.1`、更新 `AGENTS.md`（44 行 / 15 条护栏）与 `docs/harness/lessons.md`，实跑 `blast-radius` 代码实证（本机 `LANG=C` `pbcopy`/`pbpaste` 中文往返 + 5/5 跨数值动态规则指纹去重）并通过全部 5 项 Hard Gates |
+
+### QA Round 1 返修记录
+
+1. **Defect 1（`AC-01` P0 阻断：`LC_ALL=C` 压制 `LANG`/`LC_CTYPE` 导致 macOS `/usr/bin/pbcopy` 丢弃中文）**：
+   - **根因**：`src/worker.ts` 中 `buildUtf8ClipboardEnv` 展开 `...baseEnv` 时未清除非 UTF-8 的 `LC_ALL`（且 `LANG` 判断仅匹配大写 `'UTF-8'`）。按 POSIX `setlocale(3)` 优先级 `LC_ALL > LC_CTYPE > LANG`，当宿主环境携带 `LC_ALL=C` 或 `LC_ALL=POSIX` 时，`/usr/bin/pbcopy` 仍退化为 `C` locale 丢弃全部非 ASCII 中文并触发 `pbpaste` 空回读报错；首轮单测 `fakeSpawn` 未模拟 `LC_ALL` 最高优先级导致漏检。
+   - **修复方案**：在 `buildUtf8ClipboardEnv` 中对非 `/utf-?8/i`（或 `undefined`）的 `LC_ALL` 执行 `delete next.LC_ALL`（保留合法 UTF-8 `LC_ALL`），并将 `LANG` 检测升级为大小写与连字符兼容的 `/utf-?8/i`（不匹配时回退 `'en_US.UTF-8'`，固定 `LC_CTYPE: 'UTF-8'`），且全程浅拷贝不污染 `process.env`。
+   - **新增单测与实证**：在 `src/worker.test.ts` 补齐 `{ LANG: 'C', LC_ALL: 'C' }`、`{ LANG: 'en_US.utf8', LC_ALL: 'POSIX' }`、`{ LC_ALL: 'zh_CN.UTF-8' }` 断言，升级 `fakeSpawn` 还原 POSIX `LC_ALL > LC_CTYPE > LANG` 优先级，并在 macOS 实机验证 `LC_ALL=C` 环境下 `/usr/bin/pbcopy` + `/usr/bin/pbpaste` 中文规则完整往返 0 丢失。
+2. **Defect 2（`AC-02` / `AC-03` / `AC-04` P1 阻断：Modal 透明背景透字、`.agents-rule-list[hidden]` 折叠失效、5 处 `--ny-*` 变量未定义丢色）**：
+   - **根因**：① `.agents-modal-dialog` 与 `.agents-repo-select` 误用极低不透明度卡片底色 `var(--ny-card-bg)`，导致一级沉淀弹窗与二级 Diff 预览弹窗底层文字严重穿透重叠；② `.agents-rule-list { display: flex; }` 覆盖了浏览器 UA `[hidden]` 默认样式，使次级通用补充规则列表默认无法收起；③ 5 处手写变量名（`--ny-amber-fg`、`--ny-green-fg`、`--ny-red-bg`、`--ny-red-border`、`--ny-red`）与 `:root` 主题定义不一致导致证据标签、健康横幅与高危徽标静默丢色。
+   - **修复方案**：在 `panel/styles.css` 将 `.agents-modal-dialog` 背景改为不透明 `var(--ny-popover-bg)`、`.agents-repo-select` 背景改为 `var(--ny-input-bg)`（并显式声明 `.agents-repo-select option` 底色与前景色防跨平台下拉菜单反色），补齐 `.agents-rule-list[hidden] { display: none; }`，并将 5 处未定义变量统一修正为 `:root` 已定义的 `--ny-amber`、`--ny-green`、`--ny-danger-bg`、`--ny-danger-border`、`--ny-danger`。
+   - **新增单测与防复发立法**：在 `src/panel.test.ts` 新增样式表静态门禁单测（扫描全表 `var(--ny-*)` 零未定义引用、断言 `.agents-rule-list[hidden]` 声明 `display: none`、断言 `.agents-modal-dialog` 与 `.agents-repo-select` 禁用 `--ny-card-bg`）；原位浓缩增补 `AGENTS.md` 第 4 节第 13 条（保持总长 `44 <= 120` 行、护栏 `15/15` 条不越界），并将完整根因归档至 `docs/harness/lessons.md`。
