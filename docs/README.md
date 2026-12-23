@@ -11,11 +11,12 @@
   - [003 — v0.4.0 分区独立折叠、顶栏秒级调频、状态胶囊直达导航与社区视觉资产焕新](./plans/003-orca-needs-you-inbox-req-14.md)
   - [004 — v0.5.0 跨 Bot 多级单据合流、节点级 Item/Worker 挂载、胶囊四态微章与前线焦点锁定](./plans/004-orca-needs-you-inbox-req-15.md)
   - [005 — v0.6.0 任务链 Token 健康度诊断、5 要素通俗说明浮层与一键优化](./plans/005-token-diagnostics-v0-6-0.md)
+  - [006 — v0.6.1 Token 诊断突刺误判、单轮缓存判空与节点模型卡片聚合修复](./plans/006-orca-needs-you-inbox-bug-23.md)
 
 ## 模块职责速查
 | 模块路径 | 职责边界 |
 | --- | --- |
-| `orca-plugin.json` | 插件元数据（`v0.6.0`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
+| `orca-plugin.json` | 插件元数据（`v0.6.1`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
 | `src/protocol.ts` | Worker ↔ Panel 类型化请求/事件协议（含 Token 诊断懒加载、剪贴板复制、独立分析 Chat 拉起、`inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）、三区快照结构与存储键常量 |
 | `src/domain.ts` | 无副作用纯函数：规范化业务单 URL 提取、跨 Bot 冲突安全连通分量合流、节点级 Item 与 `dispatch` 子 Worker 1:1 去重挂载、前线焦点选举、防假 `R2` 拓扑归并、孤儿单收拢、提问前缀去重与 Pending-Ack 对账 |
 | `src/token-diagnostics.ts` | 三源（Antigravity / Claude Code / Codex）纯只读 Token 账单采集、自校验降级、`session_id` 去重与 Home Chat 时间窗切片、模型三级回退、`mtimeMs + size` 增量指纹缓存、懒加载归因与脱敏优化 Prompt 组装 |

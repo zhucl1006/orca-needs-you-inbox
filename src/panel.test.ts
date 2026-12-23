@@ -1959,4 +1959,172 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('BUG-23 AC-03: renders N/A for null/undefined cacheHitRate without coercion bugs and never labels 0% or null cacheHitRate as healthy continuous hits', async () => {
+    const singleTurnHealthy: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-23-NULL',
+      taskKey: 'PROJ-23-NULL',
+      title: '单轮冷启动无缓存数据',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-23-null',
+      itemNumber: 231,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 1_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-23-NULL',
+        tone: 'healthy',
+        llmCalls: 1,
+        totalInputTokens: 18_000,
+        totalOutputTokens: 500,
+        peakContextTokens: 18_000,
+        over200kCalls: 0,
+        cacheHitRate: undefined as unknown as null,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    const highCallsNullCacheWarning: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-23-WARN-NULL',
+      taskKey: 'PROJ-23-WARN-NULL',
+      title: '多轮估算无缓存高呼叫告警',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-23-warn',
+      itemNumber: 232,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 2_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-23-WARN-NULL',
+        tone: 'warning',
+        llmCalls: 24,
+        totalInputTokens: 90_000,
+        totalOutputTokens: 4_000,
+        peakContextTokens: 32_000,
+        over200kCalls: 0,
+        cacheHitRate: null,
+        spikeCount: 0,
+        isEstimated: true,
+        alerts: ['high_calls']
+      }
+    }
+
+    const zeroCacheMultiTurn: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-23-ZERO',
+      taskKey: 'PROJ-23-ZERO',
+      title: '多轮真实 0% 缓存命中',
+      status: 'working',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-23-zero',
+      itemNumber: 233,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 3_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-23-ZERO',
+        tone: 'warning',
+        llmCalls: 3,
+        totalInputTokens: 9_000,
+        totalOutputTokens: 600,
+        peakContextTokens: 3_500,
+        over200kCalls: 0,
+        cacheHitRate: 0,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: ['low_cache']
+      }
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            activePipelines: [singleTurnHealthy, highCallsNullCacheWarning, zeroCacheMultiTurn],
+            completedPipelines: []
+          }),
+        'inbox.getTokenDiagnosis': (rawInput) => {
+          const input = rawInput as { pipelineKey: string }
+          if (input.pipelineKey === 'task:PROJ-23-NULL') {
+            return {
+              pipelineKey: 'task:PROJ-23-NULL',
+              taskKey: 'PROJ-23-NULL',
+              title: '单轮冷启动无缓存数据',
+              badge: { ...singleTurnHealthy.tokenBadge!, cacheHitRate: null },
+              sources: ['Claude Code'],
+              cacheHitCount: 0,
+              totalSessionsCount: 1,
+              degradedNodes: [],
+              nodeCallsBreakdown: [{ nodeLabel: 'dev-bot', llmCalls: 1 }],
+              cacheBreakpoints: [],
+              spikes: [],
+              nodeModels: [],
+              optimizationPrompt: 'Prompt Cache 命中率: N/A'
+            }
+          }
+          return {
+            pipelineKey: 'task:PROJ-23-ZERO',
+            taskKey: 'PROJ-23-ZERO',
+            title: '多轮真实 0% 缓存命中',
+            badge: zeroCacheMultiTurn.tokenBadge!,
+            sources: ['Claude Code'],
+            cacheHitCount: 0,
+            totalSessionsCount: 1,
+            degradedNodes: [],
+            nodeCallsBreakdown: [{ nodeLabel: 'qa-bot', llmCalls: 3 }],
+            cacheBreakpoints: [],
+            spikes: [],
+            nodeModels: [],
+            optimizationPrompt: 'Prompt Cache 命中率: 0%'
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Micro-badge checks: no "undefined% 缓存", no "null% 缓存"
+    assert.equal(html.includes('undefined%'), false, 'undefined cacheHitRate must never render undefined%')
+    assert.equal(html.includes('null%'), false, 'null cacheHitRate must never render null%')
+    assert.ok(html.includes('🟢 1 呼 · 健康'))
+    assert.ok(html.includes('🟠 24 呼 · 1 项关注'))
+    assert.ok(html.includes('🟠 3 呼 · 0% 缓存'))
+
+    // Drawer 1: null cacheHitRate -> renders N/A and NEVER "缓存连续命中良好"
+    await ctrl.toggleTokenDrawer('active:task:PROJ-23-NULL', 'task:PROJ-23-NULL')
+    await flushMicrotasks()
+    assert.ok(html.includes('>N/A<'))
+    assert.equal(html.includes('缓存连续命中良好'), false, 'null cacheHitRate must not claim healthy cache hits')
+    await ctrl.toggleTokenDrawer('active:task:PROJ-23-NULL', 'task:PROJ-23-NULL')
+
+    // Drawer 2: 0% cacheHitRate with 0 breakpoints -> renders 0% and NEVER "缓存连续命中良好"
+    await ctrl.toggleTokenDrawer('active:task:PROJ-23-ZERO', 'task:PROJ-23-ZERO')
+    await flushMicrotasks()
+    assert.ok(html.includes('>0%<'))
+    assert.equal(html.includes('缓存连续命中良好'), false, '0% cacheHitRate must never claim 缓存连续命中良好')
+
+    ctrl.dispose()
+  })
 })
