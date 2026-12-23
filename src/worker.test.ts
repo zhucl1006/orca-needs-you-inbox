@@ -9034,18 +9034,52 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
         assert.equal(snap.items.length, 1)
         const pKey = snap.items[0].pipelineKey ?? `needs:${snap.items[0].uid}`
 
-        // 1. getAgentsMdContext infers beta-core for PROJ-27 and returns strict JSON
+        // 1. getAgentsMdContext infers beta-core for PROJ-27, omits static bestPracticeRules, and returns strict JSON
         const ctx = await worker.request('inbox.getAgentsMdContext', { pipelineKey: pKey })
         assert.equal(findStrictJsonViolation(structuredClone(ctx)), null)
         assert.equal(ctx.repos.length, 2)
         assert.equal(ctx.inferredRepoId, 'repo-beta-id')
-        assert.ok(ctx.bestPracticeRules.length >= 4)
+        assert.equal(
+          'bestPracticeRules' in (ctx as Record<string, unknown>),
+          false,
+          'Static bestPracticeRules field must be removed from GetAgentsMdContextResult'
+        )
         assert.equal(ctx.diagnosticRules.length, 0)
+
+        const dynamicFixtureRules = [
+          {
+            id: 'diag_context_spike',
+            title: '大文件 rg -n 符号定位与 <=120 行切片读取',
+            line: '- [防复发] 禁止对 >250 行源码或大 JSON 执行全量读取 → 必须先用 rg -n / jq 定位行号再按 <=120 行窗口精准切片读取（根因：dev-bot 触发 +42.0k 读取突刺）。',
+            reason: '消除单步读取突刺。',
+            source: 'diagnostic_alert' as const,
+            alertCode: 'context_spike' as const,
+            evidenceTag: 'dev-bot · +42.0k'
+          },
+          {
+            id: 'diag_over_200k',
+            title: '25 步 / 100k 水位拆棒熔断',
+            line: '- [防复发] 禁止单会话突破 25 步或 100k tokens 硬水位继续长跑 → 触达水位必须写交接卡收口拆棒并仅回传 <=15 行结论卡（根因：dev-bot 峰值 230.0k）。',
+            reason: '消除 >200k 高水位调用。',
+            source: 'diagnostic_alert' as const,
+            alertCode: 'over_200k' as const,
+            evidenceTag: 'dev-bot · 230.0k'
+          },
+          {
+            id: 'diag_high_calls',
+            title: '首轮只读探查与硬门禁 1-Call 聚合落盘',
+            line: '- [防复发] 禁止将只读探查与多项硬门禁拆成多轮串行调用 → 必须分别合并为 1-Call 聚合命令并将完整日志落盘，stdout 仅输出 <=15 行汇总表（根因：dev-bot 36 呼 > 25 呼基线）。',
+            reason: '压缩单会话往返呼叫轮次。',
+            source: 'diagnostic_alert' as const,
+            alertCode: 'high_calls' as const,
+            evidenceTag: 'dev-bot · 36 呼 > 25 呼'
+          }
+        ]
 
         // 2. copyAgentsMdRules supports both raw markdown rules and AI merge prompt
         const copyMdRes = await worker.request('inbox.copyAgentsMdRules', {
           repoId: 'repo-beta-id',
-          rules: [ctx.bestPracticeRules[0]],
+          rules: [dynamicFixtureRules[0]],
           format: 'markdown_rules'
         })
         assert.equal(findStrictJsonViolation(structuredClone(copyMdRes)), null)
@@ -9054,7 +9088,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
 
         const copyPromptRes = await worker.request('inbox.copyAgentsMdRules', {
           repoId: 'repo-beta-id',
-          rules: [ctx.bestPracticeRules[0]],
+          rules: [dynamicFixtureRules[0]],
           format: 'merge_prompt'
         })
         assert.equal(copyPromptRes.ok, true)
@@ -9065,7 +9099,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
         const realBetaRoot = await fs.realpath(repoBetaDir)
         const launchRes = await worker.request('inbox.launchAgentsMdChat', {
           repoId: 'repo-beta-id',
-          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[1]],
+          rules: [dynamicFixtureRules[0], dynamicFixtureRules[1]],
           pipelineKey: pKey
         })
         assert.equal(findStrictJsonViolation(structuredClone(launchRes)), null)
@@ -9084,7 +9118,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
         failWorktreeLaunchOnce = true
         const fallbackLaunchRes = await worker.request('inbox.launchAgentsMdChat', {
           repoId: 'repo-alpha-id',
-          rules: [ctx.bestPracticeRules[0]]
+          rules: [dynamicFixtureRules[0]]
         })
         assert.equal(fallbackLaunchRes.ok, true)
         assert.equal(fallbackLaunchRes.worktreeSelector, null)
@@ -9092,7 +9126,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
         // 4. previewAgentsMdWrite + applyAgentsMdWrite on beta-core
         const previewRes = await worker.request('inbox.previewAgentsMdWrite', {
           repoId: 'repo-beta-id',
-          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[2]]
+          rules: [dynamicFixtureRules[0], dynamicFixtureRules[2]]
         })
         assert.equal(findStrictJsonViolation(structuredClone(previewRes)), null)
         assert.equal(previewRes.canDirectWrite, true)
@@ -9102,7 +9136,7 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
 
         const applyRes = await worker.request('inbox.applyAgentsMdWrite', {
           repoId: 'repo-beta-id',
-          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[2]],
+          rules: [dynamicFixtureRules[0], dynamicFixtureRules[2]],
           expectedBaseSha256: previewRes.baseSha256,
           acknowledgeDirty: false
         })
@@ -9289,17 +9323,27 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
       const globalCtx = await worker.request('inbox.getAgentsMdContext', undefined)
       assert.equal(Object.values(globalCtx).some((v) => v === undefined), false)
       assert.deepEqual(globalCtx.diagnosticRules, [])
-      assert.ok(globalCtx.bestPracticeRules.length >= 4)
       assert.equal(
-        globalCtx.bestPracticeRules.some((r) => Object.values(r).some((v) => v === undefined)),
-        false
+        'bestPracticeRules' in (globalCtx as Record<string, unknown>),
+        false,
+        'Static bestPracticeRules must not exist on GetAgentsMdContextResult'
       )
 
       // Both copyAgentsMdRules and copyDiagnosticPrompt reject when pbpaste read-back is empty
       await assert.rejects(() =>
         worker.request('inbox.copyAgentsMdRules', {
           repoId: null,
-          rules: [globalCtx.bestPracticeRules[0]]
+          rules: [
+            {
+              id: 'diag_context_spike',
+              title: '大文件切片读取',
+              line: '- [防复发] 禁止全量通读大文件 → 必须先用 rg -n 定位再按 <=120 行窗口读取。',
+              reason: '消除突刺',
+              source: 'diagnostic_alert',
+              alertCode: 'context_spike',
+              evidenceTag: 'dev-bot · +40.0k'
+            }
+          ]
         })
       )
       await assert.rejects(() =>

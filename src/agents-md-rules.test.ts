@@ -3,11 +3,11 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 
+import * as agentsMdRulesModule from './agents-md-rules.ts'
 import {
   AGENTS_MD_MAX_GUARDRAILS,
   AGENTS_MD_MAX_LINES,
   applyAgentsMdWrite,
-  BEST_PRACTICE_GUARDRAIL_RULES,
   buildAgentsMdMergePrompt,
   computeGuardrailFingerprint,
   deriveDiagnosticGuardrailRules,
@@ -19,18 +19,64 @@ import {
 } from './agents-md-rules.ts'
 import { InboxRpcError, type AgentsMdGuardrailRule, type RegisteredRepoOption } from './protocol.ts'
 
-describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write engine', () => {
-  test('AC-01 & AC-04: maps diagnostic alerts to anti-pattern guardrails and exposes 4+ core best-practice rules', () => {
-    assert.ok(
-      BEST_PRACTICE_GUARDRAIL_RULES.length >= 4,
-      'Must expose at least 4 core Token best-practice guardrail rules'
+const SAMPLE_DYNAMIC_RULES: readonly AgentsMdGuardrailRule[] = deriveDiagnosticGuardrailRules({
+  badge: {
+    pipelineKey: 'task:PROJ-SAMPLE',
+    tone: 'danger',
+    llmCalls: 36,
+    totalInputTokens: 580_000,
+    totalOutputTokens: 16_000,
+    peakContextTokens: 236_000,
+    over200kCalls: 3,
+    cacheHitRate: 38,
+    spikeCount: 1,
+    isEstimated: false,
+    alerts: ['over_200k', 'context_spike', 'high_calls', 'low_cache'],
+    hotCacheBreakCount: 2
+  },
+  spikes: [
+    {
+      nodeLabel: 'dev-bot',
+      toolName: 'read_file',
+      argsSummary: 'src/huge.ts (1..1500)',
+      deltaTokens: 44_000,
+      stepTokens: 158_000,
+      timestampMs: 1_700_000_000_000
+    }
+  ],
+  cacheBreakpoints: [],
+  nodeModels: [],
+  nodeCallsBreakdown: [
+    {
+      nodeLabel: 'dev-bot',
+      llmCalls: 36,
+      peakSessionCalls: 36,
+      baselineLimit: 25,
+      tone: 'warning'
+    }
+  ],
+  nodeOver200kBreakdown: [
+    {
+      nodeLabel: 'dev-bot',
+      over200kCalls: 3,
+      peakContextTokens: 236_000,
+      isOver200k: true,
+      isEstimated: false
+    }
+  ]
+})
+
+describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & safe direct write engine', () => {
+  test('AC-01: removes static BEST_PRACTICE_GUARDRAIL_RULES preset export while mapping 5-dim diagnostic alerts to dynamic guardrails', () => {
+    assert.equal(
+      'BEST_PRACTICE_GUARDRAIL_RULES' in agentsMdRulesModule,
+      false,
+      'Static BEST_PRACTICE_GUARDRAIL_RULES preset export must be removed in v0.7.2'
     )
-    const bpCombined = BEST_PRACTICE_GUARDRAIL_RULES.map((r) => `${r.title} ${r.line}`).join('\n')
-    assert.match(bpCombined, /rg -n/)
-    assert.match(bpCombined, /<=120/)
-    assert.match(bpCombined, /flash/)
-    assert.match(bpCombined, /1-Call/)
-    assert.match(bpCombined, /25\s*步|100k/)
+    assert.ok(
+      SAMPLE_DYNAMIC_RULES.length >= 4,
+      'Dynamic attribution engine must synthesize rules across spike, high_calls, over_200k, and low_cache'
+    )
 
     const derived = deriveDiagnosticGuardrailRules({
       badge: {
@@ -119,7 +165,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
         { repoId: 'repo-alpha', displayName: 'alpha-repo', repoPath: repoDir }
       ]
       const cleanGit = async () => ({ code: 0, stdout: '', stderr: '' })
-      const selectedRules = BEST_PRACTICE_GUARDRAIL_RULES.slice(0, 2)
+      const selectedRules = SAMPLE_DYNAMIC_RULES.slice(0, 2)
 
       const preview1 = await previewAgentsMdWrite({
         repoId: 'repo-alpha',
@@ -156,7 +202,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
       assert.equal(diskContent1, preview1.proposedContent)
 
       // Second preview with 1 existing + 1 new rule must skip the existing one and insert into ## 4.
-      const nextRules = BEST_PRACTICE_GUARDRAIL_RULES.slice(1, 3)
+      const nextRules = SAMPLE_DYNAMIC_RULES.slice(1, 3)
       const preview2 = await previewAgentsMdWrite({
         repoId: 'repo-alpha',
         rules: nextRules,
@@ -210,7 +256,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
         { repoId: 'repo-beta', displayName: 'beta-repo', repoPath: repoDir }
       ]
       const cleanGit = async () => ({ code: 0, stdout: '', stderr: '' })
-      const rule: AgentsMdGuardrailRule = BEST_PRACTICE_GUARDRAIL_RULES[0]
+      const rule: AgentsMdGuardrailRule = SAMPLE_DYNAMIC_RULES[0]
 
       // Case 1: Custom AGENTS.md missing ## 4. section
       await fs.writeFile(
@@ -312,7 +358,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
         () =>
           previewAgentsMdWrite({
             repoId: 'repo-safe',
-            rules: [BEST_PRACTICE_GUARDRAIL_RULES[0]],
+            rules: [SAMPLE_DYNAMIC_RULES[0]],
             registeredRepos: repos,
             gitExec: async () => ({ code: 0, stdout: '', stderr: '' })
           }),
@@ -340,7 +386,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
 
       const dirtyPreview = await previewAgentsMdWrite({
         repoId: 'repo-safe',
-        rules: [BEST_PRACTICE_GUARDRAIL_RULES[0]],
+        rules: [SAMPLE_DYNAMIC_RULES[0]],
         registeredRepos: repos,
         gitExec: dirtyGit
       })
@@ -351,7 +397,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
         () =>
           applyAgentsMdWrite({
             repoId: 'repo-safe',
-            rules: [BEST_PRACTICE_GUARDRAIL_RULES[0]],
+            rules: [SAMPLE_DYNAMIC_RULES[0]],
             expectedBaseSha256: dirtyPreview.baseSha256,
             acknowledgeDirty: false,
             registeredRepos: repos,
@@ -363,7 +409,7 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
       // With acknowledgeDirty: true, atomic write succeeds cleanly
       const dirtyApplied = await applyAgentsMdWrite({
         repoId: 'repo-safe',
-        rules: [BEST_PRACTICE_GUARDRAIL_RULES[0]],
+        rules: [SAMPLE_DYNAMIC_RULES[0]],
         expectedBaseSha256: dirtyPreview.baseSha256,
         acknowledgeDirty: true,
         registeredRepos: repos,
@@ -386,9 +432,11 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
     assert.ok(agentsMdContent.includes('src/agents-md-rules.ts'))
     assert.ok(agentsMdContent.includes('previewAgentsMdWrite'))
 
+    const spikeRule = SAMPLE_DYNAMIC_RULES.find((r) => r.alertCode === 'context_spike')!
+    const callsRule = SAMPLE_DYNAMIC_RULES.find((r) => r.alertCode === 'high_calls')!
     const previewSelf = await previewAgentsMdWrite({
       repoId: 'self-repo',
-      rules: [BEST_PRACTICE_GUARDRAIL_RULES[0], BEST_PRACTICE_GUARDRAIL_RULES[2]],
+      rules: [spikeRule, callsRule],
       registeredRepos: [
         { repoId: 'self-repo', displayName: 'orca-needs-you-inbox', repoPath: repoRoot }
       ],

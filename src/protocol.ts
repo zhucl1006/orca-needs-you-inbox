@@ -208,7 +208,7 @@ export type PipelineTokenDiagnosisDetail = {
   diagnosticRules?: AgentsMdGuardrailRule[]
 }
 
-export type AgentsMdRuleSource = 'diagnostic_alert' | 'best_practice'
+export type AgentsMdRuleSource = 'diagnostic_alert'
 
 export type AgentsMdGuardrailRule = {
   id: string
@@ -234,7 +234,6 @@ export type GetAgentsMdContextResult = {
   repos: RegisteredRepoOption[]
   inferredRepoId: string | null
   diagnosticRules: AgentsMdGuardrailRule[]
-  bestPracticeRules: AgentsMdGuardrailRule[]
 }
 
 export type CopyAgentsMdRulesInput = {

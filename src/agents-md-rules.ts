@@ -22,45 +22,6 @@ export type GitExecFn = (
   args: readonly string[]
 ) => Promise<{ code: number; stdout: string; stderr: string }>
 
-export const BEST_PRACTICE_GUARDRAIL_RULES: readonly AgentsMdGuardrailRule[] = [
-  {
-    id: 'bp_slice_read',
-    title: '大文件 rg -n 符号定位与 <=120 行切片读取',
-    line: '- [防复发] 禁止对 >250 行源码、测试脚本或大 JSON/日志执行全量读取与连续 >150 行伪分页线性通读 → 必须先用 rg -n / jq 定位行号与字段，再按 <=120 行窗口精准切片读取（根因：单步大输出会瞬间撑爆上下文窗口）。',
-    reason: '消除单步 >=10k tokens 读取突刺，将单次文件读取控制在 <4k tokens。',
-    source: 'best_practice',
-    alertCode: null,
-    evidenceTag: null
-  },
-  {
-    id: 'bp_flash_subagent',
-    title: '跨段巨型文件委派轻量 flash 只读子代理调研',
-    line: '- [防复发] 禁止在主会话跨多段通读 >800 行巨型文件或执行全仓盲搜污染上下文 → 跨段调研与确定性检索必须委派轻量 flash 只读子代理并仅返回 <=30 行行号索引表（根因：读写隔离保护主会话缓存前缀与低水位）。',
-    reason: '保持主会话低上下文水位与热轮次 Prompt Cache 前缀稳定。',
-    source: 'best_practice',
-    alertCode: null,
-    evidenceTag: null
-  },
-  {
-    id: 'bp_one_call_gates',
-    title: '硬门禁与只读探查 1-Call 聚合落盘',
-    line: '- [防复发] 禁止将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整构建日志 → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘，stdout 仅输出 <=15 行汇总表（根因：压缩往返呼叫轮次并阻断噪音日志堆积）。',
-    reason: '将 4~6 次串行检查合并为 1 次调用，显著降低单会话呼叫轮次。',
-    source: 'best_practice',
-    alertCode: null,
-    evidenceTag: null
-  },
-  {
-    id: 'bp_relay_handoff',
-    title: '25 步 / 100k tokens 水位拆棒与 <=15 行薄回传',
-    line: '- [防复发] 禁止单会话突破 25 步或 100k tokens 硬水位继续长跑及向协调会话回灌长日志 → 触达水位或跨阶段边界必须写 <1.5k 交接卡收口拆棒，子任务最终仅回传 <=15 行结构化结论卡与证据路径（根因：阻断跨轮次 >200k 上下文滚雪球）。',
-    reason: '将 >200k 高耗调用压至 0 次，避免协调主会话上下文跨轮次膨胀。',
-    source: 'best_practice',
-    alertCode: null,
-    evidenceTag: null
-  }
-]
-
 function formatCompactTokensForRule(tokens: number): string {
   const safe = Number.isFinite(tokens) ? Math.max(0, tokens) : 0
   if (safe >= 1_000_000) {
@@ -453,7 +414,7 @@ export function normalizeInputRules(
       title: typeof r.title === 'string' && r.title.trim() ? r.title.trim() : `防复发护栏 #${i + 1}`,
       line: cleanLine,
       reason: typeof r.reason === 'string' ? r.reason.trim() : '',
-      source: r.source === 'diagnostic_alert' ? 'diagnostic_alert' : 'best_practice',
+      source: 'diagnostic_alert',
       alertCode:
         r.alertCode === 'over_200k' ||
         r.alertCode === 'high_calls' ||
@@ -486,7 +447,7 @@ export function buildAgentsMdMergePrompt(params: {
   const contextLine =
     params.pipelineTitle && params.pipelineTitle.trim()
       ? `- 来源诊断任务: ${params.pipelineTitle.trim()}`
-      : '- 来源: Token 健康度最佳实践约束注入'
+      : '- 来源: 执行链 Token 全景归因动态规则沉淀'
 
   return [
     `# 请将以下 Token 防复发护栏安全合入项目根级 AGENTS.md`,
