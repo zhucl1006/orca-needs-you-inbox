@@ -72,6 +72,7 @@ export type RelayNode = {
   visualState: RelayNodeVisualState
   round: number
   chatId: string | null
+  isHomeChat?: boolean
   chatAvailable: boolean
   handedOffAt: number | null
   handoffSummary: string | null
@@ -223,6 +224,7 @@ export type InboxItem = {
   botId: string
   botName: string
   chatId: string
+  isHomeChat?: boolean
   title: string
   context: string
   questions: InboxQuestion[]

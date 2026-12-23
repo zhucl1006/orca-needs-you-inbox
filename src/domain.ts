@@ -793,6 +793,7 @@ export function mapRawItemToInboxItem(
     botId: bot.id,
     botName: bot.name,
     chatId,
+    ...(rawItem.chat?.kind === 'home' ? { isHomeChat: true } : {}),
     title,
     context,
     questions,
@@ -2841,6 +2842,7 @@ export function buildRelayChain(params: {
 
     const hopChat =
       hop.chatId && params.chatLookup ? params.chatLookup.get(hop.chatId)?.chat : undefined
+    const isHomeNode = Boolean(hopChat?.home === true || hopItem?.chat?.kind === 'home')
 
     const rawItemTitle =
       typeof hopItem?.title === 'string' && hopItem.title.trim() ? hopItem.title.trim() : ''
@@ -2927,6 +2929,7 @@ export function buildRelayChain(params: {
       visualState,
       round: hop.round,
       chatId: hop.chatId,
+      ...(hop.chatId ? { isHomeChat: isHomeNode } : {}),
       chatAvailable,
       handedOffAt: hop.handedOffAt,
       handoffSummary: hop.handoffSummary,

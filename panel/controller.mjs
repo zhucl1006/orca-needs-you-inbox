@@ -126,6 +126,28 @@ const METRIC_EXPLAINERS = {
 }
 
 /**
+ * @param {PipelineTokenBadgeSummary | null | undefined} badge
+ * @returns {string}
+ */
+function buildTokenBadgeSignature(badge) {
+  if (!badge) {
+    return 'none'
+  }
+  return [
+    badge.tone,
+    badge.llmCalls,
+    badge.totalInputTokens,
+    badge.totalOutputTokens,
+    badge.peakContextTokens,
+    badge.over200kCalls,
+    badge.cacheHitRate ?? 'na',
+    badge.spikeCount,
+    badge.isEstimated ? '1' : '0',
+    (badge.alerts ?? []).join(',')
+  ].join('|')
+}
+
+/**
  * @param {number} n
  * @returns {string}
  */
@@ -772,13 +794,102 @@ export function createPanelController(options) {
   }
 
   /**
+   * @param {string} pipelineKey
+   * @returns {Promise<void>}
+   */
+  async function loadTokenDiagnosis(pipelineKey) {
+    if (!pipelineKey || tokenLoadingByPipelineKey[pipelineKey]) {
+      return
+    }
+    tokenLoadingByPipelineKey[pipelineKey] = true
+    delete tokenErrorByPipelineKey[pipelineKey]
+    notifyRender()
+
+    try {
+      const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', { pipelineKey })
+      if (disposed) return
+      tokenDetailByPipelineKey[pipelineKey] = detail
+      if (snapshot && detail?.badge) {
+        const freshSig = buildTokenBadgeSignature(detail.badge)
+        snapshot = {
+          ...snapshot,
+          items: snapshot.items.map((it) => {
+            const k = it.pipelineKey ?? it.tokenBadge?.pipelineKey ?? `needs:${it.uid}`
+            return k === pipelineKey && buildTokenBadgeSignature(it.tokenBadge) !== freshSig
+              ? { ...it, tokenBadge: detail.badge }
+              : it
+          }),
+          activePipelines: snapshot.activePipelines.map((p) =>
+            p.pipelineKey === pipelineKey && buildTokenBadgeSignature(p.tokenBadge) !== freshSig
+              ? { ...p, tokenBadge: detail.badge }
+              : p
+          ),
+          completedPipelines: (snapshot.completedPipelines ?? []).map((p) =>
+            p.pipelineKey === pipelineKey && buildTokenBadgeSignature(p.tokenBadge) !== freshSig
+              ? { ...p, tokenBadge: detail.badge }
+              : p
+          )
+        }
+      }
+    } catch (err) {
+      if (disposed) return
+      tokenErrorByPipelineKey[pipelineKey] = toPanelError(err).message
+    } finally {
+      delete tokenLoadingByPipelineKey[pipelineKey]
+      if (!disposed) {
+        notifyRender()
+      }
+    }
+  }
+
+  /**
    * @param {InboxSnapshot} next
    */
   function applySnapshot(next) {
+    /** @type {Map<string, PipelineTokenBadgeSummary | null>} */
+    const nextBadgesByKey = new Map()
+    for (const item of next.items ?? []) {
+      const pKey = item.pipelineKey ?? item.tokenBadge?.pipelineKey ?? `needs:${item.uid}`
+      nextBadgesByKey.set(pKey, item.tokenBadge ?? null)
+    }
+    for (const pipe of next.activePipelines ?? []) {
+      nextBadgesByKey.set(pipe.pipelineKey, pipe.tokenBadge ?? null)
+    }
+    for (const pipe of next.completedPipelines ?? []) {
+      nextBadgesByKey.set(pipe.pipelineKey, pipe.tokenBadge ?? null)
+    }
+
+    const openPipelineKeys = new Set(Object.values(openTokenDrawerByCardKey))
+    /** @type {string[]} */
+    const openKeysToReload = []
+
+    for (const pKey of Object.keys(tokenDetailByPipelineKey)) {
+      if (!nextBadgesByKey.has(pKey)) {
+        delete tokenDetailByPipelineKey[pKey]
+        delete tokenErrorByPipelineKey[pKey]
+        continue
+      }
+      const cachedDetail = tokenDetailByPipelineKey[pKey]
+      const nextBadge = nextBadgesByKey.get(pKey)
+      if (
+        buildTokenBadgeSignature(cachedDetail?.badge) !== buildTokenBadgeSignature(nextBadge)
+      ) {
+        delete tokenDetailByPipelineKey[pKey]
+        delete tokenErrorByPipelineKey[pKey]
+        if (openPipelineKeys.has(pKey) && !tokenLoadingByPipelineKey[pKey]) {
+          openKeysToReload.push(pKey)
+        }
+      }
+    }
+
     snapshot = next
     loadError = null
     ensureAvatarsForSnapshot(next)
     notifyRender()
+
+    for (const pKey of openKeysToReload) {
+      void loadTokenDiagnosis(pKey)
+    }
   }
 
   /**
@@ -2592,6 +2703,9 @@ export function createPanelController(options) {
       }
 
       openTokenDrawerByCardKey[cardKey] = pipelineKey
+      if (opts.forceReload) {
+        delete tokenDetailByPipelineKey[pipelineKey]
+      }
       if (tokenDetailByPipelineKey[pipelineKey] && !opts.forceReload) {
         notifyRender()
         return
@@ -2601,23 +2715,7 @@ export function createPanelController(options) {
         return
       }
 
-      tokenLoadingByPipelineKey[pipelineKey] = true
-      delete tokenErrorByPipelineKey[pipelineKey]
-      notifyRender()
-
-      try {
-        const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', { pipelineKey })
-        if (disposed) return
-        tokenDetailByPipelineKey[pipelineKey] = detail
-      } catch (err) {
-        if (disposed) return
-        tokenErrorByPipelineKey[pipelineKey] = toPanelError(err).message
-      } finally {
-        delete tokenLoadingByPipelineKey[pipelineKey]
-        if (!disposed) {
-          notifyRender()
-        }
-      }
+      await loadTokenDiagnosis(pipelineKey)
     },
 
     /**

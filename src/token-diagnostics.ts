@@ -20,12 +20,33 @@ import {
 
 export const DEFAULT_TOKEN_SOFT_BUDGET_MS = 1500
 const HOME_WINDOW_PRE_PAD_MS = 2000
+const HOME_WINDOW_POST_CLOSE_PAD_MS = 30_000
 const MAX_TOOL_ARGS_CHARS = 120
 const MAX_OPTIMIZATION_PROMPT_CHARS = 6000
 const SPIKE_THRESHOLD_TOKENS = 10_000
 const DANGER_SPIKE_THRESHOLD_TOKENS = 40_000
 const OVER_200K_THRESHOLD = 200_000
-const BILL_FINGERPRINT_SCHEMA = 'v2'
+const BILL_FINGERPRINT_SCHEMA = 'v3'
+
+export function buildTokenBadgeSignature(
+  badge: PipelineTokenBadgeSummary | null | undefined
+): string {
+  if (!badge) {
+    return 'none'
+  }
+  return [
+    badge.tone,
+    badge.llmCalls,
+    badge.totalInputTokens,
+    badge.totalOutputTokens,
+    badge.peakContextTokens,
+    badge.over200kCalls,
+    badge.cacheHitRate ?? 'na',
+    badge.spikeCount,
+    badge.isEstimated ? '1' : '0',
+    (badge.alerts ?? []).join(',')
+  ].join('|')
+}
 
 export type TokenDataSourcesConfig = {
   orcaDataDir?: string
@@ -651,8 +672,13 @@ export function parseCodexJsonlContent(content: string): {
   return { steps, logModel: latestModel, sessionMetaId }
 }
 
-function buildBillFingerprint(filePath: string, st: { mtimeMs: number; size: number }): string {
-  return `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
+function buildBillFingerprint(
+  filePath: string,
+  st: { mtimeMs: number; size: number },
+  walSt?: { mtimeMs: number; size: number } | null
+): string {
+  const base = `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
+  return walSt ? `${base}|wal:${walSt.mtimeMs}|${walSt.size}` : base
 }
 
 async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
@@ -661,6 +687,24 @@ async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
     return st.isFile() ? st : null
   } catch {
     return null
+  }
+}
+
+async function statBillFileWithFingerprint(
+  filePath: string
+): Promise<{ stat: fs.FileStats; fingerprint: string } | null> {
+  const st = await fileStatOrNull(filePath)
+  if (!st) {
+    return null
+  }
+  const lower = filePath.toLowerCase()
+  const walSt =
+    lower.endsWith('.db') || lower.endsWith('.sqlite')
+      ? await fileStatOrNull(`${filePath}-wal`)
+      : null
+  return {
+    stat: st,
+    fingerprint: buildBillFingerprint(filePath, st, walSt)
   }
 }
 
@@ -1219,10 +1263,21 @@ export function createTokenDiagnosticsEngine(deps: {
     collectPods(target.workerPods, 'worker')
 
     const chain = target.relayChain ?? []
+    type DbChatSiblingItem = {
+      uid: string
+      number: number | null
+      status: string | null
+      createdAt: number | null
+      updatedAt: number | null
+      closedAt: number | null
+    }
+    const chatSiblingsByChatId = new Map<string, DbChatSiblingItem[]>()
     const botRowsFromDb = new Map<
       string,
       {
         uid: string
+        number: number | null
+        status: string | null
         chatId: string | null
         createdAt: number | null
         updatedAt: number | null
@@ -1237,11 +1292,13 @@ export function createTokenDiagnosticsEngine(deps: {
         if (!itemCols.has('uid')) {
           return
         }
+        const statusSel = itemCols.has('status') ? ', status' : ''
+        const numberSel = itemCols.has('number') ? ', number' : ''
         const byBotNumStmt = db.prepare(
-          'SELECT uid, chat_id, title, created_at, updated_at, closed_at FROM items WHERE owner_bot_id = ? AND number = ?'
+          `SELECT uid${numberSel}, chat_id, title${statusSel}, created_at, updated_at, closed_at FROM items WHERE owner_bot_id = ? AND number = ?`
         )
         const byChatStmt = db.prepare(
-          'SELECT uid, title, created_at, updated_at, closed_at FROM items WHERE chat_id = ?'
+          `SELECT uid${numberSel}, title${statusSel}, created_at, updated_at, closed_at FROM items WHERE chat_id = ?`
         )
         const linksStmt = db.prepare(
           "SELECT ref FROM item_links WHERE item_uid = ? AND kind = 'dispatch'"
@@ -1252,16 +1309,28 @@ export function createTokenDiagnosticsEngine(deps: {
             continue
           }
           let uid: string | null = null
+          let itemNumber: number | null =
+            typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+              ? node.itemNumber
+              : null
+          let status: string | null = null
           let chatId = stripSessionPrefix(node.chatId)
+          let rawChatCol: string | null = typeof node.chatId === 'string' ? node.chatId : null
           let createdAt: number | null = null
           let updatedAt: number | null = null
           let closedAt: number | null = null
 
-          if (node.botId && typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)) {
-            const row = byBotNumStmt.get(node.botId, node.itemNumber)
+          if (node.botId && itemNumber !== null) {
+            const row = byBotNumStmt.get(node.botId, itemNumber)
             if (row) {
               uid = typeof row.uid === 'string' ? row.uid : null
-              chatId = chatId ?? stripSessionPrefix(row.chat_id as string | undefined)
+              if (typeof row.chat_id === 'string' && row.chat_id.trim()) {
+                rawChatCol = row.chat_id.trim()
+                chatId = chatId ?? stripSessionPrefix(row.chat_id)
+              }
+              if (typeof row.status === 'string' && row.status.trim()) {
+                status = row.status.trim().toLowerCase()
+              }
               createdAt = parseIsoOrEpochMs(row.created_at)
               updatedAt = parseIsoOrEpochMs(row.updated_at)
               closedAt = parseIsoOrEpochMs(row.closed_at)
@@ -1270,21 +1339,73 @@ export function createTokenDiagnosticsEngine(deps: {
 
           let isSharedHomeByDb = false
           if (chatId) {
-            const chatRows = byChatStmt.all(chatId)
+            const chatQueryKeys = Array.from(
+              new Set(
+                [chatId, `orca_session_id:${chatId}`, rawChatCol].filter(
+                  (x): x is string => typeof x === 'string' && x.length > 0
+                )
+              )
+            )
+            const seenRowUids = new Set<string>()
+            const chatRows: Array<Record<string, unknown>> = []
+            for (const qk of chatQueryKeys) {
+              for (const r of byChatStmt.all(qk) as Array<Record<string, unknown>>) {
+                const rUid = typeof r.uid === 'string' ? r.uid : ''
+                if (rUid && seenRowUids.has(rUid)) {
+                  continue
+                }
+                if (rUid) {
+                  seenRowUids.add(rUid)
+                }
+                chatRows.push(r)
+              }
+            }
+
             const distinctKeys = new Set<string>()
+            const siblings: DbChatSiblingItem[] = []
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
               const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
               distinctKeys.add(m ? m[1] : `uid:${String(cr.uid ?? '')}`)
-              if (!uid && typeof cr.uid === 'string') {
-                uid = cr.uid
-                createdAt = parseIsoOrEpochMs(cr.created_at)
-                updatedAt = parseIsoOrEpochMs(cr.updated_at)
-                closedAt = parseIsoOrEpochMs(cr.closed_at)
+              const crUid = typeof cr.uid === 'string' ? cr.uid : ''
+              const crNum =
+                typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
+              const crStatus =
+                typeof cr.status === 'string' && cr.status.trim()
+                  ? cr.status.trim().toLowerCase()
+                  : null
+              const crCreated = parseIsoOrEpochMs(cr.created_at)
+              const crUpdated = parseIsoOrEpochMs(cr.updated_at)
+              const crClosed = parseIsoOrEpochMs(cr.closed_at)
+              if (crCreated !== null) {
+                siblings.push({
+                  uid: crUid,
+                  number: crNum,
+                  status: crStatus,
+                  createdAt: crCreated,
+                  updatedAt: crUpdated,
+                  closedAt: crClosed
+                })
+              }
+              if (!uid && crUid && chatRows.length === 1) {
+                uid = crUid
+                itemNumber = itemNumber ?? crNum
+                status = status ?? crStatus
+                createdAt = crCreated
+                updatedAt = crUpdated
+                closedAt = crClosed
               }
             }
             if (distinctKeys.size > 1) {
               isSharedHomeByDb = true
+            }
+            if (siblings.length > 0 && !chatSiblingsByChatId.has(chatId)) {
+              siblings.sort((a, b) => {
+                const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0)
+                if (diff !== 0) return diff
+                return (a.number ?? 0) - (b.number ?? 0)
+              })
+              chatSiblingsByChatId.set(chatId, siblings)
             }
           }
 
@@ -1298,12 +1419,80 @@ export function createTokenDiagnosticsEngine(deps: {
 
           botRowsFromDb.set(node.nodeId, {
             uid: uid ?? '',
+            number: itemNumber,
+            status,
             chatId,
             createdAt,
             updatedAt,
             closedAt,
             isSharedHomeByDb
           })
+        }
+      })
+    }
+
+    type SessionTurnSpan = {
+      startMs: number
+      endMs: number | null
+    }
+    const homeSessionIdsToQuery = new Set<string>()
+    for (const node of chain) {
+      if (node.roleKind !== 'bot') continue
+      const dbInfo = botRowsFromDb.get(node.nodeId)
+      const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
+      if (!chatId) continue
+      const isHome = Boolean(
+        node.isHomeChat || target.homeChatIds?.has(chatId) || dbInfo?.isSharedHomeByDb
+      )
+      if (isHome) {
+        homeSessionIdsToQuery.add(chatId)
+      }
+    }
+
+    const turnsBySessionId = new Map<string, SessionTurnSpan[]>()
+    if (homeSessionIdsToQuery.size > 0 && (await fileStatOrNull(sessDbPath))) {
+      withReadOnlySqlite(sessDbPath, (db) => {
+        const cols = getTableColumns(db, 'journal_items')
+        const jsonCol = cols.has('payload_json')
+          ? 'payload_json'
+          : cols.has('body_json')
+            ? 'body_json'
+            : null
+        if (!jsonCol) {
+          return
+        }
+        const hasCompletedAt = cols.has('turn_completed_at')
+        const sql = `SELECT ${jsonCol} AS jdoc${hasCompletedAt ? ', turn_completed_at' : ''} FROM journal_items WHERE (session_id = ? OR session_id = ?) AND kind = 'turn' ORDER BY ordinal ASC`
+        const stmt = db.prepare(sql)
+        for (const sid of homeSessionIdsToQuery) {
+          const rows = stmt.all(sid, `orca_session_id:${sid}`)
+          const spans: SessionTurnSpan[] = []
+          for (const r of rows) {
+            if (typeof r.jdoc !== 'string') continue
+            try {
+              const parsed = JSON.parse(r.jdoc) as Record<string, unknown>
+              const body =
+                parsed.body && typeof parsed.body === 'object'
+                  ? (parsed.body as Record<string, unknown>)
+                  : parsed
+              const startMs =
+                parseTimestampMs(body.startedAt) ?? parseTimestampMs(parsed.observedAt)
+              let endMs =
+                parseTimestampMs(body.completedAt) ?? parseTimestampMs(r.turn_completed_at)
+              if (startMs !== null) {
+                if (endMs !== null && endMs < startMs) {
+                  endMs = startMs
+                }
+                spans.push({ startMs, endMs })
+              }
+            } catch {
+              // ignore malformed turn json
+            }
+          }
+          if (spans.length > 0) {
+            spans.sort((a, b) => a.startMs - b.startMs)
+            turnsBySessionId.set(sid, spans)
+          }
         }
       })
     }
@@ -1320,39 +1509,187 @@ export function createTokenDiagnosticsEngine(deps: {
         continue
       }
       const isHome = Boolean(
-        target.homeChatIds?.has(chatId) || dbInfo?.isSharedHomeByDb
+        node.isHomeChat || target.homeChatIds?.has(chatId) || dbInfo?.isSharedHomeByDb
       )
       let window: TimeWindow | null = null
       if (isHome) {
-        const startRaw = dbInfo?.createdAt ?? node.handedOffAt
-        if (startRaw !== null && startRaw !== undefined) {
+        const startAnchorMs = dbInfo?.createdAt ?? node.handedOffAt
+        if (startAnchorMs !== null && startAnchorMs !== undefined) {
+          const turns = turnsBySessionId.get(chatId) ?? []
+          const siblings = chatSiblingsByChatId.get(chatId) ?? []
           const nextHopTime = i + 1 < chain.length ? chain[i + 1].handedOffAt : null
-          const isActiveNode =
-            node.visualState === 'working' ||
-            node.visualState === 'waiting_owner' ||
-            node.visualState === 'waiting'
-          const fixedEndRaw =
-            dbInfo?.closedAt ?? (!isActiveNode ? (nextHopTime ?? dbInfo?.updatedAt ?? null) : null)
-          const windowStartMs = startRaw - HOME_WINDOW_PRE_PAD_MS
-          if (fixedEndRaw !== null) {
-            const fixedEndMs = Math.max(startRaw, fixedEndRaw)
+          const upstreamOwnerHandoffMs =
+            i > 0 && chain[i - 1].roleKind === 'owner' ? chain[i - 1].handedOffAt : null
+
+          const resolveNaturalStartMs = (
+            anchorMs: number,
+            explicitEarlyMs: number | null
+          ): number => {
+            const coveringTurns = turns.filter(
+              (t) =>
+                t.startMs <= anchorMs + HOME_WINDOW_PRE_PAD_MS &&
+                (t.endMs === null || t.endMs >= anchorMs - HOME_WINDOW_PRE_PAD_MS)
+            )
+            if (coveringTurns.length > 0) {
+              const earliestTurnStart = Math.min(...coveringTurns.map((t) => t.startMs))
+              return Math.min(anchorMs, earliestTurnStart) - HOME_WINDOW_PRE_PAD_MS
+            }
+            const base =
+              explicitEarlyMs !== null && explicitEarlyMs < anchorMs ? explicitEarlyMs : anchorMs
+            return base - HOME_WINDOW_PRE_PAD_MS
+          }
+
+          const resolveClosedNaturalEndMs = (baseEndMs: number): number => {
+            const closingTurns = turns.filter(
+              (t) =>
+                t.startMs <= baseEndMs + HOME_WINDOW_PRE_PAD_MS &&
+                (t.endMs === null || t.endMs >= baseEndMs - HOME_WINDOW_PRE_PAD_MS)
+            )
+            let endMs = baseEndMs
+            if (closingTurns.length > 0) {
+              const lastTurn = closingTurns[closingTurns.length - 1]
+              endMs =
+                lastTurn.endMs !== null
+                  ? Math.max(baseEndMs, lastTurn.endMs + HOME_WINDOW_PRE_PAD_MS)
+                  : baseEndMs + HOME_WINDOW_POST_CLOSE_PAD_MS
+            }
+            const nextTurn = turns.find(
+              (t) =>
+                !closingTurns.includes(t) && t.startMs > baseEndMs + HOME_WINDOW_PRE_PAD_MS
+            )
+            if (nextTurn) {
+              endMs = Math.min(endMs, Math.max(baseEndMs, nextTurn.startMs - 1))
+            }
+            return endMs
+          }
+
+          let currSiblingIdx = -1
+          if (dbInfo?.uid) {
+            currSiblingIdx = siblings.findIndex((s) => s.uid === dbInfo.uid)
+          }
+          if (currSiblingIdx < 0 && dbInfo?.number !== null && dbInfo?.number !== undefined) {
+            currSiblingIdx = siblings.findIndex((s) => s.number === dbInfo.number)
+          }
+          const prevSibling =
+            currSiblingIdx > 0
+              ? siblings[currSiblingIdx - 1]
+              : [...siblings].reverse().find((s) => (s.createdAt ?? 0) < startAnchorMs) ?? null
+          const nextSibling =
+            currSiblingIdx >= 0 && currSiblingIdx + 1 < siblings.length
+              ? siblings[currSiblingIdx + 1]
+              : siblings.find((s) => (s.createdAt ?? 0) > startAnchorMs) ?? null
+
+          const earlyHandoffCandidates = [node.handedOffAt, upstreamOwnerHandoffMs].filter(
+            (x): x is number =>
+              typeof x === 'number' && Number.isFinite(x) && x > 0 && x < startAnchorMs
+          )
+          const earliestHandoffMs =
+            earlyHandoffCandidates.length > 0 ? Math.min(...earlyHandoffCandidates) : null
+
+          const currBaseEndMs = Math.max(
+            startAnchorMs,
+            dbInfo?.closedAt ?? 0,
+            dbInfo?.updatedAt ?? 0
+          )
+          const prevBaseEndMs =
+            prevSibling && prevSibling.createdAt !== null
+              ? Math.max(
+                  prevSibling.createdAt,
+                  prevSibling.closedAt ?? 0,
+                  prevSibling.updatedAt ?? 0
+                )
+              : null
+
+          const naturalStartMs = resolveNaturalStartMs(startAnchorMs, earliestHandoffMs)
+          let leftFenceMs = -Infinity
+          for (const t of turns) {
+            if (t.endMs !== null && t.endMs < startAnchorMs - HOME_WINDOW_PRE_PAD_MS) {
+              leftFenceMs = Math.max(leftFenceMs, t.endMs + 1)
+            }
+          }
+          if (prevSibling && prevSibling.createdAt !== null && prevBaseEndMs !== null) {
+            const prevClosedEnd = resolveClosedNaturalEndMs(prevBaseEndMs)
+            const clampedCurrStart = Math.max(naturalStartMs, prevBaseEndMs + 1)
+            const prevEffectiveEnd = Math.min(
+              prevClosedEnd,
+              Math.max(prevBaseEndMs, clampedCurrStart - 1)
+            )
+            leftFenceMs = Math.max(leftFenceMs, prevEffectiveEnd + 1)
+          }
+
+          const windowStartMs =
+            leftFenceMs <= startAnchorMs
+              ? Math.max(naturalStartMs, leftFenceMs)
+              : startAnchorMs
+
+          let isOpenItem: boolean
+          if (dbInfo && dbInfo.uid) {
+            const isClosedInDb =
+              dbInfo.closedAt !== null ||
+              dbInfo.status === 'done' ||
+              dbInfo.status === 'canceled'
+            isOpenItem = !isClosedInDb && !target.isCompleted
+          } else {
+            const isClosedOnNode =
+              node.itemStatus === 'done' ||
+              node.itemStatus === 'canceled' ||
+              target.isCompleted
+            const isActiveOnNode =
+              node.itemStatus === 'in_progress' ||
+              node.itemStatus === 'needs_you' ||
+              node.itemStatus === 'waiting' ||
+              node.visualState === 'working' ||
+              node.visualState === 'waiting_owner' ||
+              node.visualState === 'waiting'
+            isOpenItem = !isClosedOnNode && isActiveOnNode
+          }
+
+          const rightFenceMs =
+            nextSibling && nextSibling.createdAt !== null
+              ? Math.max(
+                  currBaseEndMs,
+                  resolveNaturalStartMs(nextSibling.createdAt, null) - 1
+                )
+              : null
+
+          const anchor =
+            dbInfo?.uid ||
+            (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+              ? `item:${node.itemNumber}`
+              : `${target.pipelineKey}:${node.nodeId}`)
+
+          if (isOpenItem && rightFenceMs === null) {
+            window = {
+              startMs: windowStartMs,
+              endMs: Math.max(
+                windowStartMs,
+                startAnchorMs,
+                dbInfo?.updatedAt ?? 0,
+                nowMs + HOME_WINDOW_PRE_PAD_MS
+              ),
+              isOpenEnded: true,
+              stableKey: `${windowStartMs}-open:${anchor}`
+            }
+          } else {
+            const rawFixedEnd =
+              dbInfo && (dbInfo.closedAt !== null || dbInfo.updatedAt !== null)
+                ? Math.max(startAnchorMs, dbInfo.closedAt ?? 0, dbInfo.updatedAt ?? 0)
+                : Math.max(
+                    startAnchorMs,
+                    nextHopTime ?? target.updatedAt ?? startAnchorMs
+                  )
+            const naturalEnd =
+              isOpenItem && rightFenceMs !== null
+                ? rightFenceMs
+                : resolveClosedNaturalEndMs(rawFixedEnd)
+            const cappedEnd =
+              rightFenceMs !== null ? Math.min(naturalEnd, rightFenceMs) : naturalEnd
+            const fixedEndMs = Math.max(windowStartMs, startAnchorMs, cappedEnd)
             window = {
               startMs: windowStartMs,
               endMs: fixedEndMs,
               isOpenEnded: false,
               stableKey: `${windowStartMs}-${fixedEndMs}`
-            }
-          } else {
-            const anchor =
-              dbInfo?.uid ||
-              (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
-                ? `item:${node.itemNumber}`
-                : `${target.pipelineKey}:${node.nodeId}`)
-            window = {
-              startMs: windowStartMs,
-              endMs: Math.max(startRaw, nowMs),
-              isOpenEnded: true,
-              stableKey: `${windowStartMs}-open:${anchor}`
             }
           }
         }
@@ -1641,10 +1978,10 @@ export function createTokenDiagnosticsEngine(deps: {
     if (provider === 'antigravity') {
       const dbPath = await findAgyConversationDb(nativeId, meta?.accountHome ?? null)
       if (dbPath) {
-        const st = await fileStatOrNull(dbPath)
-        if (st) {
+        const billInfo = await statBillFileWithFingerprint(dbPath)
+        if (billInfo) {
           metrics.billReads++
-          const fp = buildBillFingerprint(dbPath, st)
+          const fp = billInfo.fingerprint
           let selfCheckOk = true
           const steps: TokenStep[] = []
           const readOk = withReadOnlySqlite(dbPath, (db) => {
@@ -1749,8 +2086,8 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel: null
         }
       }
-      const st = await fileStatOrNull(jsonlPath)
-      if (!st) {
+      const billInfo = await statBillFileWithFingerprint(jsonlPath)
+      if (!billInfo) {
         return {
           quality: 'unavailable',
           billFilePath: null,
@@ -1767,7 +2104,7 @@ export function createTokenDiagnosticsEngine(deps: {
         return {
           quality: 'unavailable',
           billFilePath: jsonlPath,
-          fingerprint: buildBillFingerprint(jsonlPath, st),
+          fingerprint: billInfo.fingerprint,
           sourceHint: 'Claude JSONL 无有效 usage 事件',
           steps: [],
           logModel
@@ -1776,7 +2113,7 @@ export function createTokenDiagnosticsEngine(deps: {
       return {
         quality: 'exact',
         billFilePath: jsonlPath,
-        fingerprint: buildBillFingerprint(jsonlPath, st),
+        fingerprint: billInfo.fingerprint,
         sourceHint: null,
         steps,
         logModel
@@ -1806,8 +2143,8 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel: null
         }
       }
-      const st = await fileStatOrNull(jsonlPath)
-      if (!st) {
+      const billInfo = await statBillFileWithFingerprint(jsonlPath)
+      if (!billInfo) {
         return {
           quality: 'unavailable',
           billFilePath: null,
@@ -1824,7 +2161,7 @@ export function createTokenDiagnosticsEngine(deps: {
         return {
           quality: 'unavailable',
           billFilePath: jsonlPath,
-          fingerprint: buildBillFingerprint(jsonlPath, st),
+          fingerprint: billInfo.fingerprint,
           sourceHint: 'Codex JSONL 无 token_count 事件',
           steps: [],
           logModel
@@ -1833,7 +2170,7 @@ export function createTokenDiagnosticsEngine(deps: {
       return {
         quality: 'exact',
         billFilePath: jsonlPath,
-        fingerprint: buildBillFingerprint(jsonlPath, st),
+        fingerprint: billInfo.fingerprint,
         sourceHint: null,
         steps,
         logModel
@@ -1866,11 +2203,11 @@ export function createTokenDiagnosticsEngine(deps: {
     candidate: SessionCandidate,
     meta: SessionRecordMeta | null,
     cachedBillFilePath?: string
-  ): Promise<{ path: string; stat: fs.FileStats } | null> => {
+  ): Promise<{ path: string; stat: fs.FileStats; fingerprint: string } | null> => {
     if (cachedBillFilePath) {
-      const st = await fileStatOrNull(cachedBillFilePath)
-      if (st) {
-        return { path: cachedBillFilePath, stat: st }
+      const info = await statBillFileWithFingerprint(cachedBillFilePath)
+      if (info) {
+        return { path: cachedBillFilePath, stat: info.stat, fingerprint: info.fingerprint }
       }
     }
     if (!meta) {
@@ -1888,8 +2225,8 @@ export function createTokenDiagnosticsEngine(deps: {
     if (!p) {
       return null
     }
-    const st = await fileStatOrNull(p)
-    return st ? { path: p, stat: st } : null
+    const info = await statBillFileWithFingerprint(p)
+    return info ? { path: p, stat: info.stat, fingerprint: info.fingerprint } : null
   }
 
   const rememberActiveMemoryCache = (key: string, entry: TokenSummaryCacheEntry): void => {
@@ -1929,10 +2266,7 @@ export function createTokenDiagnosticsEngine(deps: {
           meta,
           existingCached.billFilePath
         )
-        if (
-          located &&
-          buildBillFingerprint(located.path, located.stat) === existingCached.fingerprint
-        ) {
+        if (located && located.fingerprint === existingCached.fingerprint) {
           metrics.cacheHits++
           const touched: TokenSummaryCacheEntry = {
             ...existingCached,
