@@ -205,6 +205,128 @@ export type PipelineTokenDiagnosisDetail = {
   spikes: TokenContextSpike[]
   nodeModels: TokenNodeModelSummary[]
   optimizationPrompt: string
+  diagnosticRules?: AgentsMdGuardrailRule[]
+}
+
+export type AgentsMdRuleSource = 'diagnostic_alert' | 'best_practice'
+
+export type AgentsMdGuardrailRule = {
+  id: string
+  title: string
+  line: string
+  reason: string
+  source: AgentsMdRuleSource
+  alertCode: TokenAlertCode | null
+}
+
+export type RegisteredRepoOption = {
+  repoId: string
+  displayName: string
+  repoPath: string
+}
+
+export type GetAgentsMdContextInput = {
+  pipelineKey?: string | null
+}
+
+export type GetAgentsMdContextResult = {
+  repos: RegisteredRepoOption[]
+  inferredRepoId: string | null
+  diagnosticRules: AgentsMdGuardrailRule[]
+  bestPracticeRules: AgentsMdGuardrailRule[]
+}
+
+export type CopyAgentsMdRulesInput = {
+  repoId: string | null
+  rules: AgentsMdGuardrailRule[]
+  format?: 'markdown_rules' | 'merge_prompt'
+}
+
+export type CopyAgentsMdRulesResult = {
+  ok: true
+  copiedText: string
+}
+
+export type LaunchAgentsMdChatInput = {
+  repoId: string
+  rules: AgentsMdGuardrailRule[]
+  pipelineKey?: string | null
+}
+
+export type LaunchAgentsMdChatResult = {
+  ok: true
+  agentId: string
+  repoPath: string
+  targetAgentsMdPath: string
+  worktreeSelector: string | null
+}
+
+export type AgentsMdWriteRulePreviewItem = {
+  id: string
+  title: string
+  line: string
+  status: 'to_add' | 'skipped_duplicate'
+  matchedExistingLine: string | null
+}
+
+export type AgentsMdGitDirtyStatus = {
+  isGitRepo: boolean
+  repoDirty: boolean
+  agentsMdDirty: boolean
+  dirtyFilesCount: number
+  agentsMdStatusCode: string | null
+  warningMessage: string | null
+}
+
+export type AgentsMdWriteBlockReason =
+  | 'missing_section_4'
+  | 'exceeds_max_guardrails'
+  | 'exceeds_max_lines'
+  | 'no_new_rules'
+
+export type PreviewAgentsMdWriteInput = {
+  repoId: string
+  rules: AgentsMdGuardrailRule[]
+}
+
+export type PreviewAgentsMdWriteResult = {
+  repoId: string
+  displayName: string
+  repoPath: string
+  targetAgentsMdPath: string
+  fileExists: boolean
+  mode: 'initialize_skeleton' | 'insert_section_4' | 'blocked' | 'noop_all_duplicates'
+  canDirectWrite: boolean
+  blockReason: AgentsMdWriteBlockReason | null
+  blockMessage: string | null
+  baseSha256: string | null
+  beforeLineCount: number
+  afterLineCount: number
+  maxLinesLimit: number
+  beforeGuardrailCount: number
+  afterGuardrailCount: number
+  maxGuardrailsLimit: number
+  dirtyStatus: AgentsMdGitDirtyStatus
+  items: AgentsMdWriteRulePreviewItem[]
+  diffPreview: string
+  proposedContent: string
+}
+
+export type ApplyAgentsMdWriteInput = {
+  repoId: string
+  rules: AgentsMdGuardrailRule[]
+  expectedBaseSha256: string | null
+  acknowledgeDirty: boolean
+}
+
+export type ApplyAgentsMdWriteResult = {
+  ok: true
+  targetAgentsMdPath: string
+  addedCount: number
+  skippedDuplicateCount: number
+  afterLineCount: number
+  afterGuardrailCount: number
+  mode: 'initialize_skeleton' | 'insert_section_4'
 }
 
 export type ActivePipelineStatus = 'working' | 'worker_running' | 'in_progress' | 'waiting'
@@ -416,6 +538,26 @@ declare module 'orca' {
     'inbox.launchOptimizationChat': {
       input: LaunchOptimizationChatInput
       output: LaunchOptimizationChatResult
+    }
+    'inbox.getAgentsMdContext': {
+      input: GetAgentsMdContextInput | undefined
+      output: GetAgentsMdContextResult
+    }
+    'inbox.copyAgentsMdRules': {
+      input: CopyAgentsMdRulesInput
+      output: CopyAgentsMdRulesResult
+    }
+    'inbox.launchAgentsMdChat': {
+      input: LaunchAgentsMdChatInput
+      output: LaunchAgentsMdChatResult
+    }
+    'inbox.previewAgentsMdWrite': {
+      input: PreviewAgentsMdWriteInput
+      output: PreviewAgentsMdWriteResult
+    }
+    'inbox.applyAgentsMdWrite': {
+      input: ApplyAgentsMdWriteInput
+      output: ApplyAgentsMdWriteResult
     }
   }
   interface PluginPanelEvents {

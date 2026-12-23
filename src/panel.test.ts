@@ -3141,4 +3141,358 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       workerModule.setWorkerTestDeps(undefined)
     }
   })
+
+  test('ORCA-27 AC-01..AC-04 & AC-06: Token drawer & top best-practice injector support rule copy, repo switch, launch chat, diff preview modal with dirty-git & limit gates, and preserve approval drafts E2E', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca27-panel-e2e-'))
+    try {
+      const repoAlphaDir = path.join(tmpRoot, 'alpha-web')
+      const repoBetaDir = path.join(tmpRoot, 'beta-api')
+      await fs.mkdir(repoAlphaDir, { recursive: true })
+      await fs.mkdir(repoBetaDir, { recursive: true })
+
+      await fs.writeFile(
+        path.join(repoBetaDir, 'AGENTS.md'),
+        '# AGENTS.md — beta-api\n\n## 1. Context Router\n- src/\n\n## 4. Anti-Patterns & Guardrails\n- [防复发] 既有安全护栏条目 1。\n',
+        'utf8'
+      )
+
+      const NOW = 1_700_600_000_000
+      const assertStrictJsonOverStructuredClone = <T>(name: string, payload: T): T => {
+        const cloned = structuredClone(payload)
+        const check = (v: unknown): boolean => {
+          if (v === null || typeof v === 'string' || typeof v === 'boolean') return true
+          if (typeof v === 'number') return Number.isFinite(v)
+          if (Array.isArray(v)) return v.every(check)
+          if (typeof v === 'object') {
+            if (Object.getPrototypeOf(v) !== Object.prototype) return false
+            return Object.keys(v as Record<string, unknown>).every((k) =>
+              check((v as Record<string, unknown>)[k])
+            )
+          }
+          return false
+        }
+        if (!check(cloned)) {
+          throw hostError('action_failed', `${name} answered with a non-JSON value`)
+        }
+        return cloned
+      }
+      const copiedPayloads: string[] = []
+      const launchedArgs: string[][] = []
+      let simulatedGitStdout = ' M AGENTS.md\n'
+
+      const e2eRunner: CliRunner = {
+        async exec(args) {
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return {
+              stdout: JSON.stringify({ ok: true, result: { bots: [{ id: 'dev', name: 'dev-bot' }] } }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'orchestration' && args[1] === 'inbox') {
+            return { stdout: JSON.stringify({ ok: true, result: { messages: [] } }), stderr: '' }
+          }
+          if (args[0] === 'worktree' && args[1] === 'ps') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  worktrees: [
+                    {
+                      workspaceKind: 'worktree',
+                      worktreeId: `repo-beta::${repoBetaDir}`,
+                      bot: 'dev',
+                      branch: 'feat/PROJ-270-token-rules',
+                      status: 'running',
+                      lastActivityAt: NOW,
+                      agents: [{ agentId: 'codex', state: 'working', updatedAt: NOW }]
+                    }
+                  ]
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  items: [
+                    {
+                      uid: 'uid-270',
+                      number: 270,
+                      status: 'needs_you',
+                      title: '[PROJ-270] 审批服务发布与 Token 治理',
+                      chat: { id: 'chat-270', kind: 'topic', title: 'PROJ-270' },
+                      links: [
+                        {
+                          kind: 'pr',
+                          ref: 'org/beta-api#270',
+                          pr: {
+                            number: 270,
+                            url: 'https://github.com/example-org/beta-api/pull/270',
+                            title: 'PR #270'
+                          }
+                        }
+                      ],
+                      question: {
+                        eventId: 'ev-270',
+                        text: '请选择发布策略',
+                        decisions: [
+                          {
+                            question: '发布窗口？',
+                            multi: false,
+                            replies: [
+                              { label: '立即灰度', detail: '10% 流量', recommended: true },
+                              { label: '延后窗口', detail: '次日凌晨', recommended: false }
+                            ]
+                          }
+                        ]
+                      },
+                      version: 1,
+                      updatedAt: NOW
+                    }
+                  ],
+                  nextCursor: null
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  item: { uid: 'uid-270', number: 270, status: 'needs_you', version: 1 },
+                  events: []
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'repo' && args[1] === 'list') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  repos: [
+                    { id: 'repo-alpha', displayName: 'alpha-web', path: repoAlphaDir },
+                    { id: 'repo-beta', displayName: 'beta-api', path: repoBetaDir }
+                  ]
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'agent' && args[1] === 'installed') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: { agents: [{ id: 'codex', default: true }] }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'agent' && args[1] === 'launch') {
+            launchedArgs.push([...args])
+            return {
+              stdout: JSON.stringify({ ok: true, result: { sessionId: 'chat-agents-270' } }),
+              stderr: ''
+            }
+          }
+          return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+        }
+      }
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: e2eRunner,
+        now: () => NOW,
+        clipboardWriter: async (text) => {
+          copiedPayloads.push(text)
+        },
+        gitExec: async () => ({ code: 0, stdout: simulatedGitStdout, stderr: '' })
+      })
+
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await worker.request('inbox.refresh')
+        const bridge = createFakeFrameBridge({
+          requests: {
+            'inbox.getState': async () =>
+              assertStrictJsonOverStructuredClone('inbox.getState', await worker.request('inbox.getState')),
+            'inbox.refresh': async () =>
+              assertStrictJsonOverStructuredClone('inbox.refresh', await worker.request('inbox.refresh')),
+            'inbox.getTokenDiagnosis': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.getTokenDiagnosis',
+                await worker.request('inbox.getTokenDiagnosis', input as { pipelineKey: string })
+              ),
+            'inbox.getAgentsMdContext': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.getAgentsMdContext',
+                await worker.request(
+                  'inbox.getAgentsMdContext',
+                  input as { pipelineKey?: string | null } | undefined
+                )
+              ),
+            'inbox.copyAgentsMdRules': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.copyAgentsMdRules',
+                await worker.request('inbox.copyAgentsMdRules', input as never)
+              ),
+            'inbox.launchAgentsMdChat': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.launchAgentsMdChat',
+                await worker.request('inbox.launchAgentsMdChat', input as never)
+              ),
+            'inbox.previewAgentsMdWrite': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.previewAgentsMdWrite',
+                await worker.request('inbox.previewAgentsMdWrite', input as never)
+              ),
+            'inbox.applyAgentsMdWrite': async (input) =>
+              assertStrictJsonOverStructuredClone(
+                'inbox.applyAgentsMdWrite',
+                await worker.request('inbox.applyAgentsMdWrite', input as never)
+              )
+          }
+        })
+
+        let html = ''
+        const ctrl = createPanelController({
+          orcaApi: bridge.orcaApi,
+          now: () => NOW,
+          onRender: (h) => {
+            html = h
+          }
+        }) as ReturnType<typeof createPanelController> & {
+          toggleBestPracticePanel: (forceOpen?: boolean) => Promise<void>
+          selectAgentsMdRepo: (scopeKey: string, repoId: string) => void
+          toggleAgentsMdRule: (scopeKey: string, ruleId: string, checked?: boolean) => void
+          copyAgentsMdRules: (
+            scopeKey: string,
+            opts?: { pipelineKey?: string | null; format?: 'markdown_rules' | 'merge_prompt' }
+          ) => Promise<void>
+          launchAgentsMdChat: (
+            scopeKey: string,
+            opts?: { pipelineKey?: string | null }
+          ) => Promise<void>
+          openAgentsMdWritePreview: (
+            scopeKey: string,
+            opts?: { pipelineKey?: string | null }
+          ) => Promise<void>
+          toggleAgentsMdDirtyAck: (checked?: boolean) => void
+          confirmAgentsMdWrite: () => Promise<void>
+          closeAgentsMdWritePreview: () => void
+        }
+
+        await ctrl.init()
+
+        // Set user draft & option selection first to verify 100% draft preservation across all AGENTS.md actions
+        ctrl.selectSingleOptionByIndex('uid-270', 0, 1)
+        ctrl.setDraft('uid-270', '保留我的审批备注草稿，切勿丢失')
+
+        const snap = ctrl.getState().snapshot!
+        const pKey = snap.items[0].pipelineKey ?? `needs:${snap.items[0].uid}`
+        const diagScope = `diag:${pKey}`
+
+        // 1. Open Token Drawer -> auto-loads AGENTS.md context & infers beta-api
+        await ctrl.toggleTokenDrawer('needs:uid-270', pKey)
+        assert.ok(html.includes('复制规则'))
+        assert.ok(html.includes('启动 Chat 写入 AGENTS.md'))
+        assert.ok(html.includes('一键写入 AGENTS.md'))
+        assert.ok(html.includes('beta-api'))
+
+        // AC-01: Copy rules shows visual feedback
+        await ctrl.copyAgentsMdRules(diagScope, { pipelineKey: pKey })
+        assert.ok(copiedPayloads.length >= 1)
+        assert.ok(copiedPayloads.at(-1)!.includes('[防复发]'))
+        assert.ok(html.includes('已复制'))
+
+        // AC-02: Launch Chat to merge into inferred beta-api AGENTS.md
+        await ctrl.launchAgentsMdChat(diagScope, { pipelineKey: pKey })
+        assert.equal(launchedArgs.length, 1)
+        const prompt1 = launchedArgs[0][launchedArgs[0].indexOf('--prompt') + 1]
+        assert.ok(prompt1.includes('beta-api'))
+        assert.ok(prompt1.includes('AGENTS.md'))
+        assert.ok(prompt1.includes('docs/harness/lessons.md'))
+
+        // AC-03: Open Diff Preview Modal on dirty beta-api AGENTS.md -> requires dirty acknowledgment before write
+        await ctrl.openAgentsMdWritePreview(diagScope, { pipelineKey: pKey })
+        assert.ok(html.includes('AGENTS.md 写入预览'))
+        assert.ok(html.includes('未提交'))
+        assert.ok(html.includes('+++ b/AGENTS.md'))
+
+        ctrl.toggleAgentsMdDirtyAck(true)
+        await ctrl.confirmAgentsMdWrite()
+        const betaDisk = await fs.readFile(path.join(repoBetaDir, 'AGENTS.md'), 'utf8')
+        assert.ok(betaDisk.includes('rg -n') || betaDisk.includes('1-Call'))
+        assert.ok(html.includes('已写入') || html.includes('成功'))
+
+        // AC-04: Top-level Best Practices injection panel -> switch target repo to alpha-web (missing AGENTS.md -> skeleton init)
+        assert.ok(html.includes('导入最佳实践'))
+        await ctrl.toggleBestPracticePanel(true)
+        assert.ok(html.includes('rg -n'))
+        assert.ok(html.includes('flash'))
+        assert.ok(html.includes('1-Call'))
+        assert.ok(html.includes('100k'))
+
+        ctrl.selectAgentsMdRepo('best-practice', 'repo-alpha')
+        ctrl.toggleAgentsMdRule('best-practice', 'bp_flash_subagent', false)
+        simulatedGitStdout = ''
+
+        await ctrl.openAgentsMdWritePreview('best-practice')
+        assert.ok(html.includes('## 1. Context Router'))
+        assert.ok(html.includes('## 4. Anti-Patterns &amp; Guardrails'))
+        await ctrl.confirmAgentsMdWrite()
+
+        const alphaDisk = await fs.readFile(path.join(repoAlphaDir, 'AGENTS.md'), 'utf8')
+        assert.ok(alphaDisk.includes('## 1. Context Router'))
+        assert.ok(alphaDisk.includes('rg -n'))
+        assert.equal(
+          alphaDisk.includes('flash 只读子代理'),
+          false,
+          'Unchecked rule bp_flash_subagent must not be written'
+        )
+
+        // AC-03 (>15 guardrails limit block in modal): when target already has 15 guardrails, preview blocks direct write and guides to Launch Chat
+        const full15 = Array.from(
+          { length: 15 },
+          (_, idx) => `- [防复发] 存量独立护栏规则 #${idx + 1}。`
+        ).join('\n')
+        await fs.writeFile(
+          path.join(repoAlphaDir, 'AGENTS.md'),
+          `# AGENTS.md — alpha-web\n\n## 4. Anti-Patterns & Guardrails\n${full15}\n`,
+          'utf8'
+        )
+        await ctrl.openAgentsMdWritePreview('best-practice')
+        assert.ok(html.includes('安全门禁阻断直写'))
+        assert.ok(html.includes('15'))
+        assert.ok(html.includes('docs/harness/lessons.md'))
+        // Attempting confirmAgentsMdWrite when blocked must be a safe no-op without modifying disk
+        await ctrl.confirmAgentsMdWrite()
+        const alphaUnchanged = await fs.readFile(path.join(repoAlphaDir, 'AGENTS.md'), 'utf8')
+        assert.equal(alphaUnchanged.includes('rg -n'), false)
+        // User clicks fallback "改走启动 Chat 写入" from modal
+        const launchCountBefore = launchedArgs.length
+        await ctrl.launchAgentsMdChat('best-practice')
+        assert.equal(launchedArgs.length, launchCountBefore + 1)
+        assert.equal(ctrl.getState().hasAgentsMdPreviewModal, false)
+
+        // Draft preservation assertion: selection & custom draft must remain 100% intact
+        assert.equal(ctrl.getState().draftsByUid['uid-270'], '保留我的审批备注草稿，切勿丢失')
+        assert.deepEqual(ctrl.getState().selectionsByUid['uid-270'], { 0: ['延后窗口'] })
+
+        ctrl.dispose()
+      } finally {
+        await worker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

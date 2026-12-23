@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeChatId, toEpochMs } from './domain.ts'
+import { deriveDiagnosticGuardrailRules, formatGuardrailRulesMarkdown } from './agents-md-rules.ts'
 import {
   MAX_TOKEN_CACHE_SESSIONS,
   type ModelTier,
@@ -3587,6 +3588,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
       return {
         ...detailWithoutPrompt,
+        diagnosticRules: deriveDiagnosticGuardrailRules(detailWithoutPrompt),
         optimizationPrompt: buildOptimizationPrompt(detailWithoutPrompt)
       }
     }
@@ -3773,7 +3775,11 @@ export function buildOptimizationPrompt(
     '## 请协助输出的优化方案（不修改运行中会话，给出可审阅的变更建议）',
     '1. 针对上述 Top 突刺工具与入参，给出具体的分页/行切片/grep 替代写法，并提炼 1~2 条防复发规则写入相关 SKILL.md 或 AGENTS.md；',
     '2. 针对高呼叫节点与缓存断层，给出并行工具批处理（Batching）或拆棒/子代理上下文隔离建议；',
-    '3. 评估是否存在“重型推理模型处理简单确定性搬运任务”，给出模型档位分层建议。'
+    '3. 评估是否存在“重型推理模型处理简单确定性搬运任务”，给出模型档位分层建议；',
+    '4. 在回复末尾单独附一段可一键复制进目标仓库根级 `AGENTS.md`（`## 4. Anti-Patterns & Guardrails`，保持整文件 `<=120` 行、护栏 `<=15` 条，超限归档 `docs/harness/lessons.md`）的防复发护栏草稿（可参考下方命中基线）：',
+    '```markdown',
+    formatGuardrailRulesMarkdown(deriveDiagnosticGuardrailRules(detail)),
+    '```'
   ]
 
   const prompt = lines.join('\n')

@@ -3,6 +3,17 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { Disposable, HostCallError, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import {
+  applyAgentsMdWrite as runApplyAgentsMdWrite,
+  BEST_PRACTICE_GUARDRAIL_RULES,
+  buildAgentsMdMergePrompt,
+  deriveDiagnosticGuardrailRules,
+  formatGuardrailRulesMarkdown,
+  normalizeInputRules,
+  previewAgentsMdWrite as runPreviewAgentsMdWrite,
+  resolveRegisteredRepoTarget,
+  type GitExecFn
+} from './agents-md-rules.ts'
 import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
@@ -53,21 +64,34 @@ import {
   STORAGE_KEY_TOKEN_CACHE,
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
+  type AgentsMdGuardrailRule,
+  type ApplyAgentsMdWriteInput,
+  type ApplyAgentsMdWriteResult,
   type CompletedPipelineItem,
+  type CopyAgentsMdRulesInput,
+  type CopyAgentsMdRulesResult,
   type CopyDiagnosticPromptInput,
   type CopyDiagnosticPromptResult,
   type FocusWorkerInput,
   type FocusWorkerResult,
+  type GetAgentsMdContextInput,
+  type GetAgentsMdContextResult,
   type GetBotAvatarsInput,
   type GetBotAvatarsResult,
   type GetTokenDiagnosisInput,
+  type InboxExternalLink,
   type InboxItem,
   type InboxSnapshot,
+  type LaunchAgentsMdChatInput,
+  type LaunchAgentsMdChatResult,
   type LaunchOptimizationChatInput,
   type LaunchOptimizationChatResult,
   type NotifiedKeysMap,
   type PipelineTokenBadgeSummary,
   type PipelineTokenDiagnosisDetail,
+  type PreviewAgentsMdWriteInput,
+  type PreviewAgentsMdWriteResult,
+  type RegisteredRepoOption,
   type RelayNode,
   type RepliedSnapshotsMap,
   type SetPollIntervalInput,
@@ -135,6 +159,7 @@ export type WorkerDeps = {
   codexSessionsDir?: string
   tokenSoftBudgetMs?: number
   clipboardWriter?: (text: string) => Promise<void>
+  gitExec?: GitExecFn
 }
 
 const activeTeardowns = new Set<() => void>()
@@ -2701,6 +2726,545 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
+  type InternalRegisteredRepo = RegisteredRepoOption & {
+    remoteSlugs: string[]
+  }
+
+  const listRegisteredLocalRepos = async (
+    signal?: AbortSignal
+  ): Promise<InternalRegisteredRepo[]> => {
+    try {
+      const env = await runOrcaJson<
+        | {
+            repos?: Array<Record<string, unknown>>
+          }
+        | Array<Record<string, unknown>>
+      >(cliRunner, ['repo', 'list', '--json'], {
+        timeoutMs: pollCliTimeoutMs,
+        signal
+      })
+      if (!env.ok || !env.result) {
+        return []
+      }
+      const rawList = Array.isArray(env.result)
+        ? env.result
+        : Array.isArray(env.result.repos)
+          ? env.result.repos
+          : []
+      const seenIds = new Set<string>()
+      const seenPaths = new Set<string>()
+      const out: InternalRegisteredRepo[] = []
+
+      for (const raw of rawList) {
+        if (!raw || typeof raw !== 'object') continue
+        const repoId = typeof raw.id === 'string' ? raw.id.trim() : ''
+        const rawPath = typeof raw.path === 'string' ? raw.path.trim() : ''
+        if (!repoId || !rawPath || !path.isAbsolute(rawPath) || seenIds.has(repoId)) {
+          continue
+        }
+        let realRepoPath: string
+        try {
+          realRepoPath = await fs.realpath(path.resolve(rawPath))
+          const st = await fs.stat(realRepoPath)
+          if (!st.isDirectory()) continue
+        } catch {
+          continue
+        }
+        if (seenPaths.has(realRepoPath)) {
+          continue
+        }
+        seenIds.add(repoId)
+        seenPaths.add(realRepoPath)
+
+        const rawName = typeof raw.displayName === 'string' ? raw.displayName.trim() : ''
+        const displayName = rawName || path.basename(realRepoPath) || repoId
+        const remoteSlugs: string[] = []
+        const remoteObj =
+          raw.gitRemoteIdentity && typeof raw.gitRemoteIdentity === 'object'
+            ? (raw.gitRemoteIdentity as Record<string, unknown>)
+            : null
+        if (remoteObj) {
+          const owner = typeof remoteObj.owner === 'string' ? remoteObj.owner.trim() : ''
+          const repoName = typeof remoteObj.repo === 'string' ? remoteObj.repo.trim() : ''
+          const slug = typeof remoteObj.slug === 'string' ? remoteObj.slug.trim() : ''
+          if (owner && repoName) {
+            remoteSlugs.push(`${owner}/${repoName}`.toLowerCase())
+          }
+          if (slug) {
+            remoteSlugs.push(slug.toLowerCase())
+          }
+        }
+        out.push({
+          repoId,
+          displayName,
+          repoPath: realRepoPath,
+          remoteSlugs
+        })
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  const collectExternalLinksForPipeline = (pipelineKey: string): InboxExternalLink[] => {
+    const links: InboxExternalLink[] = []
+    const item = currentSnapshot.items.find(
+      (it) => (it.pipelineKey ?? `needs:${it.uid}`) === pipelineKey
+    )
+    if (item) {
+      links.push(...(item.externalLinks ?? []))
+      for (const n of item.relayChain ?? []) {
+        links.push(...(n.links ?? []))
+      }
+    }
+    const active = currentSnapshot.activePipelines.find((p) => p.pipelineKey === pipelineKey)
+    if (active) {
+      links.push(...(active.externalLinks ?? []))
+      for (const n of active.relayChain ?? []) {
+        links.push(...(n.links ?? []))
+      }
+    }
+    const completed = (currentSnapshot.completedPipelines ?? []).find(
+      (p) => p.pipelineKey === pipelineKey
+    )
+    if (completed) {
+      links.push(...(completed.externalLinks ?? []))
+      for (const n of completed.relayChain ?? []) {
+        links.push(...(n.links ?? []))
+      }
+    }
+    return links
+  }
+
+  const inferTargetRepoIdForPipeline = async (
+    pipelineKey: string,
+    repos: readonly InternalRegisteredRepo[],
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    if (repos.length === 0) {
+      return null
+    }
+    const repoById = new Map(repos.map((r) => [r.repoId, r]))
+    const target = findTargetByPipelineKey(pipelineKey)
+    if (!target) {
+      return repos[0]?.repoId ?? null
+    }
+
+    const candidateWorktreeIds = new Set<string>()
+    const candidateDirs = new Set<string>()
+
+    for (const pod of target.workerPods) {
+      if (pod.worktreeId) {
+        candidateWorktreeIds.add(pod.worktreeId)
+      }
+    }
+    for (const node of target.relayChain) {
+      for (const pod of node.workerPods ?? []) {
+        if (pod.worktreeId) {
+          candidateWorktreeIds.add(pod.worktreeId)
+        }
+      }
+    }
+
+    // Tier 1: Direct `<repoId>::<path>` worktreeId prefix match
+    for (const wtId of candidateWorktreeIds) {
+      const sepIdx = wtId.indexOf('::')
+      if (sepIdx > 0) {
+        const prefixRepoId = wtId.slice(0, sepIdx).trim()
+        const rightPath = wtId.slice(sepIdx + 2).trim()
+        if (repoById.has(prefixRepoId)) {
+          return prefixRepoId
+        }
+        if (rightPath && path.isAbsolute(rightPath)) {
+          candidateDirs.add(rightPath)
+        }
+      }
+    }
+
+    for (const sel of target.worktreeSelectors ?? []) {
+      const raw = sel.startsWith('path:') ? sel.slice(5).trim() : sel.trim()
+      if (raw && path.isAbsolute(raw)) {
+        candidateDirs.add(raw)
+      }
+    }
+
+    try {
+      const launchCtx = await tokenEngine.resolveLaunchContext(target)
+      if (launchCtx.worktreeSelector?.startsWith('path:')) {
+        const dir = launchCtx.worktreeSelector.slice(5).trim()
+        if (dir && path.isAbsolute(dir)) {
+          candidateDirs.add(dir)
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Resolve realpaths for candidate directories
+    const resolvedDirs: string[] = []
+    for (const d of candidateDirs) {
+      try {
+        resolvedDirs.push(await fs.realpath(path.resolve(d)))
+      } catch {
+        resolvedDirs.push(path.resolve(d))
+      }
+    }
+
+    // Tier 2a: Direct directory or subdirectory match against registered repo roots
+    for (const dir of resolvedDirs) {
+      for (const repo of repos) {
+        if (dir === repo.repoPath || dir.startsWith(`${repo.repoPath}${path.sep}`)) {
+          return repo.repoId
+        }
+      }
+    }
+
+    // Tier 2b: Match via `orca worktree list --json` repoId mapping
+    if (candidateWorktreeIds.size > 0 || resolvedDirs.length > 0) {
+      try {
+        const wtEnv = await runOrcaJson<{ worktrees?: Array<Record<string, unknown>> }>(
+          cliRunner,
+          ['worktree', 'list', '--json'],
+          { timeoutMs: pollCliTimeoutMs, signal }
+        )
+        if (wtEnv.ok && Array.isArray(wtEnv.result?.worktrees)) {
+          for (const wt of wtEnv.result.worktrees) {
+            if (!wt || typeof wt !== 'object') continue
+            const wtId = typeof wt.id === 'string' ? wt.id.trim() : ''
+            const wtRepoId = typeof wt.repoId === 'string' ? wt.repoId.trim() : ''
+            const wtPath = typeof wt.path === 'string' ? wt.path.trim() : ''
+            if (!wtRepoId || !repoById.has(wtRepoId)) continue
+            if (wtId && candidateWorktreeIds.has(wtId)) {
+              return wtRepoId
+            }
+            if (wtPath) {
+              const normWtPath = path.resolve(wtPath)
+              if (resolvedDirs.some((d) => d === normWtPath || d === wtPath)) {
+                return wtRepoId
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Tier 2c: Orca managed child worktree parent folder `<workspaces>/<repo-name>/<branch-dir>`
+    for (const dir of resolvedDirs) {
+      const parentBase = path.basename(path.dirname(dir)).toLowerCase()
+      if (parentBase) {
+        const parentMatches = repos.filter(
+          (r) =>
+            r.displayName.toLowerCase() === parentBase ||
+            path.basename(r.repoPath).toLowerCase() === parentBase
+        )
+        if (parentMatches.length === 1) {
+          return parentMatches[0].repoId
+        }
+      }
+    }
+
+    // Tier 3: External PR / Issue URL repo slug match
+    const links = collectExternalLinksForPipeline(pipelineKey)
+    for (const link of links) {
+      const m = /^https?:\/\/[^/]+\/([^/]+)\/([^/#?]+)(?:\/|$)/i.exec(link.url)
+      if (!m) continue
+      const ownerRepo = `${m[1]}/${m[2].replace(/\.git$/i, '')}`.toLowerCase()
+      const repoOnly = m[2].replace(/\.git$/i, '').toLowerCase()
+      const exactRemote = repos.find((r) => r.remoteSlugs.includes(ownerRepo))
+      if (exactRemote) {
+        return exactRemote.repoId
+      }
+      const nameMatches = repos.filter(
+        (r) =>
+          r.displayName.toLowerCase() === repoOnly ||
+          path.basename(r.repoPath).toLowerCase() === repoOnly
+      )
+      if (nameMatches.length === 1) {
+        return nameMatches[0].repoId
+      }
+    }
+
+    return repos[0]?.repoId ?? null
+  }
+
+  const resolvePreferredAgentId = async (
+    primaryProvider: string | null,
+    signal?: AbortSignal
+  ): Promise<string> => {
+    let selectedAgentId = ''
+    try {
+      const installedEnv = await runOrcaJson<{
+        agents?: Array<{ id?: unknown; default?: unknown }>
+      }>(cliRunner, ['agent', 'installed', '--json'], { timeoutMs: pollCliTimeoutMs, signal })
+      if (installedEnv.ok && Array.isArray(installedEnv.result?.agents)) {
+        const validAgents = installedEnv.result.agents.filter(
+          (a): a is { id: string; default?: unknown } =>
+            Boolean(a && typeof a.id === 'string' && a.id.trim())
+        )
+        const defaultAgent = validAgents.find((a) => a.default === true)
+        if (defaultAgent) {
+          selectedAgentId = defaultAgent.id.trim()
+        } else if (primaryProvider) {
+          const matched = validAgents.find(
+            (a) => a.id.trim().toLowerCase() === primaryProvider.toLowerCase()
+          )
+          if (matched) {
+            selectedAgentId = matched.id.trim()
+          }
+        }
+        if (!selectedAgentId && validAgents[0]) {
+          selectedAgentId = validAgents[0].id.trim()
+        }
+      }
+    } catch {
+      // Fallback safely below
+    }
+    return selectedAgentId || primaryProvider || 'antigravity'
+  }
+
+  const launchIndependentChatWithPrompt = async (params: {
+    selectedAgentId: string
+    preferredWorktreeSelector: string | null
+    prompt: string
+    logLabel: string
+    signal: AbortSignal
+  }): Promise<{ worktreeSelector: string | null }> => {
+    const buildArgs = (worktreeSel: string | null): string[] => {
+      const a: string[] = ['agent', 'launch', '--agent', params.selectedAgentId]
+      if (worktreeSel) {
+        a.push('--worktree', worktreeSel)
+      }
+      a.push('--surface', 'chat', '--focus', '--prompt', params.prompt, '--json')
+      return a
+    }
+
+    let finalWorktreeSelector: string | null = params.preferredWorktreeSelector
+    let lastErrorMsg = ''
+
+    const tryOnce = async (worktreeSel: string | null): Promise<boolean> => {
+      try {
+        const launchEnv = await runOrcaJson<unknown>(cliRunner, buildArgs(worktreeSel), {
+          timeoutMs: SEND_CLI_TIMEOUT_MS,
+          signal: params.signal
+        })
+        if (launchEnv.ok) {
+          finalWorktreeSelector = worktreeSel
+          return true
+        }
+        lastErrorMsg = launchEnv.error.message || launchEnv.error.code || ''
+        return false
+      } catch (err) {
+        if (
+          disposed ||
+          lifecycleController.signal.aborted ||
+          params.signal.aborted ||
+          (err instanceof InboxRpcError && err.code === 'unavailable')
+        ) {
+          throw err
+        }
+        lastErrorMsg = err instanceof Error ? err.message : String(err)
+        return false
+      }
+    }
+
+    let launched = await tryOnce(params.preferredWorktreeSelector)
+    if (!launched && params.preferredWorktreeSelector) {
+      orca.log(
+        `needs-you-inbox: ${params.logLabel} with --worktree failed (${lastErrorMsg || 'unknown'}), retrying without --worktree`
+      )
+      launched = await tryOnce(null)
+    }
+
+    if (!launched) {
+      throw new InboxRpcError(
+        'action_failed',
+        lastErrorMsg || '启动独立 Chat 会话失败，请点击「复制规则」手动粘贴合入。'
+      )
+    }
+
+    return { worktreeSelector: finalWorktreeSelector }
+  }
+
+  const getAgentsMdContext = async (
+    input: GetAgentsMdContextInput | undefined,
+    signal?: AbortSignal
+  ): Promise<GetAgentsMdContextResult> => {
+    await initializeState()
+    const internalRepos = await listRegisteredLocalRepos(signal)
+    const repos: RegisteredRepoOption[] = internalRepos.map((r) => ({
+      repoId: r.repoId,
+      displayName: r.displayName,
+      repoPath: r.repoPath
+    }))
+
+    const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
+    let inferredRepoId: string | null = repos[0]?.repoId ?? null
+    let diagnosticRules: AgentsMdGuardrailRule[] = [...BEST_PRACTICE_GUARDRAIL_RULES.slice(0, 2)]
+
+    if (pKey) {
+      inferredRepoId = await inferTargetRepoIdForPipeline(pKey, internalRepos, signal)
+      const existingDetail = diagnosedDetailByKey.get(pKey)
+      if (existingDetail) {
+        diagnosticRules =
+          existingDetail.diagnosticRules && existingDetail.diagnosticRules.length > 0
+            ? [...existingDetail.diagnosticRules]
+            : deriveDiagnosticGuardrailRules(existingDetail)
+      } else {
+        const target = findTargetByPipelineKey(pKey)
+        if (target) {
+          try {
+            const freshDetail = await tokenEngine.diagnosePipeline(target)
+            diagnosedDetailByKey.set(pKey, freshDetail)
+            diagnosticRules =
+              freshDetail.diagnosticRules && freshDetail.diagnosticRules.length > 0
+                ? [...freshDetail.diagnosticRules]
+                : deriveDiagnosticGuardrailRules(freshDetail)
+          } catch {
+            // keep baseline rules on transient failure
+          }
+        }
+      }
+    }
+
+    return {
+      repos,
+      inferredRepoId,
+      diagnosticRules,
+      bestPracticeRules: [...BEST_PRACTICE_GUARDRAIL_RULES]
+    }
+  }
+
+  const copyAgentsMdRules = async (
+    input: CopyAgentsMdRulesInput,
+    signal?: AbortSignal
+  ): Promise<CopyAgentsMdRulesResult> => {
+    const normalizedRules = normalizeInputRules(input?.rules)
+    if (normalizedRules.length === 0) {
+      throw new InboxRpcError('invalid_params', '请至少勾选 1 条待复制的防复发护栏规则。')
+    }
+
+    const format = input?.format === 'merge_prompt' ? 'merge_prompt' : 'markdown_rules'
+    let repoDisplayName = '目标项目'
+    let targetAgentsMdPath = './AGENTS.md'
+
+    const rawRepoId = typeof input?.repoId === 'string' ? input.repoId.trim() : ''
+    if (rawRepoId) {
+      const internalRepos = await listRegisteredLocalRepos(signal)
+      const matched = internalRepos.find((r) => r.repoId === rawRepoId)
+      if (matched) {
+        repoDisplayName = matched.displayName
+        targetAgentsMdPath = path.join(matched.repoPath, 'AGENTS.md')
+      }
+    }
+
+    const copiedText =
+      format === 'merge_prompt'
+        ? buildAgentsMdMergePrompt({
+            repoDisplayName,
+            targetAgentsMdPath,
+            rules: normalizedRules
+          })
+        : formatGuardrailRulesMarkdown(normalizedRules)
+
+    await clipboardWriter(copiedText)
+    return {
+      ok: true,
+      copiedText
+    }
+  }
+
+  const launchAgentsMdChat = async (
+    input: LaunchAgentsMdChatInput,
+    signal: AbortSignal
+  ): Promise<LaunchAgentsMdChatResult> => {
+    const normalizedRules = normalizeInputRules(input?.rules)
+    if (normalizedRules.length === 0) {
+      throw new InboxRpcError('invalid_params', '请至少勾选 1 条待写入 AGENTS.md 的防复发护栏规则。')
+    }
+
+    await initializeState()
+    const internalRepos = await listRegisteredLocalRepos(signal)
+    const { repo, realRepoRoot, targetAgentsMdPath } = await resolveRegisteredRepoTarget({
+      repoId: typeof input?.repoId === 'string' ? input.repoId : '',
+      registeredRepos: internalRepos
+    })
+
+    const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
+    const target = pKey ? findTargetByPipelineKey(pKey) : null
+    let primaryProvider: string | null = null
+    if (target) {
+      try {
+        const ctx = await tokenEngine.resolveLaunchContext(target)
+        primaryProvider = ctx.primaryProvider
+      } catch {
+        // ignore
+      }
+    }
+
+    const selectedAgentId = await resolvePreferredAgentId(primaryProvider, signal)
+    const pipelineTitle = target
+      ? target.taskKey
+        ? `${target.taskKey} (${target.title})`
+        : target.title
+      : null
+    const prompt = buildAgentsMdMergePrompt({
+      repoDisplayName: repo.displayName,
+      targetAgentsMdPath,
+      rules: normalizedRules,
+      pipelineTitle
+    })
+
+    const { worktreeSelector } = await launchIndependentChatWithPrompt({
+      selectedAgentId,
+      preferredWorktreeSelector: `path:${realRepoRoot}`,
+      prompt,
+      logLabel: 'launchAgentsMdChat',
+      signal
+    })
+
+    return {
+      ok: true,
+      agentId: selectedAgentId,
+      repoPath: realRepoRoot,
+      targetAgentsMdPath,
+      worktreeSelector
+    }
+  }
+
+  const previewAgentsMdWrite = async (
+    input: PreviewAgentsMdWriteInput,
+    signal?: AbortSignal
+  ): Promise<PreviewAgentsMdWriteResult> => {
+    await initializeState()
+    const internalRepos = await listRegisteredLocalRepos(signal)
+    return runPreviewAgentsMdWrite({
+      repoId: typeof input?.repoId === 'string' ? input.repoId : '',
+      rules: input?.rules ?? [],
+      registeredRepos: internalRepos,
+      gitExec: deps.gitExec
+    })
+  }
+
+  const applyAgentsMdWrite = async (
+    input: ApplyAgentsMdWriteInput,
+    signal?: AbortSignal
+  ): Promise<ApplyAgentsMdWriteResult> => {
+    await initializeState()
+    const internalRepos = await listRegisteredLocalRepos(signal)
+    return runApplyAgentsMdWrite({
+      repoId: typeof input?.repoId === 'string' ? input.repoId : '',
+      rules: input?.rules ?? [],
+      expectedBaseSha256:
+        typeof input?.expectedBaseSha256 === 'string' ? input.expectedBaseSha256 : null,
+      acknowledgeDirty: input?.acknowledgeDirty === true,
+      registeredRepos: internalRepos,
+      gitExec: deps.gitExec
+    })
+  }
+
   disposables.push(
     orca.panels.handle('inbox.getTokenDiagnosis', async (input) => {
       return sanitizeJsonValue(await getTokenDiagnosis(input))
@@ -2716,6 +3280,36 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   disposables.push(
     orca.panels.handle('inbox.launchOptimizationChat', async (input, context) => {
       return sanitizeJsonValue(await launchOptimizationChat(input, context.signal))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.getAgentsMdContext', async (input, context) => {
+      return sanitizeJsonValue(await getAgentsMdContext(input, context.signal))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.copyAgentsMdRules', async (input, context) => {
+      return sanitizeJsonValue(await copyAgentsMdRules(input, context.signal))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.launchAgentsMdChat', async (input, context) => {
+      return sanitizeJsonValue(await launchAgentsMdChat(input, context.signal))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.previewAgentsMdWrite', async (input, context) => {
+      return sanitizeJsonValue(await previewAgentsMdWrite(input, context.signal))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.applyAgentsMdWrite', async (input, context) => {
+      return sanitizeJsonValue(await applyAgentsMdWrite(input, context.signal))
     })
   )
 

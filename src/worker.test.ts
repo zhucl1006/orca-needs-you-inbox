@@ -8875,3 +8875,251 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
     assert.equal(findStrictJsonViolation(cloneAsAdvancedIpc(afterTeardown)), null)
   })
 })
+
+describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () => {
+  test('AC-01..AC-04 & AC-06: getAgentsMdContext infers target repo, copyAgentsMdRules, launchAgentsMdChat, previewAgentsMdWrite & applyAgentsMdWrite work end-to-end with strict JSON payloads', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca27-worker-rpc-'))
+    try {
+      const repoAlphaDir = path.join(tmpRoot, 'alpha-app')
+      const repoBetaDir = path.join(tmpRoot, 'beta-core')
+      await fs.mkdir(repoAlphaDir, { recursive: true })
+      await fs.mkdir(repoBetaDir, { recursive: true })
+
+      await fs.writeFile(
+        path.join(repoBetaDir, 'AGENTS.md'),
+        '# AGENTS.md — beta-core\n\n## 1. Context Router\n- src/\n\n## 4. Anti-Patterns & Guardrails\n- [防复发] 既有安全基线规则。\n',
+        'utf8'
+      )
+
+      const findStrictJsonViolation = (val: unknown, currentPath = '$'): string | null => {
+        if (val === null || typeof val === 'string' || typeof val === 'boolean') return null
+        if (typeof val === 'number') {
+          return Number.isFinite(val) ? null : `${currentPath}: non-finite number`
+        }
+        if (Array.isArray(val)) {
+          for (let i = 0; i < val.length; i++) {
+            const hit = findStrictJsonViolation(val[i], `${currentPath}[${i}]`)
+            if (hit) return hit
+          }
+          return null
+        }
+        if (typeof val === 'object') {
+          if (Object.getPrototypeOf(val) !== Object.prototype) {
+            return `${currentPath}: non-plain object`
+          }
+          for (const key of Object.keys(val as Record<string, unknown>)) {
+            const hit = findStrictJsonViolation(
+              (val as Record<string, unknown>)[key],
+              `${currentPath}.${key}`
+            )
+            if (hit) return hit
+          }
+          return null
+        }
+        return `${currentPath}: non-JSON value (${typeof val})`
+      }
+
+      const copiedTexts: string[] = []
+      const launchedCalls: string[][] = []
+      let failWorktreeLaunchOnce = false
+
+      const { runner } = createFakeRunner(async (args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots: [{ id: 'bot-dev', name: 'dev-bot' }] })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({ messages: [] })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({
+            worktrees: [
+              {
+                workspaceKind: 'worktree',
+                worktreeId: `repo-beta-id::${repoBetaDir}`,
+                bot: 'bot-dev',
+                branch: 'feat/PROJ-27-rules',
+                status: 'running',
+                lastActivityAt: 1_700_000_005_000,
+                agents: [
+                  {
+                    agentId: 'codex',
+                    state: 'working',
+                    preview: 'Implementing PROJ-27',
+                    updatedAt: 1_700_000_005_000
+                  }
+                ]
+              }
+            ]
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return okJson({
+            items: [
+              makeRawItem({
+                uid: 'uid-proj-27',
+                number: 27,
+                title: '[PROJ-27] 优化 Token 诊断护栏',
+                links: [
+                  {
+                    kind: 'pr',
+                    ref: 'example-org/beta-core#27',
+                    pr: {
+                      number: 27,
+                      url: 'https://github.com/example-org/beta-core/pull/27',
+                      title: 'PR #27'
+                    }
+                  }
+                ]
+              })
+            ],
+            nextCursor: null
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+          return okJson({
+            item: makeRawItem({ uid: 'uid-proj-27', number: 27 }),
+            events: []
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return okJson({ chats: [] })
+        }
+        if (args[0] === 'repo' && args[1] === 'list') {
+          return okJson({
+            repos: [
+              { id: 'repo-alpha-id', displayName: 'alpha-app', path: repoAlphaDir },
+              { id: 'repo-beta-id', displayName: 'beta-core', path: repoBetaDir }
+            ]
+          })
+        }
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return okJson({
+            worktrees: [
+              {
+                id: `repo-beta-id::${repoBetaDir}`,
+                repoId: 'repo-beta-id',
+                path: repoBetaDir
+              }
+            ]
+          })
+        }
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          return okJson({
+            agents: [{ id: 'codex', default: true }]
+          })
+        }
+        if (args[0] === 'agent' && args[1] === 'launch') {
+          launchedCalls.push([...args])
+          if (failWorktreeLaunchOnce && args.includes('--worktree')) {
+            failWorktreeLaunchOnce = false
+            return errJson('worktree_not_found', 'Worktree selector rejected')
+          }
+          return okJson({ sessionId: 'launched-agents-md-chat' })
+        }
+        return okJson({})
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        now: () => 1_700_000_010_000,
+        clipboardWriter: async (text) => {
+          copiedTexts.push(text)
+        }
+      })
+
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        const snap = await worker.request('inbox.refresh')
+        assert.equal(snap.items.length, 1)
+        const pKey = snap.items[0].pipelineKey ?? `needs:${snap.items[0].uid}`
+
+        // 1. getAgentsMdContext infers beta-core for PROJ-27 and returns strict JSON
+        const ctx = await worker.request('inbox.getAgentsMdContext', { pipelineKey: pKey })
+        assert.equal(findStrictJsonViolation(structuredClone(ctx)), null)
+        assert.equal(ctx.repos.length, 2)
+        assert.equal(ctx.inferredRepoId, 'repo-beta-id')
+        assert.ok(ctx.bestPracticeRules.length >= 4)
+        assert.ok(ctx.diagnosticRules.length >= 1)
+
+        // 2. copyAgentsMdRules supports both raw markdown rules and AI merge prompt
+        const copyMdRes = await worker.request('inbox.copyAgentsMdRules', {
+          repoId: 'repo-beta-id',
+          rules: [ctx.bestPracticeRules[0]],
+          format: 'markdown_rules'
+        })
+        assert.equal(findStrictJsonViolation(structuredClone(copyMdRes)), null)
+        assert.equal(copyMdRes.ok, true)
+        assert.ok(copiedTexts.at(-1)?.includes('- [防复发]'))
+
+        const copyPromptRes = await worker.request('inbox.copyAgentsMdRules', {
+          repoId: 'repo-beta-id',
+          rules: [ctx.bestPracticeRules[0]],
+          format: 'merge_prompt'
+        })
+        assert.equal(copyPromptRes.ok, true)
+        assert.ok(copiedTexts.at(-1)?.includes('AGENTS.md'))
+        assert.ok(copiedTexts.at(-1)?.includes('docs/harness/lessons.md'))
+
+        // 3. launchAgentsMdChat launches independent chat with target AGENTS.md path & retries without --worktree on failure
+        const realBetaRoot = await fs.realpath(repoBetaDir)
+        const launchRes = await worker.request('inbox.launchAgentsMdChat', {
+          repoId: 'repo-beta-id',
+          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[1]],
+          pipelineKey: pKey
+        })
+        assert.equal(findStrictJsonViolation(structuredClone(launchRes)), null)
+        assert.equal(launchRes.ok, true)
+        assert.equal(launchRes.agentId, 'codex')
+        assert.equal(launchRes.worktreeSelector, `path:${realBetaRoot}`)
+        assert.equal(launchRes.targetAgentsMdPath, path.join(realBetaRoot, 'AGENTS.md'))
+        const promptArgIdx = launchedCalls[0].indexOf('--prompt')
+        assert.ok(promptArgIdx > 0)
+        const sentPrompt = launchedCalls[0][promptArgIdx + 1]
+        assert.ok(sentPrompt.includes(path.join(realBetaRoot, 'AGENTS.md')))
+        assert.ok(sentPrompt.includes('<=120'))
+        assert.ok(sentPrompt.includes('<=15'))
+
+        // Fallback when --worktree is rejected once
+        failWorktreeLaunchOnce = true
+        const fallbackLaunchRes = await worker.request('inbox.launchAgentsMdChat', {
+          repoId: 'repo-alpha-id',
+          rules: [ctx.bestPracticeRules[0]]
+        })
+        assert.equal(fallbackLaunchRes.ok, true)
+        assert.equal(fallbackLaunchRes.worktreeSelector, null)
+
+        // 4. previewAgentsMdWrite + applyAgentsMdWrite on beta-core
+        const previewRes = await worker.request('inbox.previewAgentsMdWrite', {
+          repoId: 'repo-beta-id',
+          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[2]]
+        })
+        assert.equal(findStrictJsonViolation(structuredClone(previewRes)), null)
+        assert.equal(previewRes.canDirectWrite, true)
+        assert.equal(previewRes.mode, 'insert_section_4')
+        assert.equal(previewRes.beforeGuardrailCount, 1)
+        assert.equal(previewRes.afterGuardrailCount, 3)
+
+        const applyRes = await worker.request('inbox.applyAgentsMdWrite', {
+          repoId: 'repo-beta-id',
+          rules: [ctx.bestPracticeRules[0], ctx.bestPracticeRules[2]],
+          expectedBaseSha256: previewRes.baseSha256,
+          acknowledgeDirty: false
+        })
+        assert.equal(findStrictJsonViolation(structuredClone(applyRes)), null)
+        assert.equal(applyRes.ok, true)
+        assert.equal(applyRes.addedCount, 2)
+
+        const updatedAgentsMd = await fs.readFile(path.join(repoBetaDir, 'AGENTS.md'), 'utf8')
+        assert.ok(updatedAgentsMd.includes('rg -n'))
+        assert.ok(updatedAgentsMd.includes('1-Call'))
+      } finally {
+        await worker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
+})
