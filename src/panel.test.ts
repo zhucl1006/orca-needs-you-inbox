@@ -2876,4 +2876,269 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       await fs.rm(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  test('ORCA-26 AC-02 & AC-03: panel retries transient non-JSON getState errors with bounded backoff, deduplicates concurrent tab-resume fetches, preserves existing snapshot & drafts on transient failures, and shows friendly Chinese message when cold-start retries exhaust', async () => {
+    // 1. Cold-start transient `answered with a non-JSON value` recovers automatically via bounded backoff
+    let coldAttempts = 0
+    const recoveredSnap = makeSnapshot({
+      items: [makeItem({ uid: 'item-orca-26', number: 26, title: '[PROJ-26] 页签切换恢复验证' })]
+    })
+    const recoveringBridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => {
+          coldAttempts++
+          if (coldAttempts <= 2) {
+            throw hostError('action_failed', 'inbox.getState answered with a non-JSON value')
+          }
+          return recoveredSnap
+        }
+      }
+    })
+    let html1 = ''
+    const ctrl1 = createPanelController({
+      orcaApi: recoveringBridge.orcaApi,
+      now: () => NOW,
+      retryDelaysMs: [5, 10, 15],
+      onRender: (next) => {
+        html1 = next
+      }
+    } as Parameters<typeof createPanelController>[0])
+
+    await ctrl1.init()
+    assert.equal(coldAttempts, 3, 'Should retry transient non-JSON getState and succeed on 3rd attempt')
+    assert.equal(html1.includes('收件箱加载失败'), false)
+    assert.equal(html1.includes('non-JSON value'), false)
+    assert.ok(html1.includes('页签切换恢复验证'))
+
+    // 2. Existing snapshot + user draft must survive transient tab-switch resume & refresh failures without red fatal screen
+    ctrl1.selectSingleOptionByIndex('item-orca-26', 0, 1)
+    ctrl1.setDraft('item-orca-26', '切换页签后依然保留的审批草稿')
+
+    let resumeMode: 'fail_non_json' | 'fail_unavailable' | 'slow_fail' = 'fail_non_json'
+    let resumeGetStateCalls = 0
+    const slowHolder: { reject: ((err: unknown) => void) | null } = { reject: null }
+
+    recoveringBridge.orcaApi.plugin.request = async (name: string, input?: unknown) => {
+      recoveringBridge.requestCalls.push({ name, input })
+      if (name === 'inbox.getBotAvatars') {
+        return { avatars: {} }
+      }
+      if (name === 'inbox.getState') {
+        resumeGetStateCalls++
+        if (resumeMode === 'slow_fail') {
+          return await new Promise((_resolve, reject) => {
+            slowHolder.reject = reject
+          })
+        }
+        if (resumeMode === 'fail_unavailable') {
+          throw hostError('unavailable', 'worker exited before responding')
+        }
+        throw hostError('action_failed', 'inbox.getState answered with a non-JSON value')
+      }
+      if (name === 'inbox.refresh') {
+        throw hostError('action_failed', 'inbox.refresh answered with a non-JSON value')
+      }
+      throw hostError('unknown_method', name)
+    }
+
+    const ctrlWithResume = ctrl1 as typeof ctrl1 & { resume?: () => Promise<void> }
+    assert.equal(typeof ctrlWithResume.resume, 'function', 'Controller must expose resume() for tab visibility recovery')
+
+    await ctrlWithResume.resume!()
+    assert.equal(html1.includes('收件箱加载失败'), false, 'Tab switch failure with existing snapshot must NOT show fatal load error')
+    assert.equal(html1.includes('non-JSON value'), false, 'Raw bridge non-JSON error string must never leak to UI')
+    assert.ok(html1.includes('页签切换恢复验证'), 'Existing inbox cards must remain rendered')
+    assert.equal(ctrl1.getState().draftsByUid['item-orca-26'], '切换页签后依然保留的审批草稿')
+    assert.deepEqual(ctrl1.getState().selectionsByUid['item-orca-26']?.[0], ['暂缓发布'])
+
+    // Transient worker restart (`unavailable`) on tab resume must ALSO keep existing snapshot instead of wiping screen with permission callout
+    resumeMode = 'fail_unavailable'
+    await ctrlWithResume.resume!()
+    assert.equal(html1.includes('权限未就绪或环境受限'), false)
+    assert.ok(html1.includes('页签切换恢复验证'))
+    assert.equal(ctrl1.getState().draftsByUid['item-orca-26'], '切换页签后依然保留的审批草稿')
+
+    // Manual refresh hitting non-JSON error also keeps snapshot & translates raw internal error string
+    await ctrl1.refresh()
+    assert.equal(html1.includes('收件箱加载失败'), false)
+    assert.equal(html1.includes('answered with a non-JSON value'), false)
+    assert.ok(html1.includes('页签切换恢复验证'))
+
+    // 3. Single-flight deduplication & stale failure drop when `inbox.updated` arrives mid-flight
+    resumeMode = 'slow_fail'
+    const beforeCalls = resumeGetStateCalls
+    const pA = ctrlWithResume.resume!()
+    const pB = ctrlWithResume.resume!()
+    const pC = ctrlWithResume.resume!()
+    assert.equal(resumeGetStateCalls - beforeCalls, 1, 'Concurrent tab-resume triggers must share a single in-flight getState')
+
+    // Deliver fresh snapshot via inbox.updated BEFORE the slow getState rejects
+    recoveringBridge.emit('inbox.updated', makeSnapshot({
+      items: [makeItem({ uid: 'item-orca-26', number: 26, title: '[PROJ-26] 广播已推进的最新标题' })]
+    }))
+    assert.ok(slowHolder.reject)
+    slowHolder.reject(hostError('action_failed', 'inbox.getState answered with a non-JSON value'))
+    await Promise.all([pA, pB, pC])
+
+    assert.ok(html1.includes('广播已推进的最新标题'))
+    assert.equal(ctrl1.getState().loadError, null)
+    ctrl1.dispose()
+
+    // 4. Exhausted cold-start retries without prior snapshot stops at bounded count & renders friendly Chinese retry message
+    let exhaustedCalls = 0
+    const alwaysBadBridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => {
+          exhaustedCalls++
+          throw hostError('action_failed', 'inbox.getState answered with a non-JSON value')
+        }
+      }
+    })
+    let html2 = ''
+    const ctrl2 = createPanelController({
+      orcaApi: alwaysBadBridge.orcaApi,
+      now: () => NOW,
+      retryDelaysMs: [5, 5, 5],
+      onRender: (next) => {
+        html2 = next
+      }
+    } as Parameters<typeof createPanelController>[0])
+
+    await ctrl2.init()
+    assert.equal(exhaustedCalls, 4, '1 initial attempt + 3 bounded retries = 4 total calls')
+    assert.ok(html2.includes('收件箱加载失败'))
+    assert.equal(html2.includes('answered with a non-JSON value'), false, 'Exhausted cold-start error must show friendly Chinese prompt instead of raw internal bridge string')
+    assert.ok(html2.includes('重试'))
+    ctrl2.dispose()
+
+    // 5. End-to-end Worker <-> Host strict z.json() advanced-IPC simulator <-> PanelController tab switch integration
+    const assertStrictJsonOverStructuredClone = (name: string, raw: unknown): unknown => {
+      const cloned = structuredClone(raw ?? null)
+      const check = (v: unknown): boolean => {
+        if (v === null || typeof v === 'string' || typeof v === 'boolean') return true
+        if (typeof v === 'number') return Number.isFinite(v)
+        if (Array.isArray(v)) return v.every(check)
+        if (typeof v === 'object') {
+          if (Object.getPrototypeOf(v) !== Object.prototype) return false
+          return Object.keys(v as Record<string, unknown>).every((k) =>
+            check((v as Record<string, unknown>)[k])
+          )
+        }
+        return false
+      }
+      if (!check(cloned)) {
+        throw hostError('action_failed', `${name} answered with a non-JSON value`)
+      }
+      return cloned
+    }
+
+    const e2eRunner: CliRunner = {
+      async exec(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return { stdout: JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-qa', name: 'qa-bot' }] } }), stderr: '' }
+        }
+        if (args[0] === 'orchestration' || args[0] === 'worktree' || (args[0] === 'bot' && args[1] === 'chats')) {
+          return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                items: [
+                  {
+                    uid: 'e2e-unrec-26',
+                    number: 260,
+                    title: '[PROJ-260] E2E 页签切换严格 JSON 校验',
+                    status: 'needs_you',
+                    chat: { id: '00000000-0000-4000-8000-000000000260', kind: 'chat', title: 'QA Gate' },
+                    question: {
+                      eventId: 'ev-260',
+                      decisions: [
+                        {
+                          question: '是否放行发布？',
+                          multi: false,
+                          replies: [{ label: '放行' }, { label: '驳回' }]
+                        }
+                      ]
+                    },
+                    version: 1,
+                    updatedAt: NOW
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                item: { uid: 'e2e-unrec-26', number: 260, status: 'needs_you', version: 1 },
+                events: [
+                  {
+                    id: 'ev-260',
+                    kind: 'ask',
+                    at: NOW,
+                    data: {
+                      ask: {
+                        context: '回归检查完成。',
+                        questions: [
+                          {
+                            prompt: '是否放行发布？',
+                            multi: false,
+                            options: [
+                              { label: '放行', detail: '合并并打标' },
+                              { label: '驳回', detail: '退回修复' }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: e2eRunner, now: () => NOW })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+      const e2eBridge = createFakeFrameBridge({
+        requests: {
+          'inbox.getState': async () =>
+            assertStrictJsonOverStructuredClone('inbox.getState', await worker.request('inbox.getState')),
+          'inbox.refresh': async () =>
+            assertStrictJsonOverStructuredClone('inbox.refresh', await worker.request('inbox.refresh'))
+        }
+      })
+      let e2eHtml = ''
+      const e2eCtrl = createPanelController({
+        orcaApi: e2eBridge.orcaApi,
+        now: () => NOW,
+        onRender: (h) => {
+          e2eHtml = h
+        }
+      })
+      await e2eCtrl.init()
+      await (e2eCtrl as typeof e2eCtrl & { resume: () => Promise<void> }).resume()
+      assert.equal(e2eHtml.includes('收件箱加载失败'), false)
+      assert.ok(e2eHtml.includes('E2E 页签切换严格 JSON 校验'))
+      assert.ok(e2eHtml.includes('合并并打标'))
+      e2eCtrl.dispose()
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
 })

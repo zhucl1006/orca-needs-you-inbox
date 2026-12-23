@@ -56,6 +56,7 @@ import {
 
 const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 const POLL_INTERVAL_OPTIONS = [5, 10, 15, 30, 60]
+const DEFAULT_GET_STATE_RETRY_DELAYS_MS = [80, 200, 450]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
 
 /**
@@ -346,6 +347,66 @@ function toPanelError(err) {
     return { code: 'action_failed', message: err.message }
   }
   return { code: 'action_failed', message: '操作失败，请稍后重试。' }
+}
+
+/**
+ * @param {unknown} candidate
+ * @returns {candidate is InboxSnapshot}
+ */
+function isValidSnapshotObject(candidate) {
+  return Boolean(
+    candidate &&
+      typeof candidate === 'object' &&
+      !Array.isArray(candidate) &&
+      Array.isArray(/** @type {Record<string, unknown>} */ (candidate).items)
+  )
+}
+
+/**
+ * @param {PanelError} err
+ * @returns {boolean}
+ */
+function isNonRetryableGetStateError(err) {
+  return (
+    err.code === 'capability_denied' ||
+    err.code === 'consent_required' ||
+    err.code === 'not_permitted' ||
+    err.code === 'unknown_method'
+  )
+}
+
+/**
+ * Translates raw internal host-bridge errors (such as `inbox.getState answered with a non-JSON value`)
+ * into friendly, actionable Chinese messages so raw bridge internals never leak to end users.
+ * @param {PanelError} err
+ * @param {'load' | 'refresh'} mode
+ * @returns {PanelError}
+ */
+function formatUserFacingSyncError(err, mode) {
+  const msg = String(err.message || '')
+  const isRawBridgeSerializationError =
+    /answered with a non-JSON value|answered with an invalid snapshot|contains an unsupported value|has more than .* objects|exceeds .* levels of nesting/i.test(
+      msg
+    )
+  if (isRawBridgeSerializationError) {
+    return {
+      code: err.code,
+      message:
+        mode === 'load'
+          ? '收件箱状态同步暂时异常，请点击「重试」重新加载。'
+          : '收件箱后台同步暂时未就绪，已保留当前列表与批复草稿，可稍后重试。'
+    }
+  }
+  if (
+    mode === 'refresh' &&
+    /worker exited before responding|worker disconnected|worker did not become ready/i.test(msg)
+  ) {
+    return {
+      code: err.code,
+      message: '后台服务正在唤醒重连，已保留当前列表与批复草稿，请稍后重试。'
+    }
+  }
+  return err
 }
 
 /**
@@ -654,6 +715,7 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
  *   onRender?: (html: string) => void
  *   onScrollToZone?: (zone: 'needs' | 'active' | 'completed', info: { empty: boolean }) => void
  *   now?: () => number
+ *   retryDelaysMs?: readonly number[]
  * }} options
  */
 export function createPanelController(options) {
@@ -661,6 +723,9 @@ export function createPanelController(options) {
   const now = options.now ?? (() => Date.now())
   const onRender = options.onRender ?? (() => {})
   const onScrollToZone = options.onScrollToZone ?? (() => {})
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs)
+    ? options.retryDelaysMs
+    : DEFAULT_GET_STATE_RETRY_DELAYS_MS
 
   /** @type {InboxSnapshot | null} */
   let snapshot = null
@@ -670,6 +735,9 @@ export function createPanelController(options) {
   /** @type {PanelNotice | null} */
   let actionNotice = null
   let isIntervalMenuOpen = false
+  let snapshotEpoch = 0
+  /** @type {Promise<void> | null} */
+  let inFlightStateSyncPromise = null
 
   const initialLocalZones = readLocalCollapsedZones()
   /** @type {{ active: boolean; completed: boolean }} */
@@ -880,6 +948,10 @@ export function createPanelController(options) {
    * @param {InboxSnapshot} next
    */
   function applySnapshot(next) {
+    if (!isValidSnapshotObject(next)) {
+      return
+    }
+    snapshotEpoch++
     /** @type {Map<string, PipelineTokenBadgeSummary | null>} */
     const nextBadgesByKey = new Map()
     for (const item of next.items ?? []) {
@@ -2310,8 +2382,28 @@ export function createPanelController(options) {
       `
     }
 
-    if (isPermissionOrUnavailable(loadError, snapshot?.pollError ?? null)) {
-      const detail = loadError?.message ?? snapshot?.pollError ?? ''
+    if (snapshot === null && isPermissionOrUnavailable(loadError, null)) {
+      const detail = loadError?.message ?? ''
+      return `
+        <div class="panel-container">
+          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
+          <div class="callout tone-danger">
+            <div class="callout-title">权限未就绪或环境受限</div>
+            <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
+            <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>重试</button>
+          </div>
+        </div>
+      `
+    }
+
+    if (
+      snapshot !== null &&
+      snapshot.items.length === 0 &&
+      (snapshot.activePipelines?.length ?? 0) === 0 &&
+      (snapshot.completedPipelines?.length ?? 0) === 0 &&
+      isPermissionOrUnavailable(null, snapshot.pollError)
+    ) {
+      const detail = snapshot.pollError ?? ''
       return `
         <div class="panel-container">
           ${renderTelemetryBar(0, 0, 0, currentSec, false)}
@@ -2478,12 +2570,96 @@ export function createPanelController(options) {
   }
 
   /**
+   * Single-flight `inbox.getState` sync with bounded short-backoff retry, stale-epoch drop,
+   * and graceful preservation of existing snapshot + drafts on transient failures.
+   * @param {{ background?: boolean }} [opts]
+   * @returns {Promise<void>}
+   */
+  function syncStateFromWorker(opts = {}) {
+    if (disposed) {
+      return Promise.resolve()
+    }
+    if (inFlightStateSyncPromise) {
+      return inFlightStateSyncPromise
+    }
+
+    const run = (async () => {
+      const startEpoch = snapshotEpoch
+      /** @type {PanelError | null} */
+      let lastErr = null
+      const maxAttempts = 1 + retryDelaysMs.length
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (disposed || snapshotEpoch !== startEpoch) {
+          return
+        }
+        if (attempt > 0) {
+          const delayMs = Math.max(0, Number(retryDelaysMs[attempt - 1]) || 0)
+          await new Promise((resolve) => setTimeout(resolve, delayMs))
+          if (disposed || snapshotEpoch !== startEpoch) {
+            return
+          }
+        }
+        try {
+          const next = await orcaApi.plugin.request('inbox.getState')
+          if (disposed || snapshotEpoch !== startEpoch) {
+            return
+          }
+          if (!isValidSnapshotObject(next)) {
+            throw new Error('inbox.getState answered with an invalid snapshot')
+          }
+          applySnapshot(next)
+          return
+        } catch (err) {
+          if (disposed || snapshotEpoch !== startEpoch) {
+            return
+          }
+          const parsed = toPanelError(err)
+          lastErr = parsed
+          if (isNonRetryableGetStateError(parsed)) {
+            break
+          }
+        }
+      }
+
+      if (disposed || snapshotEpoch !== startEpoch || !lastErr) {
+        return
+      }
+
+      if (snapshot !== null) {
+        // Keep existing rendered inbox cards & user drafts intact without wiping screen.
+        loadError = null
+        if (!opts.background) {
+          actionNotice = {
+            tone: 'warning',
+            message: formatUserFacingSyncError(lastErr, 'refresh').message
+          }
+        }
+        notifyRender()
+        return
+      }
+
+      loadError = formatUserFacingSyncError(lastErr, 'load')
+      notifyRender()
+    })()
+
+    const tracked = run.finally(() => {
+      if (inFlightStateSyncPromise === tracked) {
+        inFlightStateSyncPromise = null
+      }
+    })
+    inFlightStateSyncPromise = tracked
+    return tracked
+  }
+
+  /**
    * @param {{ silent?: boolean }} [opts]
    */
   async function refresh(opts = {}) {
     if (isRefreshing || disposed) {
       return
     }
+    const startEpoch = snapshotEpoch
     isRefreshing = true
     if (!opts.silent) {
       actionNotice = null
@@ -2493,16 +2669,23 @@ export function createPanelController(options) {
       const next = await orcaApi.plugin.request('inbox.refresh')
       if (disposed) return
       isRefreshing = false
+      if (!isValidSnapshotObject(next)) {
+        throw new Error('inbox.refresh answered with an invalid snapshot')
+      }
       applySnapshot(next)
     } catch (err) {
       if (disposed) return
       isRefreshing = false
-      if (!opts.silent) {
+      if (!opts.silent && snapshotEpoch === startEpoch) {
         const parsed = toPanelError(err)
         if (snapshot === null) {
-          loadError = parsed
+          loadError = formatUserFacingSyncError(parsed, 'load')
         } else {
-          actionNotice = { tone: 'warning', message: parsed.message }
+          loadError = null
+          actionNotice = {
+            tone: 'warning',
+            message: formatUserFacingSyncError(parsed, 'refresh').message
+          }
         }
       }
       notifyRender()
@@ -2601,15 +2784,16 @@ export function createPanelController(options) {
           // Ignore optional storage hydration errors.
         }
       }
-      try {
-        const initial = await orcaApi.plugin.request('inbox.getState')
-        if (disposed) return
-        applySnapshot(initial)
-      } catch (err) {
-        if (disposed) return
-        loadError = toPanelError(err)
-        notifyRender()
-      }
+      await syncStateFromWorker({ background: false })
+    },
+
+    /**
+     * Triggered when the panel tab becomes visible again (e.g. `visibilitychange` / bfcache `pageshow`).
+     * Deduplicates concurrent calls, retries transient bridge glitches, and preserves existing UI + drafts.
+     * @returns {Promise<void>}
+     */
+    async resume() {
+      await syncStateFromWorker({ background: true })
     },
 
     renderHtml,
