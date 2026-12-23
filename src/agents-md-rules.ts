@@ -489,7 +489,7 @@ const defaultGitExec: GitExecFn = (args) =>
     execFile(
       'git',
       args,
-      { shell: false, timeout: 5_000, maxBuffer: 512 * 1024, encoding: 'utf8' },
+      { shell: false, windowsHide: true, timeout: 5_000, maxBuffer: 512 * 1024, encoding: 'utf8' },
       (error, stdout, stderr) => {
         if (error) {
           const code = typeof error.code === 'number' ? error.code : 1

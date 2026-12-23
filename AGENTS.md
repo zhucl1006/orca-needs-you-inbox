@@ -6,8 +6,8 @@
 - `src/domain.ts`: 纯函数领域层 — JSON 安全清洗（`sanitizeJsonValue`/`ensureSafeInboxSnapshot`）、配置与外链白名单（`parseSettings`/`sanitizeExternalUrl`/`extractExternalLinks`）、提问合并与批复对账（`mergeQuestionDetails`/`buildOwnerReplyMessage`/`reconcileRepliedSnapshots`/`computeStatusBarState`）、单号提取与防串台（`extractTaskKey`/`extractBranchTaskKey`/`extractPipelineKey`）、多源接力链与三区聚合（`extractOrchestrationRecords`/`normalizeLocalWorktrees`/`extractBotHomeWorkingSignals`/`buildRelayChain`/`aggregateThreeZoneState`）。
 - `src/token-diagnostics.ts`: 三源只读账单与诊断引擎 — 角色动态呼叫基线与微章签名（`isExperientialNodeLabel`/`evaluateNodeCallSeverity`/`buildTokenBadgeSignature`）、入参脱敏（`sanitizeToolArgsForPrompt`）、三源账单解析（`parseAntigravityMetadataBlob`/`parseAntigravityGenMetadataBlob`/`parseAntigravityTranscriptJsonl`/`parseClaudeJsonlContent`/`parseCodexJsonlContent`）、增量缓存诊断与优化指令组装（`createTokenDiagnosticsEngine`/`buildOptimizationPrompt`）。
 - `src/agents-md-rules.ts`: `AGENTS.md` 动态规则沉淀与安全直写引擎 — 5 维诊断告警防复发映射（`deriveDiagnosticGuardrailRules`）、双层指纹与语义去重（`computeGuardrailFingerprint`/`isGuardrailEquivalent`）、已登记仓库白名单软链防穿越与 `git status` 检查（`resolveRegisteredRepoTarget`/`inspectGitDirtyStatus`）、四层骨架初始化与 `## 4.` 预览原子落盘（`previewAgentsMdWrite`/`applyAgentsMdWrite`/`buildAgentsMdMergePrompt`）。
-- `src/cli.ts`: 基于 `node:child_process.execFile`（`shell: false`）的本机 `orca` CLI JSON 信封调用与并发限制器（`createNodeCliRunner`/`runOrcaJson`）。
-- `src/worker.ts`: 后台轮询调度、三区聚合、轻量 Token 健康微章摘要、按需头像缩略图、UTF-8 回读校验系统剪贴板（`buildUtf8ClipboardEnv`/`createSystemClipboardWriter`）、诊断与 `AGENTS.md` 沉淀/直写 RPC、乐观锁校验及批复幂等投递。
+- `src/cli.ts`: 基于 `node:child_process.execFile`（`shell: false`, `windowsHide: true`）的跨平台 `orca` CLI 定位（`resolveOrcaCliBinary`）、`ELECTRON_RUN_AS_NODE` 环境净化（`buildCliChildEnv`）、JSON 信封调用与并发限制器（`createNodeCliRunner`/`runOrcaJson`/`mapWithConcurrency`）。
+- `src/worker.ts`: 后台轮询调度（`POLL_CONCURRENCY=10`、`POLL_TOTAL_BUDGET_MS=60_000`、`computeAdaptivePollBudgetMs`）、三区聚合、轻量 Token 健康微章摘要、按需头像缩略图、UTF-8 回读校验系统剪贴板（`buildUtf8ClipboardEnv`/`createSystemClipboardWriter`）、诊断与 `AGENTS.md` 沉淀/直写 RPC、乐观锁校验及批复幂等投递。
 - `panel/index.html`, `panel/styles.css`, `panel/app.mjs`, `panel/controller.mjs`, `panel/markdown.mjs`: 零构建沙盒 HTML 三区态势面板、风险微章与 5 指标诊断抽屉、`AGENTS.md` 动态归因规则沉淀模态弹窗、安全 Diff 预览确认弹窗、多层剪贴板回退兜底与草稿保留。
 - `src/worker.test.ts`, `src/panel.test.ts`, `src/agents-md-rules.test.ts`: 覆盖领域层、诊断引擎、`AGENTS.md` 规则直写引擎、后台 Worker 与沙盒 HTML 面板的自动化测试套件。
 - `.github/workflows/release.yml`, `docs/README.md`, `docs/harness/lessons.md`: GitHub Actions 门禁/发版流水线、架构计划索引与历史归档经验库。
@@ -27,7 +27,6 @@
 - **公开仓库脱敏要求**：代码、测试、注释、文档、Commit 与 PR 描述严禁包含私人本地绝对路径、私人 Bot 头像文件、凭据 Token、真实 Notion 32-hex 页面 ID / 会话仓库 UUID 或真实业务敏感名称（统一使用 `item #42`、`PROJ-12`、`dev-bot`、`qa-bot` 等合成占位示例）。
 
 ## 4. Anti-Patterns & Guardrails
-- **严禁将 Base64 头像塞入轮询广播快照或本地持久化存储**：头像仅允许通过独立按需 RPC `inbox.getBotAvatars`（Worker 侧按 `mtimeMs` 内存缓存，面板侧单次拉取）传递，绝不写入 `InboxSnapshot` 或 `STORAGE_KEY_CACHED`。
 - **严禁从长正文提取任务单号或跨前缀串台**：`extractTaskKey` 仅扫描单行结构化标题与分支名，严禁扫描长正文；存在会话边但上游关联异单时必须严格截断。
 - **严禁折叠接力链 `+N 站`、引入横向滚动条或单击节点直接跳走屏幕**：接力链必须流式折行全量展示；仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile`/`spawn(..., { shell: false })`；面板动态文本经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验。
@@ -40,5 +39,6 @@
 - [防复发] 禁止在 Panel RPC 返回值、广播快照或存储负载中残留值为 `undefined` 的对象自有属性、非有限数值（`NaN`/`±Infinity`）、`BigInt` 或非 Plain Object，亦禁止面板持有有效快照时因页签恢复瞬态异常清空界面 → Worker 全出口须经 `sanitizeJsonValue` / `ensureSafeInboxSnapshot` 清洗，`panel` 须具备有界短退避单飞重试与既有快照温和保活。
 - [防复发] 严禁跨出 `orca repo list` 已登记本地仓库白名单写入文件或绕过 `realpath`/`lstat` 软链校验、`git status` 脏工作区确认及 `<=120` 行 / `<=15` 条容量上限盲写 `AGENTS.md` → 直写前必须经 Diff 预览核验指纹去重与 `baseSha256` 乐观锁，并通过同目录临时文件 `rename` 原子落盘（超限或无 `## 4.` 锚点一律拦截并引导启动 Chat 整理）。
 - [防复发] 禁止在 macOS 裸调无 UTF-8 Locale 的 `pbcopy`（或残留非 UTF-8 `LC_ALL` 压制 `LANG`/`LC_CTYPE`）、剪贴板失败静默假报“已复制”、Modal 浮层无实色 fallback / 双层同屏叠影 / `z-index` 被后置同权重规则覆盖或显式 `display` 容器遗漏 `[hidden]` 规则 → 子进程须清除非 UTF-8 `LC_ALL` 后注入 UTF-8 `LANG`/`LC_CTYPE` 并经 `pbpaste` 非空回读校验（面板配 `execCommand('copy')` 与只读框兜底），Modal 须配深/浅色 100% 不透明 `--ny-modal-bg` 与 `#hex` `background-color` fallback（二级弹窗激活时挂起一级弹窗 DOM）、自定义 `--ny-*` 变量须有定义且显式 `display` 容器须配 `[hidden] { display: none }`。
+- [防复发] 禁止在 Windows 裸调无路径 `'orca'` 误命中 `cwd`/`execPath`/`PATH` 同名 Electron 桌面版 `orca.exe`、在子进程环境残留 `ELECTRON_RUN_AS_NODE` 或以低并发/20s 死预算截断 70+ 多 Bot 轮询 → 必须经 `resolveOrcaCliBinary` 优先定位 `ORCA_CLI_COMMAND` / `resources\bin\orca.exe`（规避桌面主程序特征）、由 `buildCliChildEnv` 剥离 `ELECTRON_RUN_AS_NODE` 并启用 `windowsHide: true` 与多 Bot 自适应轮询预算（`computeAdaptivePollBudgetMs`）。
 - [防复发] 禁止对 `>250` 行源码、测试脚本或大 JSON/日志执行全量读取与连续 `>150` 行伪分页线性通读 → 必须先用 `rg -n` / `jq` 定位行号与字段，再按 `<=120` 行窗口精准切片读取（跨多段理解 `>800` 行巨型文件委派轻量 `flash` 只读子代理返回 `<=30` 行行号索引表）。
 - [防复发] 禁止将首轮只读探查或多项机械硬门禁拆成多轮串行调用并向上下文倾倒完整构建日志 → 必须分别合并为 1-Call 聚合命令并将完整日志落盘，stdout 仅输出 `<=15` 行 PASS/FAIL 汇总表。

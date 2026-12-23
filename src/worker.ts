@@ -106,9 +106,24 @@ import {
   type TokenSummaryCacheEntry
 } from './token-diagnostics.ts'
 
-export const POLL_CONCURRENCY = 4
+export const POLL_CONCURRENCY = 10
 export const POLL_CLI_TIMEOUT_MS = 10_000
-export const POLL_TOTAL_BUDGET_MS = 20_000
+export const POLL_TOTAL_BUDGET_MS = 60_000
+export const POLL_MAX_TOTAL_BUDGET_MS = 120_000
+const POLL_ADAPTIVE_BASE_HEADROOM_MS = 15_000
+const POLL_ADAPTIVE_PER_WAVE_MS = 4_500
+
+export function computeAdaptivePollBudgetMs(
+  botCount: number,
+  concurrency: number = POLL_CONCURRENCY,
+  baseBudgetMs: number = POLL_TOTAL_BUDGET_MS
+): number {
+  const safeConcurrency = Math.max(1, Math.floor(concurrency))
+  const safeBotCount = Math.max(0, Math.floor(botCount))
+  const waves = Math.ceil(safeBotCount / safeConcurrency)
+  const scaled = POLL_ADAPTIVE_BASE_HEADROOM_MS + waves * POLL_ADAPTIVE_PER_WAVE_MS
+  return Math.min(POLL_MAX_TOTAL_BUDGET_MS, Math.max(baseBudgetMs, scaled))
+}
 const SEND_CLI_TIMEOUT_MS = 15_000
 const MAX_ITEM_LIST_PAGES = 5
 const MAX_SHOW_CACHE_ENTRIES = 200
@@ -149,6 +164,7 @@ export type WorkerDeps = {
   cliRunner?: CliRunner
   now?: () => number
   isCheckMode?: boolean
+  pollConcurrency?: number
   pollTotalBudgetMs?: number
   pollCliTimeoutMs?: number
   botsRootDir?: string
@@ -555,7 +571,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const cliRunner = deps.cliRunner ?? createNodeCliRunner()
   const now = deps.now ?? (() => Date.now())
   const isCheckMode = deps.isCheckMode ?? detectPluginCheckRuntime()
+  const pollConcurrency = Math.max(1, Math.floor(deps.pollConcurrency ?? POLL_CONCURRENCY))
   const pollTotalBudgetMs = deps.pollTotalBudgetMs ?? POLL_TOTAL_BUDGET_MS
+  const hasPinnedPollBudget = deps.pollTotalBudgetMs !== undefined
   const pollCliTimeoutMs = deps.pollCliTimeoutMs ?? POLL_CLI_TIMEOUT_MS
   const botsRootDir = deps.botsRootDir ?? path.join(os.homedir(), '.orca', 'bots')
   const avatarThumbnailer =
@@ -815,7 +833,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const fetchBotItems = async (
     bot: RawBotSummary,
     signal: AbortSignal,
-    getRemainingTimeout: () => number | null
+    getRemainingTimeout: () => number | null,
+    getEffectiveBudgetMs: () => number
   ): Promise<{ needsYou: RawBotItem[]; active: RawBotItem[]; closed: RawBotItem[] }> => {
     const needsYou: RawBotItem[] = []
     const active: RawBotItem[] = []
@@ -827,7 +846,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     for (let page = 0; page < MAX_ITEM_LIST_PAGES; page++) {
       const timeoutMs = getRemainingTimeout()
       if (timeoutMs === null) {
-        throw new InboxRpcError('timeout', `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算。`)
+        throw new InboxRpcError('timeout', `轮询总耗时超过 ${getEffectiveBudgetMs()}ms 预算。`)
       }
       const args = [
         'bot',
@@ -1044,7 +1063,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     const pollStartEpoch = replyEpoch
-    const deadline = now() + pollTotalBudgetMs
+    const pollStartMs = now()
+    let effectivePollBudgetMs = pollTotalBudgetMs
+    let deadline = pollStartMs + effectivePollBudgetMs
     let budgetExceeded = false
 
     const controller = new AbortController()
@@ -1060,13 +1081,24 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       lifecycleController.signal.addEventListener('abort', onLifecycleAbort, { once: true })
     }
 
-    const initialRemaining = Math.max(0, deadline - now())
-    const budgetTimer = setTimeout(() => {
-      if (!disposed && !lifecycleController.signal.aborted) {
-        budgetExceeded = true
-        controller.abort()
+    let budgetTimer: ReturnType<typeof setTimeout> | null = null
+    const clearBudgetTimer = (): void => {
+      if (budgetTimer !== null) {
+        clearTimeout(budgetTimer)
+        budgetTimer = null
       }
-    }, initialRemaining)
+    }
+    const armBudgetTimer = (): void => {
+      clearBudgetTimer()
+      const remaining = Math.max(0, deadline - now())
+      budgetTimer = setTimeout(() => {
+        if (!disposed && !lifecycleController.signal.aborted) {
+          budgetExceeded = true
+          controller.abort()
+        }
+      }, remaining)
+    }
+    armBudgetTimer()
 
     const checkBudgetExceeded = (): boolean => {
       if (disposed || lifecycleController.signal.aborted) {
@@ -1104,7 +1136,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (disposed || lifecycleController.signal.aborted) {
           return currentSnapshot
         }
-        throw new InboxRpcError('timeout', `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算。`)
+        throw new InboxRpcError('timeout', `轮询总耗时超过 ${effectivePollBudgetMs}ms 预算。`)
       }
 
       const [botListSettled, inboxMsgsSettled, worktreePsSettled] = await Promise.allSettled([
@@ -1143,6 +1175,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         (b): b is RawBotSummary =>
           Boolean(b && typeof b.id === 'string' && typeof b.name === 'string')
       )
+
+      if (!hasPinnedPollBudget) {
+        const adaptiveBudgetMs = computeAdaptivePollBudgetMs(
+          bots.length,
+          pollConcurrency,
+          pollTotalBudgetMs
+        )
+        if (adaptiveBudgetMs > effectivePollBudgetMs) {
+          effectivePollBudgetMs = adaptiveBudgetMs
+          deadline = pollStartMs + effectivePollBudgetMs
+          if (!budgetExceeded && !controller.signal.aborted) {
+            armBudgetTimer()
+          }
+        }
+      }
 
       const partialWarnings: string[] = []
       let orchestrationMessages: RawOrchestrationMessage[] = []
@@ -1189,12 +1236,17 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const botActivePairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
       const botClosedPairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
 
-      await mapWithConcurrency(bots, POLL_CONCURRENCY, async (bot) => {
+      await mapWithConcurrency(bots, pollConcurrency, async (bot) => {
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
         try {
-          const { needsYou, active, closed } = await fetchBotItems(bot, signal, getRemainingTimeout)
+          const { needsYou, active, closed } = await fetchBotItems(
+            bot,
+            signal,
+            getRemainingTimeout,
+            () => effectivePollBudgetMs
+          )
           if (disposed || lifecycleController.signal.aborted) {
             return
           }
@@ -1228,7 +1280,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const mappedMaybe = await mapWithConcurrency(
         botRawPairs,
-        POLL_CONCURRENCY,
+        pollConcurrency,
         async ({ bot, rawItem }) => {
           if (disposed || lifecycleController.signal.aborted) {
             return null
@@ -1434,7 +1486,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (!checkBudgetExceeded()) {
         await Promise.all([
           botsNeedingChats.length > 0
-            ? mapWithConcurrency(botsNeedingChats, POLL_CONCURRENCY, async (bot) => {
+            ? mapWithConcurrency(botsNeedingChats, pollConcurrency, async (bot) => {
                 const { chats, warning } = await fetchBotChats(
                   bot,
                   signal,
@@ -1479,8 +1531,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (budgetExceeded) {
         const budgetDetail =
           bots.length > 0 && succeededBotIds.size < bots.length
-            ? `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算（已完成 ${succeededBotIds.size}/${bots.length} 个 Bot）`
-            : `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算，部分详情加载已跳过`
+            ? `轮询总耗时超过 ${effectivePollBudgetMs}ms 预算（已完成 ${succeededBotIds.size}/${bots.length} 个 Bot）`
+            : `轮询总耗时超过 ${effectivePollBudgetMs}ms 预算，部分详情加载已跳过`
         pollError =
           botErrors.length > 0
             ? `部分 Bot 轮询失败：${[...botErrors, budgetDetail].join('；')}`
@@ -1832,7 +1884,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const rawErrMsg = toUserErrorMessage(err)
       const errMsg =
         budgetExceeded && !rawErrMsg.includes('预算')
-          ? `轮询总耗时超过 ${pollTotalBudgetMs}ms 预算：${rawErrMsg}`
+          ? `轮询总耗时超过 ${effectivePollBudgetMs}ms 预算：${rawErrMsg}`
           : rawErrMsg
 
       return await withStateLock(async () => {
@@ -1870,7 +1922,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         return safeErrSnapshot
       })
     } finally {
-      clearTimeout(budgetTimer)
+      clearBudgetTimer()
       lifecycleController.signal.removeEventListener('abort', onLifecycleAbort)
       if (activePollController === controller) {
         activePollController = null

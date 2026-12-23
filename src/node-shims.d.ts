@@ -5,6 +5,9 @@ declare module 'node:child_process' {
     maxBuffer?: number
     encoding?: 'utf8'
     shell?: boolean
+    windowsHide?: boolean
+    env?: Record<string, string | undefined>
+    cwd?: string
   }
 
   export type ExecFileCallback = (
@@ -127,6 +130,7 @@ declare module 'node:fs/promises' {
   export function mkdtemp(prefix: string): Promise<string>
   export function utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
   export function truncate(path: string, len?: number): Promise<void>
+  export function chmod(path: string, mode: number): Promise<void>
   export function unlink(path: string): Promise<void>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
 }
@@ -146,7 +150,21 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export interface PlatformPath {
+    readonly sep: string
+    readonly delimiter: string
+    join(...paths: string[]): string
+    resolve(...paths: string[]): string
+    normalize(p: string): string
+    relative(from: string, to: string): string
+    dirname(p: string): string
+    basename(p: string, suffix?: string): string
+    isAbsolute(p: string): boolean
+  }
   export const sep: string
+  export const delimiter: string
+  export const win32: PlatformPath
+  export const posix: PlatformPath
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
   export function normalize(p: string): string
