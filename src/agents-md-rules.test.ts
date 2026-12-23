@@ -410,4 +410,218 @@ describe('ORCA-27 AGENTS.md rule extraction, deduplication & safe direct write e
       'Both slice-read and 1-Call gate guardrails in repo AGENTS.md must match best-practice semantic fingerprints'
     )
   })
+
+  test('REQ-28 AC-03: dynamically synthesizes pipeline-specific rules & evidenceTags across 5 attribution dimensions and returns [] on healthy 0-alert pipelines', () => {
+    // 1) Cache Split A: >5m TTL cooldown drop -> main-session slimming / cross-wait relay split rule
+    const ttlRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-81',
+        tone: 'healthy',
+        llmCalls: 8,
+        totalInputTokens: 180_000,
+        totalOutputTokens: 6_000,
+        peakContextTokens: 82_000,
+        over200kCalls: 0,
+        cacheHitRate: 86,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        ttlCacheDropCount: 2,
+        hotCacheBreakCount: 0
+      },
+      spikes: [],
+      cacheBreakpoints: [
+        {
+          nodeLabel: 'coord-bot',
+          stepLabel: '第 4 呼',
+          prevHitRatePct: 90,
+          currHitRatePct: 10,
+          coldInputTokens: 76_400,
+          pauseSeconds: 780,
+          reason: '等待子任务 13m 超过 5m TTL',
+          category: 'ttl_expired',
+          deltaMs: 780_000
+        }
+      ],
+      nodeCallsBreakdown: [{ nodeLabel: 'coord-bot', llmCalls: 8, peakSessionCalls: 8, baselineLimit: 25, tone: 'healthy' }],
+      nodeModels: []
+    })
+    assert.equal(ttlRules.length, 1)
+    assert.equal(ttlRules[0].id, 'diag_cache_ttl_cooldown')
+    assert.equal(ttlRules[0].alertCode, 'low_cache')
+    assert.match(ttlRules[0].line, /coord-bot/)
+    assert.match(ttlRules[0].line, /2\s*次/)
+    assert.match(ttlRules[0].line, /76\.4k/)
+    assert.match(ttlRules[0].line, /瘦身|拆棒/)
+    assert.ok(ttlRules[0].evidenceTag && ttlRules[0].evidenceTag.includes('76.4k'))
+
+    // 2) Cache Split B: low hot-turn cache hit rate -> lock static prefix / forbid mid-run dynamic tool switch
+    const hotRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-82',
+        tone: 'warning',
+        llmCalls: 12,
+        totalInputTokens: 210_000,
+        totalOutputTokens: 9_000,
+        peakContextTokens: 64_000,
+        over200kCalls: 0,
+        cacheHitRate: 34,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: ['low_cache'],
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 2
+      },
+      spikes: [],
+      cacheBreakpoints: [
+        {
+          nodeLabel: 'qa-bot',
+          stepLabel: '第 5 呼',
+          prevHitRatePct: 84,
+          currHitRatePct: 14,
+          coldInputTokens: 42_000,
+          pauseSeconds: 7,
+          reason: '热执行中途前缀变动',
+          category: 'hot_prefix_break',
+          deltaMs: 7_000
+        }
+      ],
+      nodeCallsBreakdown: [{ nodeLabel: 'qa-bot', llmCalls: 12, peakSessionCalls: 12, baselineLimit: 40, isExperiential: true, tone: 'healthy' }],
+      nodeModels: []
+    })
+    assert.equal(hotRules.length, 1)
+    assert.equal(hotRules[0].id, 'diag_cache_hot_prefix')
+    assert.notEqual(hotRules[0].line, ttlRules[0].line)
+    assert.match(hotRules[0].line, /34%/)
+    assert.match(hotRules[0].line, /静态|工具/)
+    assert.ok(hotRules[0].evidenceTag && hotRules[0].evidenceTag.includes('34%'))
+    // Must not falsely collide with TTL cooldown rule when both happen on one pipeline
+    assert.equal(isGuardrailEquivalent(ttlRules[0].line, hotRules[0].line), false)
+
+    // 3) Spike + High Calls + >200k Node specific synthesis
+    const multiRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-83',
+        tone: 'danger',
+        llmCalls: 34,
+        totalInputTokens: 780_000,
+        totalOutputTokens: 21_000,
+        peakContextTokens: 238_000,
+        over200kCalls: 3,
+        cacheHitRate: 88,
+        spikeCount: 1,
+        isEstimated: false,
+        alerts: ['over_200k', 'context_spike', 'high_calls']
+      },
+      nodeOver200kBreakdown: [
+        {
+          nodeLabel: 'arch-bot',
+          over200kCalls: 3,
+          peakContextTokens: 238_000,
+          isOver200k: true,
+          isEstimated: false
+        }
+      ],
+      spikes: [
+        {
+          nodeLabel: 'review-bot',
+          toolName: 'run_command',
+          argsSummary: 'cat large-report.json',
+          deltaTokens: 38_400,
+          stepTokens: 128_500,
+          timestampMs: 1_700_000_050_000
+        }
+      ],
+      cacheBreakpoints: [],
+      nodeCallsBreakdown: [
+        {
+          nodeLabel: 'dev-bot',
+          llmCalls: 34,
+          peakSessionCalls: 34,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'warning'
+        }
+      ],
+      nodeModels: []
+    })
+    assert.equal(multiRules.length, 3)
+    const overRule = multiRules.find((r) => r.alertCode === 'over_200k')!
+    const spikeRule = multiRules.find((r) => r.alertCode === 'context_spike')!
+    const callRule = multiRules.find((r) => r.alertCode === 'high_calls')!
+    assert.match(overRule.line, /arch-bot/)
+    assert.match(overRule.line, /238\.0k/)
+    assert.ok(overRule.evidenceTag?.includes('arch-bot'))
+    assert.match(spikeRule.line, /review-bot/)
+    assert.match(spikeRule.line, /\+38\.4k/)
+    assert.match(spikeRule.line, /jq/)
+    assert.ok(spikeRule.evidenceTag?.includes('+38.4k'))
+    assert.match(callRule.line, /dev-bot/)
+    assert.match(callRule.line, /34\s*呼\s*>\s*25\s*呼/)
+    assert.ok(callRule.evidenceTag?.includes('34 呼 > 25 呼'))
+
+    // 4) Healthy pipeline (0 alerts, 0 breaks, 0 spikes, within baseline) -> returns []
+    const healthyRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-84',
+        tone: 'healthy',
+        llmCalls: 9,
+        totalInputTokens: 68_000,
+        totalOutputTokens: 3_200,
+        peakContextTokens: 42_000,
+        over200kCalls: 0,
+        cacheHitRate: 91,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 0
+      },
+      spikes: [],
+      cacheBreakpoints: [],
+      nodeCallsBreakdown: [
+        { nodeLabel: 'dev-bot', llmCalls: 9, peakSessionCalls: 9, baselineLimit: 25, tone: 'healthy' }
+      ],
+      nodeModels: []
+    })
+    assert.deepEqual(healthyRules, [])
+
+    // 5) Cross-pipeline semantic dedup: dynamic rules from another pipeline with different nodes/numbers still match semantic fingerprints
+    const anotherPipelineRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-85',
+        tone: 'danger',
+        llmCalls: 49,
+        totalInputTokens: 920_000,
+        totalOutputTokens: 28_000,
+        peakContextTokens: 268_000,
+        over200kCalls: 5,
+        cacheHitRate: 21,
+        spikeCount: 2,
+        isEstimated: false,
+        alerts: ['over_200k', 'context_spike', 'high_calls', 'low_cache'],
+        ttlCacheDropCount: 4,
+        hotCacheBreakCount: 3
+      },
+      nodeOver200kBreakdown: [
+        { nodeLabel: 'qa-bot', over200kCalls: 5, peakContextTokens: 268_000, isOver200k: true, isEstimated: false }
+      ],
+      spikes: [
+        { nodeLabel: 'qa-bot', toolName: 'read_file', argsSummary: 'x.ts', deltaTokens: 62_100, stepTokens: 185_000, timestampMs: 1 }
+      ],
+      cacheBreakpoints: [
+        { nodeLabel: 'qa-bot', stepLabel: '第 6 呼', prevHitRatePct: 88, currHitRatePct: 9, coldInputTokens: 95_000, pauseSeconds: 840, reason: 'TTL', category: 'ttl_expired', deltaMs: 840_000 }
+      ],
+      nodeCallsBreakdown: [
+        { nodeLabel: 'qa-bot', llmCalls: 49, peakSessionCalls: 49, baselineLimit: 40, isExperiential: true, tone: 'warning' }
+      ],
+      nodeModels: []
+    })
+    assert.equal(anotherPipelineRules.length, 5)
+    assert.equal(isGuardrailEquivalent(overRule.line, anotherPipelineRules.find((r) => r.id === 'diag_over_200k_split')!.line), true)
+    assert.equal(isGuardrailEquivalent(spikeRule.line, anotherPipelineRules.find((r) => r.id === 'diag_context_spike_slice')!.line), true)
+    assert.equal(isGuardrailEquivalent(callRule.line, anotherPipelineRules.find((r) => r.id === 'diag_high_calls_batch')!.line), true)
+    assert.equal(isGuardrailEquivalent(ttlRules[0].line, anotherPipelineRules.find((r) => r.id === 'diag_cache_ttl_cooldown')!.line), true)
+    assert.equal(isGuardrailEquivalent(hotRules[0].line, anotherPipelineRules.find((r) => r.id === 'diag_cache_hot_prefix')!.line), true)
+  })
 })

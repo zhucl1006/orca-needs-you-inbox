@@ -1881,9 +1881,171 @@ html.light .agents-md-box {
   background: rgba(241, 245, 249, 0.78);
 }
 
-.agents-md-box.is-top-panel {
-  margin: 0 0 10px 0;
+.agents-compact-entry-bar {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ny-card-border);
+  background: rgba(15, 23, 42, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+html.light .agents-compact-entry-bar {
+  background: rgba(241, 245, 249, 0.78);
+}
+
+.agents-compact-entry-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.agents-compact-entry-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ny-fg);
+}
+
+.agents-compact-entry-btn {
+  flex-shrink: 0;
+}
+
+.agents-crystallize-backdrop {
+  z-index: 85;
+}
+
+.agents-preview-backdrop {
+  z-index: 95;
+}
+
+.agents-crystallize-dialog {
+  max-width: 600px;
+}
+
+.agents-pipeline-context-bar {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ny-card-border);
+  background: rgba(15, 23, 42, 0.34);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+html.light .agents-pipeline-context-bar {
+  background: rgba(241, 245, 249, 0.85);
+}
+
+.agents-pipeline-context-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ny-fg);
+}
+
+.agents-attr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.agents-attr-chip {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-pill-bg);
+  color: var(--ny-muted);
+}
+
+.agents-rule-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agents-rule-group-head {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ny-fg);
+}
+
+.agents-evidence-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--ny-amber);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.agents-healthy-banner {
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.45;
+  background: var(--ny-green-bg);
+  border: 1px solid var(--ny-green-border);
+  color: var(--ny-green);
+}
+
+.agents-supplement-toggle {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--ny-card-border);
+  background: transparent;
+  color: var(--ny-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.agents-supplement-toggle:hover {
+  color: var(--ny-fg);
   border-color: var(--ny-blue-border);
+}
+
+.agents-manual-copy-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.agents-manual-copy-hint {
+  font-size: 10.5px;
+  color: var(--ny-muted);
+}
+
+.agents-manual-copy-box {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ny-card-border);
+  background: rgba(2, 6, 23, 0.45);
+  color: var(--ny-fg);
+  resize: vertical;
+}
+
+html.light .agents-manual-copy-box {
+  background: #f8fafc;
 }
 
 .agents-md-head {
@@ -1926,10 +2088,15 @@ html.light .agents-md-box {
   padding: 4px 7px;
   border-radius: 6px;
   border: 1px solid var(--ny-card-border);
-  background: var(--ny-card-bg);
+  background: var(--ny-input-bg);
   color: var(--ny-fg);
   font: inherit;
   font-size: 11px;
+}
+
+.agents-repo-select option {
+  background: var(--ny-popover-bg);
+  color: var(--ny-fg);
 }
 
 .agents-repo-empty {
@@ -1944,6 +2111,10 @@ html.light .agents-md-box {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.agents-rule-list[hidden] {
+  display: none;
 }
 
 .agents-rule-item {
@@ -1990,9 +2161,9 @@ html.light .agents-md-box {
 }
 
 .agents-rule-tag.tag-red {
-  background: var(--ny-red-bg);
-  border: 1px solid var(--ny-red-border);
-  color: var(--ny-red);
+  background: var(--ny-danger-bg);
+  border: 1px solid var(--ny-danger-border);
+  color: var(--ny-danger);
 }
 
 .agents-rule-tag.tag-amber {
@@ -2051,7 +2222,7 @@ html.light .agents-md-box {
   flex-direction: column;
   border-radius: 10px;
   border: 1px solid var(--ny-card-border);
-  background: var(--ny-card-bg);
+  background: var(--ny-popover-bg);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
@@ -2148,8 +2319,8 @@ html.light .agents-md-box {
 }
 
 .agents-dirty-banner.is-critical {
-  background: var(--ny-red-bg);
-  border: 1px solid var(--ny-red-border);
+  background: var(--ny-danger-bg);
+  border: 1px solid var(--ny-danger-border);
 }
 
 .agents-dirty-ack {

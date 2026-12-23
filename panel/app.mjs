@@ -96,19 +96,27 @@ function bootstrapPanel() {
     }
   })
 
-  root.addEventListener('keydown', (ev) => {
+  const onDocumentKeyDown = (/** @type {KeyboardEvent} */ ev) => {
     if (ev.key === 'Escape') {
       if (ctrl.getState().hasAgentsMdPreviewModal) {
         ev.preventDefault()
         ctrl.closeAgentsMdWritePreview()
         return
       }
+      if (ctrl.getState().isAgentsMdModalOpen) {
+        ev.preventDefault()
+        ctrl.closeAgentsMdModal()
+        return
+      }
       if (ctrl.getState().isIntervalMenuOpen) {
         ev.preventDefault()
         ctrl.toggleIntervalMenu(false)
-        return
       }
     }
+  }
+  document.addEventListener('keydown', onDocumentKeyDown)
+
+  root.addEventListener('keydown', (ev) => {
     const target = ev.target
     if (
       target instanceof HTMLTextAreaElement &&
@@ -363,13 +371,45 @@ function bootstrapPanel() {
 
     if (action === 'toggle-best-practice-panel') {
       ev.preventDefault()
-      void ctrl.toggleBestPracticePanel()
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      void ctrl.toggleBestPracticePanel(undefined, pipelineKey)
       return
     }
 
-    if (action === 'open-best-practice-panel') {
+    if (action === 'open-best-practice-panel' || action === 'open-agents-md-modal') {
       ev.preventDefault()
-      void ctrl.toggleBestPracticePanel(true)
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      void ctrl.openAgentsMdModal(pipelineKey)
+      return
+    }
+
+    if (action === 'close-agents-md-modal') {
+      ev.preventDefault()
+      ctrl.closeAgentsMdModal()
+      return
+    }
+
+    if (action === 'close-agents-md-modal-backdrop') {
+      if (rawTarget === actionEl) {
+        ev.preventDefault()
+        ctrl.closeAgentsMdModal()
+      }
+      return
+    }
+
+    if (action === 'toggle-agents-supplement') {
+      ev.preventDefault()
+      const scopeKey = actionEl.dataset.scopeKey ?? ''
+      if (scopeKey) {
+        ctrl.toggleAgentsMdSupplement(scopeKey)
+      }
+      return
+    }
+
+    if (action === 'select-manual-copy') {
+      if (actionEl instanceof HTMLTextAreaElement) {
+        actionEl.select()
+      }
       return
     }
 
@@ -428,6 +468,7 @@ function bootstrapPanel() {
   })
 
   window.addEventListener('pagehide', () => {
+    document.removeEventListener('keydown', onDocumentKeyDown)
     ctrl.dispose()
   })
 

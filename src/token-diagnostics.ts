@@ -4,7 +4,11 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeChatId, toEpochMs } from './domain.ts'
-import { deriveDiagnosticGuardrailRules, formatGuardrailRulesMarkdown } from './agents-md-rules.ts'
+import {
+  BEST_PRACTICE_GUARDRAIL_RULES,
+  deriveDiagnosticGuardrailRules,
+  formatGuardrailRulesMarkdown
+} from './agents-md-rules.ts'
 import {
   MAX_TOKEN_CACHE_SESSIONS,
   type ModelTier,
@@ -3778,7 +3782,12 @@ export function buildOptimizationPrompt(
     '3. 评估是否存在“重型推理模型处理简单确定性搬运任务”，给出模型档位分层建议；',
     '4. 在回复末尾单独附一段可一键复制进目标仓库根级 `AGENTS.md`（`## 4. Anti-Patterns & Guardrails`，保持整文件 `<=120` 行、护栏 `<=15` 条，超限归档 `docs/harness/lessons.md`）的防复发护栏草稿（可参考下方命中基线）：',
     '```markdown',
-    formatGuardrailRulesMarkdown(deriveDiagnosticGuardrailRules(detail)),
+    (() => {
+      const derived = deriveDiagnosticGuardrailRules(detail)
+      return formatGuardrailRulesMarkdown(
+        derived.length > 0 ? derived : BEST_PRACTICE_GUARDRAIL_RULES.slice(0, 2)
+      )
+    })(),
     '```'
   ]
 

@@ -174,11 +174,16 @@ export function getLastWorkerDiagnosticsMetrics(): TokenDiagnosticsMetrics | nul
   return lastDiagnosticsMetricsGetter ? lastDiagnosticsMetricsGetter() : null
 }
 
+export type ClipboardEnv = Record<string, string | undefined>
+
 function writeClipboardViaCommand(
   command: string,
   args: readonly string[],
-  text: string
+  text: string,
+  opts?: { env?: ClipboardEnv; spawnFn?: ClipboardSpawnFn }
 ): Promise<void> {
+  const spawnImpl = opts?.spawnFn ?? spawn
+  const env = opts?.env ?? buildUtf8ClipboardEnv(process.env)
   return new Promise((resolve, reject) => {
     let settled = false
     const finish = (err?: Error) => {
@@ -196,7 +201,12 @@ function writeClipboardViaCommand(
 
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(command, args, { shell: false, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      child = spawnImpl(command, args, {
+        shell: false,
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true,
+        env
+      })
     } catch (err) {
       finish(err instanceof Error ? err : new Error(String(err)))
       return
@@ -226,7 +236,7 @@ function writeClipboardViaCommand(
       child.stdin.on?.('error', () => {
         // handled via child error/close
       })
-      child.stdin.write(text)
+      child.stdin.write(Buffer.from(text, 'utf8'))
       child.stdin.end()
     } else {
       finish(new InboxRpcError('action_failed', '无法写入系统剪贴板 stdin'))
@@ -234,21 +244,162 @@ function writeClipboardViaCommand(
   })
 }
 
-async function defaultClipboardWriter(text: string): Promise<void> {
-  if (process.platform === 'darwin') {
-    await writeClipboardViaCommand('pbcopy', [], text)
-    return
+function readClipboardViaCommand(
+  command: string,
+  args: readonly string[],
+  opts?: { env?: ClipboardEnv; spawnFn?: ClipboardSpawnFn }
+): Promise<string> {
+  const spawnImpl = opts?.spawnFn ?? spawn
+  const env = opts?.env ?? buildUtf8ClipboardEnv(process.env)
+  const MAX_READBACK_BYTES = 64 * 1024
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const chunks: Uint8Array[] = []
+    let capturedBytes = 0
+    const finish = (err?: Error, value = '') => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      if (err) {
+        reject(err)
+      } else {
+        resolve(value)
+      }
+    }
+
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawnImpl(command, args, {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        env
+      })
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      finish(new InboxRpcError('timeout', '回读校验系统剪贴板超时，请使用手动复制文本框。'))
+    }, 5_000)
+
+    if (child.stdout) {
+      child.stdout.on('data', (chunk: NodeBuffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+        if (capturedBytes < MAX_READBACK_BYTES) {
+          const remaining = MAX_READBACK_BYTES - capturedBytes
+          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf
+          chunks.push(slice)
+          capturedBytes += slice.length
+        }
+      })
+    }
+
+    child.on('error', (err) => {
+      finish(err)
+    })
+    child.on('close', (code) => {
+      if (code === 0) {
+        finish(undefined, Buffer.concat(chunks).toString('utf8'))
+      } else {
+        finish(new InboxRpcError('action_failed', `系统剪贴板回读退出码 ${String(code)}`))
+      }
+    })
+  })
+}
+
+function isMissingClipboardBinaryError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && (err as { code?: string }).code === 'ENOENT'
+  )
+}
+
+export type ClipboardSpawnFn = typeof spawn
+
+export function buildUtf8ClipboardEnv(
+  baseEnv: ClipboardEnv = process.env
+): ClipboardEnv {
+  const next: ClipboardEnv = { ...baseEnv }
+  if (
+    next.LC_ALL === undefined ||
+    (typeof next.LC_ALL === 'string' && !/utf-?8/i.test(next.LC_ALL))
+  ) {
+    delete next.LC_ALL
   }
-  if (process.platform === 'win32') {
-    await writeClipboardViaCommand('clip', [], text)
-    return
-  }
-  try {
-    await writeClipboardViaCommand('wl-copy', [], text)
-  } catch {
-    await writeClipboardViaCommand('xclip', ['-selection', 'clipboard'], text)
+  return {
+    ...next,
+    LANG:
+      typeof baseEnv.LANG === 'string' && /utf-?8/i.test(baseEnv.LANG)
+        ? baseEnv.LANG
+        : 'en_US.UTF-8',
+    LC_CTYPE: 'UTF-8'
   }
 }
+
+export function createSystemClipboardWriter(opts?: {
+  platform?: string
+  baseEnv?: ClipboardEnv
+  spawnFn?: ClipboardSpawnFn
+}): (text: string) => Promise<void> {
+  return async (text: string): Promise<void> => {
+    const platform = opts?.platform ?? process.platform
+    const utf8Env = buildUtf8ClipboardEnv(opts?.baseEnv ?? process.env)
+    const cmdOpts = { env: utf8Env, spawnFn: opts?.spawnFn }
+
+    if (platform === 'darwin') {
+      try {
+        await writeClipboardViaCommand('/usr/bin/pbcopy', [], text, cmdOpts)
+      } catch (err) {
+        if (!isMissingClipboardBinaryError(err)) {
+          throw err
+        }
+        await writeClipboardViaCommand('pbcopy', [], text, cmdOpts)
+      }
+
+      if (text.length > 0) {
+        let readBack = ''
+        try {
+          readBack = await readClipboardViaCommand('/usr/bin/pbpaste', [], cmdOpts)
+        } catch (err) {
+          if (!isMissingClipboardBinaryError(err)) {
+            throw err
+          }
+          readBack = await readClipboardViaCommand('pbpaste', [], cmdOpts)
+        }
+        const isEmptyReadBack =
+          text.trim().length > 0 ? readBack.trim().length === 0 : readBack.length === 0
+        if (isEmptyReadBack) {
+          throw new InboxRpcError(
+            'action_failed',
+            '写入 macOS 系统剪贴板后回读为空，请使用手动复制文本框全选复制。'
+          )
+        }
+      }
+      return
+    }
+
+    if (platform === 'win32') {
+      await writeClipboardViaCommand('clip', [], text, cmdOpts)
+      return
+    }
+
+    try {
+      await writeClipboardViaCommand('wl-copy', [], text, cmdOpts)
+    } catch {
+      await writeClipboardViaCommand('xclip', ['-selection', 'clipboard'], text, cmdOpts)
+    }
+  }
+}
+
+const defaultClipboardWriter = createSystemClipboardWriter()
 
 function detectPluginCheckRuntime(): boolean {
   if (process.env.ORCA_PLUGIN_CHECK === '1') {
@@ -3102,28 +3253,26 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
     let inferredRepoId: string | null = repos[0]?.repoId ?? null
-    let diagnosticRules: AgentsMdGuardrailRule[] = [...BEST_PRACTICE_GUARDRAIL_RULES.slice(0, 2)]
+    let diagnosticRules: AgentsMdGuardrailRule[] = []
 
     if (pKey) {
       inferredRepoId = await inferTargetRepoIdForPipeline(pKey, internalRepos, signal)
       const existingDetail = diagnosedDetailByKey.get(pKey)
       if (existingDetail) {
-        diagnosticRules =
-          existingDetail.diagnosticRules && existingDetail.diagnosticRules.length > 0
-            ? [...existingDetail.diagnosticRules]
-            : deriveDiagnosticGuardrailRules(existingDetail)
+        diagnosticRules = Array.isArray(existingDetail.diagnosticRules)
+          ? [...existingDetail.diagnosticRules]
+          : deriveDiagnosticGuardrailRules(existingDetail)
       } else {
         const target = findTargetByPipelineKey(pKey)
         if (target) {
           try {
             const freshDetail = await tokenEngine.diagnosePipeline(target)
             diagnosedDetailByKey.set(pKey, freshDetail)
-            diagnosticRules =
-              freshDetail.diagnosticRules && freshDetail.diagnosticRules.length > 0
-                ? [...freshDetail.diagnosticRules]
-                : deriveDiagnosticGuardrailRules(freshDetail)
+            diagnosticRules = Array.isArray(freshDetail.diagnosticRules)
+              ? [...freshDetail.diagnosticRules]
+              : deriveDiagnosticGuardrailRules(freshDetail)
           } catch {
-            // keep baseline rules on transient failure
+            // keep empty diagnostic rules on transient failure
           }
         }
       }

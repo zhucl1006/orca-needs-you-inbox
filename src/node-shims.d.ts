@@ -30,6 +30,7 @@ declare module 'node:child_process' {
     shell?: boolean
     stdio?: 'pipe' | 'ignore' | Array<'pipe' | 'ignore' | 'inherit'>
     windowsHide?: boolean
+    env?: Record<string, string | undefined>
   }
 
   export interface ChildProcess {
@@ -37,6 +38,9 @@ declare module 'node:child_process' {
       write(chunk: string | Uint8Array): boolean
       end(): void
       on?(event: 'error', cb: (err: Error) => void): void
+    } | null
+    stdout?: {
+      on(event: 'data', cb: (chunk: NodeBuffer | string) => void): void
     } | null
     on(event: 'error', cb: (err: Error) => void): this
     on(event: 'close', cb: (code: number | null, signal: string | null) => void): this
@@ -89,6 +93,7 @@ interface NodeBuffer extends Uint8Array {
 declare var Buffer: {
   from(input: string, encoding?: 'utf8' | 'base64' | 'hex'): NodeBuffer
   from(input: ArrayBuffer | Uint8Array | readonly number[]): NodeBuffer
+  concat(list: readonly Uint8Array[], totalLength?: number): NodeBuffer
   isBuffer(value: unknown): value is NodeBuffer
 }
 
