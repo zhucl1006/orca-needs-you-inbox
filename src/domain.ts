@@ -38,6 +38,230 @@ import {
   type WorkerWorkspaceKind
 } from './protocol.ts'
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER)
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER)
+
+function sanitizeJsonInner(value: unknown, ancestors: Set<object>): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return value
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null
+  }
+  if (typeof value === 'bigint') {
+    return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? Number(value) : value.toString()
+  }
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    return null
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime()
+    return Number.isFinite(ms) ? ms : null
+  }
+  if (typeof value !== 'object') {
+    return null
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return []
+  }
+  if (ancestors.has(value)) {
+    return Array.isArray(value) || value instanceof Set ? [] : {}
+  }
+
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeJsonInner(item, ancestors))
+    }
+    if (value instanceof Set) {
+      return Array.from(value, (item) => sanitizeJsonInner(item, ancestors))
+    }
+    if (value instanceof Map) {
+      const out: Record<string, unknown> = {}
+      for (const [rawKey, rawVal] of value.entries()) {
+        if (rawVal === undefined || typeof rawVal === 'function' || typeof rawVal === 'symbol') {
+          continue
+        }
+        out[String(rawKey)] = sanitizeJsonInner(rawVal, ancestors)
+      }
+      return out
+    }
+
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      let propVal: unknown
+      try {
+        propVal = (value as Record<string, unknown>)[key]
+      } catch {
+        continue
+      }
+      if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+        continue
+      }
+      out[key] = sanitizeJsonInner(propVal, ancestors)
+    }
+    return out
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+/**
+ * Recursively strips `undefined` / function / symbol own properties, converts non-finite numbers
+ * to `null`, safely coerces `bigint` / `Date` / `Map` / `Set`, and normalizes every object prototype
+ * to `Object.prototype` so responses pass Orca's `PluginPanelBridge` strict `z.json()` check over
+ * `serialization: "advanced"` (V8 Structured Clone) IPC.
+ */
+export function sanitizeJsonValue<T>(value: T): T {
+  return sanitizeJsonInner(value, new Set<object>()) as T
+}
+
+function toFiniteNumberOrNull(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw
+  }
+  if (typeof raw === 'bigint' && raw >= MIN_SAFE_BIGINT && raw <= MAX_SAFE_BIGINT) {
+    return Number(raw)
+  }
+  return null
+}
+
+function normalizeRelayChainArray(rawChain: unknown): RelayNode[] | undefined {
+  if (!Array.isArray(rawChain)) {
+    return undefined
+  }
+  const out: RelayNode[] = []
+  for (const node of rawChain) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) {
+      continue
+    }
+    const rec = node as Record<string, unknown>
+    if (rec.visualState === 'active') {
+      out.push({ ...(rec as unknown as RelayNode), visualState: 'working' })
+    } else {
+      out.push(rec as unknown as RelayNode)
+    }
+  }
+  return out
+}
+
+/**
+ * Guarantees a valid, strict-JSON `InboxSnapshot` plain object regardless of cold-start state,
+ * corrupted storage payloads, `BigInt`/`NaN`/`Infinity` fields, or `undefined` own properties.
+ */
+export function ensureSafeInboxSnapshot(
+  candidate: unknown,
+  fallbackSettings?: Partial<PluginSettingsValues> | null
+): InboxSnapshot {
+  const settings = parseSettings(
+    fallbackSettings && typeof fallbackSettings === 'object'
+      ? (fallbackSettings as Record<string, unknown>)
+      : undefined
+  )
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return {
+      items: [],
+      activePipelines: [],
+      completedPipelines: [],
+      lastSyncedAt: null,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: settings.pollIntervalSeconds,
+      notificationsEnabled: settings.notificationsEnabled
+    }
+  }
+
+  const obj = candidate as Record<string, unknown>
+  const items: InboxItem[] = []
+  if (Array.isArray(obj.items)) {
+    for (const rawItem of obj.items) {
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        continue
+      }
+      const itemRec = rawItem as Record<string, unknown>
+      const normalizedChain = normalizeRelayChainArray(itemRec.relayChain)
+      const sanitizedItem: Record<string, unknown> = {
+        ...itemRec,
+        number: toFiniteNumberOrNull(itemRec.number) ?? 0,
+        version: toFiniteNumberOrNull(itemRec.version) ?? 1,
+        askedAt: toFiniteNumberOrNull(itemRec.askedAt) ?? 0,
+        updatedAt: toFiniteNumberOrNull(itemRec.updatedAt) ?? 0,
+        questions: Array.isArray(itemRec.questions) ? itemRec.questions : [],
+        externalLinks: Array.isArray(itemRec.externalLinks) ? itemRec.externalLinks : [],
+        staleReplyWarning:
+          typeof itemRec.staleReplyWarning === 'string' ? itemRec.staleReplyWarning : null
+      }
+      if (normalizedChain !== undefined) {
+        sanitizedItem.relayChain = normalizedChain
+      } else {
+        delete sanitizedItem.relayChain
+      }
+      items.push(sanitizedItem as unknown as InboxItem)
+    }
+  }
+
+  const activePipelines: ActivePipelineItem[] = []
+  if (Array.isArray(obj.activePipelines)) {
+    for (const rawPipe of obj.activePipelines) {
+      if (!rawPipe || typeof rawPipe !== 'object' || Array.isArray(rawPipe)) {
+        continue
+      }
+      const pipeRec = rawPipe as Record<string, unknown>
+      activePipelines.push({
+        ...(pipeRec as unknown as ActivePipelineItem),
+        updatedAt: toFiniteNumberOrNull(pipeRec.updatedAt) ?? 0,
+        relayChain: normalizeRelayChainArray(pipeRec.relayChain) ?? [],
+        workerPods: Array.isArray(pipeRec.workerPods)
+          ? (pipeRec.workerPods as WorkerPod[])
+          : [],
+        externalLinks: Array.isArray(pipeRec.externalLinks)
+          ? (pipeRec.externalLinks as InboxExternalLink[])
+          : []
+      })
+    }
+  }
+
+  const completedPipelines: CompletedPipelineItem[] = []
+  if (Array.isArray(obj.completedPipelines)) {
+    for (const rawPipe of obj.completedPipelines) {
+      if (!rawPipe || typeof rawPipe !== 'object' || Array.isArray(rawPipe)) {
+        continue
+      }
+      const pipeRec = rawPipe as Record<string, unknown>
+      const completedAt = toFiniteNumberOrNull(pipeRec.completedAt) ?? 0
+      completedPipelines.push({
+        ...(pipeRec as unknown as CompletedPipelineItem),
+        completedAt,
+        updatedAt: toFiniteNumberOrNull(pipeRec.updatedAt) ?? completedAt,
+        relayChain: normalizeRelayChainArray(pipeRec.relayChain) ?? [],
+        externalLinks: Array.isArray(pipeRec.externalLinks)
+          ? (pipeRec.externalLinks as InboxExternalLink[])
+          : []
+      })
+    }
+  }
+
+  const assembled: InboxSnapshot = {
+    items,
+    activePipelines,
+    completedPipelines,
+    lastSyncedAt: toFiniteNumberOrNull(obj.lastSyncedAt),
+    pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
+    partialWarnings: Array.isArray(obj.partialWarnings)
+      ? obj.partialWarnings.filter((w): w is string => typeof w === 'string')
+      : [],
+    pollIntervalSeconds: isValidPollInterval(obj.pollIntervalSeconds)
+      ? obj.pollIntervalSeconds
+      : settings.pollIntervalSeconds,
+    notificationsEnabled:
+      typeof obj.notificationsEnabled === 'boolean'
+        ? obj.notificationsEnabled
+        : settings.notificationsEnabled
+  }
+
+  return sanitizeJsonValue(assembled)
+}
+
 export type RawBotSummary = {
   id: string
   name: string
@@ -658,14 +882,25 @@ export function mergeQuestionDetails(
         return opt
       }
       const showOpt = showQ.options[optIdx]
-      return showOpt?.detail && showOpt.label === opt.label ? { ...opt, detail: showOpt.detail } : opt
+      return showOpt?.detail && showOpt.label === opt.label
+        ? { label: opt.label, detail: showOpt.detail }
+        : opt
     })
-    return {
-      ...q,
+    const recommended = q.recommended ?? showQ.recommended
+    const mergedQuestion: InboxQuestion = {
+      prompt: q.prompt,
       options: mergedOptions,
-      recommended: q.recommended ?? showQ.recommended,
       multi: Boolean(q.multi || showQ.multi)
     }
+    if (
+      typeof recommended === 'number' &&
+      Number.isInteger(recommended) &&
+      recommended >= 0 &&
+      recommended < mergedOptions.length
+    ) {
+      mergedQuestion.recommended = recommended
+    }
+    return mergedQuestion
   })
 }
 

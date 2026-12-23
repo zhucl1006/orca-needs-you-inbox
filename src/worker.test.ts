@@ -11,6 +11,7 @@ import {
   buildRelayChain,
   classifyLinkKind,
   computeStatusBarState,
+  ensureSafeInboxSnapshot,
   extractCanonicalBusinessUrlKey,
   extractCanonicalBusinessUrlKeys,
   extractExternalLinks,
@@ -25,6 +26,7 @@ import {
   parseTitleBotPrefix,
   pruneNotifiedKeys,
   sanitizeExternalUrl,
+  sanitizeJsonValue,
   truncateSnapshotForCache
 } from './domain.ts'
 import {
@@ -4772,6 +4774,7 @@ async function createSyntheticOrcaEnv() {
 
 describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
   afterEach(() => {
+    workerModule.deactivate()
     workerModule.setWorkerTestDeps(undefined)
   })
 
@@ -8571,5 +8574,304 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
     } finally {
       await env.cleanup()
     }
+  })
+
+  test('ORCA-26 AC-01 & AC-02: inbox.getState strictly strips undefined properties and non-JSON values across advanced structured-clone IPC, cold-start hydration, and dirty cache payloads', async () => {
+    const cloneAsAdvancedIpc = <T>(payload: T): T => structuredClone(payload)
+
+    const findStrictJsonViolation = (val: unknown, currentPath = '$'): string | null => {
+      if (val === null || typeof val === 'string' || typeof val === 'boolean') {
+        return null
+      }
+      if (typeof val === 'number') {
+        return Number.isFinite(val) ? null : `${currentPath}: non-finite number (${String(val)})`
+      }
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          const hit = findStrictJsonViolation(val[i], `${currentPath}[${i}]`)
+          if (hit) return hit
+        }
+        return null
+      }
+      if (typeof val === 'object') {
+        const proto = Object.getPrototypeOf(val)
+        if (proto !== Object.prototype) {
+          return `${currentPath}: non-plain object prototype`
+        }
+        for (const key of Object.keys(val as Record<string, unknown>)) {
+          const propVal = (val as Record<string, unknown>)[key]
+          const hit = findStrictJsonViolation(propVal, `${currentPath}.${key}`)
+          if (hit) return hit
+        }
+        return null
+      }
+      return `${currentPath}: non-JSON primitive (${typeof val})`
+    }
+
+    let releaseFirstPoll!: () => void
+    const firstPollGate = new Promise<void>((resolve) => {
+      releaseFirstPoll = resolve
+    })
+    let gatedOnce = false
+
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        if (!gatedOnce) {
+          gatedOnce = true
+          await firstPollGate
+        }
+        return okJson({ bots: [{ id: 'bot-dev', name: 'dev-bot' }] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return okJson({ chats: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        return okJson({
+          items: [
+            makeRawItem({
+              uid: 'uid-no-rec',
+              number: 42,
+              title: '[PROJ-26] Confirm schema migration',
+              question: {
+                eventId: 'ev-42',
+                gist: 'Migration check',
+                text: 'Approve migration?',
+                decisions: [
+                  {
+                    question: 'Run migration now?',
+                    multi: false,
+                    // Intentionally NO recommended option on any reply
+                    replies: [{ label: 'Run now' }, { label: 'Defer' }]
+                  }
+                ]
+              }
+            })
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        return okJson({
+          item: { uid: 'uid-no-rec', number: 42, status: 'needs_you', version: 1 },
+          events: [
+            {
+              id: 'ev-42',
+              kind: 'ask',
+              at: 1_700_000_000_000,
+              data: {
+                ask: {
+                  context: 'Ready to migrate.',
+                  questions: [
+                    {
+                      prompt: 'Run migration now?',
+                      multi: false,
+                      // Also NO recommended field in show event
+                      options: [
+                        { label: 'Run now', detail: 'Execute immediately' },
+                        { label: 'Defer', detail: 'Schedule for maintenance window' }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        })
+      }
+      return okJson({})
+    })
+
+    // Seed dirty cached snapshot containing undefined own properties, NaN, Infinity, BigInt, Date, Set, and custom prototype
+    class CustomBox {
+      extra = 'boxed'
+      ignoredUndefined = undefined
+    }
+    const sharedTag = { tag: 'shared-dag-ref', emptyOpt: undefined }
+    const circularObj: Record<string, unknown> = { ok: true }
+    circularObj.self = circularObj
+
+    const dirtyInMemorySnapshot = {
+      items: [
+        {
+          ...makeItemForDirtyCache(),
+          staleReplyWarning: undefined,
+          updatedAt: Number.NaN,
+          askedAt: 1_700_000_000_000n,
+          questions: [
+            {
+              prompt: 'Cached question',
+              recommended: undefined,
+              multi: false,
+              options: [{ label: 'OK', detail: undefined }]
+            }
+          ]
+        }
+      ],
+      activePipelines: [],
+      completedPipelines: undefined,
+      lastSyncedAt: Number.POSITIVE_INFINITY,
+      pollError: null,
+      partialWarnings: ['ok-warning', undefined],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    }
+
+    // Unit check: sanitizeJsonValue & ensureSafeInboxSnapshot handle BigInt, NaN, Infinity, Date, Set, Map, custom classes, DAG refs & cycles
+    const cleanedComplex = sanitizeJsonValue({
+      box: new CustomBox(),
+      bigSafe: 42n,
+      bigHuge: 99_999_999_999_999_999_999n,
+      nanVal: Number.NaN,
+      infVal: Number.NEGATIVE_INFINITY,
+      when: new Date(1_700_000_000_000),
+      setVal: new Set(['a', undefined]),
+      mapVal: new Map<string, unknown>([
+        ['kept', 1],
+        ['dropped', undefined]
+      ]),
+      refA: sharedTag,
+      refB: sharedTag,
+      cycle: circularObj
+    })
+    assert.equal(findStrictJsonViolation(cloneAsAdvancedIpc(cleanedComplex)), null)
+    assert.deepEqual((cleanedComplex as Record<string, unknown>).refA, { tag: 'shared-dag-ref' })
+    assert.deepEqual((cleanedComplex as Record<string, unknown>).refB, { tag: 'shared-dag-ref' })
+    assert.equal((cleanedComplex as Record<string, unknown>).bigSafe, 42)
+    assert.equal((cleanedComplex as Record<string, unknown>).bigHuge, '99999999999999999999')
+
+    const cleanedDirtySnap = ensureSafeInboxSnapshot(dirtyInMemorySnapshot)
+    assert.equal(findStrictJsonViolation(cloneAsAdvancedIpc(cleanedDirtySnap)), null)
+    assert.equal(cleanedDirtySnap.items.length, 1)
+    assert.equal(cleanedDirtySnap.items[0].askedAt, 1_700_000_000_000)
+    assert.equal(cleanedDirtySnap.items[0].updatedAt, 0)
+    assert.equal(cleanedDirtySnap.lastSyncedAt, null)
+    assert.deepEqual(cleanedDirtySnap.partialWarnings, ['ok-warning'])
+
+    // JSON-stored cached snapshot for mockHost cold-start hydration test
+    const coldCachedSnapshot = {
+      items: [makeItemForDirtyCache()],
+      activePipelines: [],
+      lastSyncedAt: null,
+      pollError: null,
+      partialWarnings: ['ok-warning'],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    }
+
+    function makeItemForDirtyCache() {
+      return {
+        uid: 'cached-dirty-1',
+        number: 7,
+        botId: 'bot-dev',
+        botName: 'dev-bot',
+        chatId: '00000000-0000-4000-8000-000000000007',
+        title: '[PROJ-7] Cached item during cold start',
+        context: 'Cached context',
+        questions: [],
+        externalLinks: [],
+        version: 1,
+        askEventId: 'ev-7',
+        askedAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_700_000_050_000 })
+    const host = mockHost({
+      storage: {
+        [STORAGE_KEY_CACHED]: coldCachedSnapshot as unknown as import('orca/worker').JsonValue
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // 1. Cold-start getState while first poll is still in flight
+      const coldState = await worker.request('inbox.getState')
+      const coldOverAdvancedIpc = cloneAsAdvancedIpc(coldState)
+      assert.equal(
+        findStrictJsonViolation(coldOverAdvancedIpc),
+        null,
+        'Cold-start inbox.getState must return a 100% strict JSON InboxSnapshot'
+      )
+      assert.equal(coldState.items.length, 1)
+      assert.equal(coldState.lastSyncedAt, null)
+
+      // 2. Release live poll with unrecommended question (decisions + show events merge)
+      releaseFirstPoll()
+      await flushAsync()
+
+      const liveState = await worker.request('inbox.getState')
+      const liveOverAdvancedIpc = cloneAsAdvancedIpc(liveState)
+      assert.equal(
+        findStrictJsonViolation(liveOverAdvancedIpc),
+        null,
+        'Live inbox.getState after mergeQuestionDetails without recommended must contain zero undefined properties'
+      )
+      assert.equal(liveState.items.length, 1)
+      assert.equal(liveState.items[0].uid, 'uid-no-rec')
+      assert.equal('recommended' in liveState.items[0].questions[0], false)
+      assert.equal(liveState.items[0].questions[0].options[0].detail, 'Execute immediately')
+
+      // Also verify broadcasted `inbox.updated` payloads are 100% strict JSON
+      for (const post of worker.posts) {
+        if (post.event === 'inbox.updated') {
+          assert.equal(
+            findStrictJsonViolation(cloneAsAdvancedIpc(post.payload)),
+            null,
+            'Broadcasted inbox.updated payload must also be 100% strict JSON'
+          )
+        }
+      }
+    } finally {
+      await worker.deactivate()
+    }
+
+    // 3. Direct custom OrcaWorkerApi test where storage.get returns raw unserialized BigInt/NaN/undefined in-memory object
+    const handlerHolder: { getState: (() => Promise<unknown>) | null } = { getState: null }
+    const rawOrcaStub = {
+      host: { has: () => false, call: async () => ({}) },
+      storage: {
+        get: async () => dirtyInMemorySnapshot as unknown as import('orca/worker').JsonValue,
+        set: async () => {}
+      },
+      settings: {
+        get: async () => ({ pollIntervalSeconds: 15, notificationsEnabled: true }),
+        set: async () => {},
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: () => Promise<unknown>) => {
+          if (name === 'inbox.getState') {
+            handlerHolder.getState = fn
+          }
+          return { dispose() {} }
+        },
+        post: () => {}
+      },
+      commands: {
+        register: () => ({ dispose() {} })
+      },
+      log: () => {}
+    } as unknown as OrcaWorkerApi
+
+    const teardownRaw = workerModule.createInboxWorker(rawOrcaStub, {
+      isCheckMode: true,
+      now: () => 1_700_000_060_000
+    })
+    assert.ok(handlerHolder.getState)
+    const rawHydrated = await handlerHolder.getState()
+    assert.equal(
+      findStrictJsonViolation(cloneAsAdvancedIpc(rawHydrated)),
+      null,
+      'Direct in-memory dirty storage hydration via inbox.getState must yield strict JSON'
+    )
+    // Even if invoked right as teardown/deactivate runs, handler still returns valid strict JSON snapshot
+    teardownRaw()
+    const afterTeardown = await handlerHolder.getState()
+    assert.equal(findStrictJsonViolation(cloneAsAdvancedIpc(afterTeardown)), null)
   })
 })

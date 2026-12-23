@@ -9,6 +9,7 @@ import {
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
+  ensureSafeInboxSnapshot,
   extractBotHomeWorkingSignals,
   extractOrchestrationRecords,
   extractTaskKey,
@@ -21,6 +22,7 @@ import {
   parseSettings,
   parseTitleBotPrefix,
   reconcileRepliedSnapshots,
+  sanitizeJsonValue,
   selectItemsToNotify,
   sortInboxItems,
   toEpochMs,
@@ -263,22 +265,6 @@ function parseStoredRecord<T>(raw: JsonValue | null): Record<string, T> {
   return raw as Record<string, T>
 }
 
-function normalizeCachedRelayChain(rawChain: unknown): RelayNode[] | undefined {
-  if (!Array.isArray(rawChain)) {
-    return undefined
-  }
-  return rawChain.map((node) => {
-    if (!node || typeof node !== 'object') {
-      return node as RelayNode
-    }
-    const rec = node as Record<string, unknown>
-    if (rec.visualState === 'active') {
-      return { ...(rec as RelayNode), visualState: 'working' }
-    }
-    return node as RelayNode
-  })
-}
-
 function parseStoredSnapshot(
   raw: JsonValue | null,
   settings: PluginSettingsValues
@@ -290,43 +276,7 @@ function parseStoredSnapshot(
   if (!Array.isArray(obj.items)) {
     return null
   }
-  const items = (obj.items as InboxItem[]).map((item) =>
-    item && typeof item === 'object' && Array.isArray(item.relayChain)
-      ? { ...item, relayChain: normalizeCachedRelayChain(item.relayChain) }
-      : item
-  )
-  const activePipelines = Array.isArray(obj.activePipelines)
-    ? (obj.activePipelines as ActivePipelineItem[]).map((pipe) =>
-        pipe && typeof pipe === 'object'
-          ? { ...pipe, relayChain: normalizeCachedRelayChain(pipe.relayChain) ?? [] }
-          : pipe
-      )
-    : []
-  const completedPipelines = Array.isArray(obj.completedPipelines)
-    ? (obj.completedPipelines as CompletedPipelineItem[]).map((pipe) =>
-        pipe && typeof pipe === 'object'
-          ? { ...pipe, relayChain: normalizeCachedRelayChain(pipe.relayChain) ?? [] }
-          : pipe
-      )
-    : []
-  return {
-    items,
-    activePipelines,
-    completedPipelines,
-    lastSyncedAt: typeof obj.lastSyncedAt === 'number' ? obj.lastSyncedAt : null,
-    pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
-    partialWarnings: Array.isArray(obj.partialWarnings)
-      ? obj.partialWarnings.filter((w): w is string => typeof w === 'string')
-      : [],
-    pollIntervalSeconds:
-      typeof obj.pollIntervalSeconds === 'number'
-        ? obj.pollIntervalSeconds
-        : settings.pollIntervalSeconds,
-    notificationsEnabled:
-      typeof obj.notificationsEnabled === 'boolean'
-        ? obj.notificationsEnabled
-        : settings.notificationsEnabled
-  }
+  return ensureSafeInboxSnapshot(obj, settings)
 }
 
 function shortErrorForLog(err: unknown): string {
@@ -602,12 +552,23 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const safeStorageSet = async (key: string, value: JsonValue): Promise<void> => {
     try {
-      await orca.storage.set(key, value)
+      await orca.storage.set(key, sanitizeJsonValue(value))
     } catch (err) {
       if (isHostError(err) && isPermissionErrorCode(err.code)) {
         throw err
       }
       orca.log(`needs-you-inbox: storage.set(${key}) failed (${shortErrorForLog(err)})`)
+    }
+  }
+
+  const safePostSnapshot = (snapshot: InboxSnapshot): void => {
+    if (disposed) {
+      return
+    }
+    try {
+      orca.panels.post('inbox.updated', ensureSafeInboxSnapshot(snapshot, currentSettings))
+    } catch (err) {
+      orca.log(`needs-you-inbox: panels.post(inbox.updated) failed (${shortErrorForLog(err)})`)
     }
   }
 
@@ -1676,16 +1637,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           orca.log(`needs-you-inbox: token badge aggregation skipped (${shortErrorForLog(tokErr)})`)
         }
 
-        currentSnapshot = nextSnapshot
+        const safeNextSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
+        currentSnapshot = safeNextSnapshot
         await safeStorageSet(
           STORAGE_KEY_CACHED,
-          truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
+          truncateSnapshotForCache(safeNextSnapshot) as unknown as JsonValue
         )
-        await safeUpdateStatusBar(nextSnapshot)
-        if (!disposed) {
-          orca.panels.post('inbox.updated', nextSnapshot)
-        }
-        return nextSnapshot
+        await safeUpdateStatusBar(safeNextSnapshot)
+        safePostSnapshot(safeNextSnapshot)
+        return safeNextSnapshot
       })
     } catch (err) {
       if (disposed || lifecycleController.signal.aborted) {
@@ -1720,20 +1680,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
           notificationsEnabled: currentSettings.notificationsEnabled
         }
-        currentSnapshot = nextSnapshot
+        const safeErrSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
+        currentSnapshot = safeErrSnapshot
         try {
           await safeStorageSet(
             STORAGE_KEY_CACHED,
-            truncateSnapshotForCache(nextSnapshot) as unknown as JsonValue
+            truncateSnapshotForCache(safeErrSnapshot) as unknown as JsonValue
           )
         } catch {
           // Permission error already captured in pollError
         }
-        await safeUpdateStatusBar(nextSnapshot)
-        if (!disposed) {
-          orca.panels.post('inbox.updated', nextSnapshot)
-        }
-        return nextSnapshot
+        await safeUpdateStatusBar(safeErrSnapshot)
+        safePostSnapshot(safeErrSnapshot)
+        return safeErrSnapshot
       })
     } finally {
       clearTimeout(budgetTimer)
@@ -1826,19 +1785,20 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         latestRepliedSnapshots = nextReplied
         await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
 
-        const updatedSnapshot: InboxSnapshot = {
-          ...currentSnapshot,
-          items: currentSnapshot.items.filter((item) => item.uid !== uid)
-        }
+        const updatedSnapshot = ensureSafeInboxSnapshot(
+          {
+            ...currentSnapshot,
+            items: currentSnapshot.items.filter((item) => item.uid !== uid)
+          },
+          currentSettings
+        )
         currentSnapshot = updatedSnapshot
         await safeStorageSet(
           STORAGE_KEY_CACHED,
           truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
         )
         await safeUpdateStatusBar(updatedSnapshot)
-        if (!disposed) {
-          orca.panels.post('inbox.updated', updatedSnapshot)
-        }
+        safePostSnapshot(updatedSnapshot)
         return updatedSnapshot
       })
     }
@@ -2401,41 +2361,59 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return { avatars }
   }
 
-  // Register panel RPC handlers.
+  // Register panel RPC handlers (all outputs strictly sanitized to plain JSON values).
   disposables.push(
     orca.panels.handle('inbox.getState', async () => {
-      await initializeState()
-      return currentSnapshot
+      try {
+        if (!disposed) {
+          await initializeState()
+        }
+        return ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+      } catch (err) {
+        orca.log(`needs-you-inbox: getState fallback (${shortErrorForLog(err)})`)
+        return ensureSafeInboxSnapshot(
+          {
+            ...(currentSnapshot && typeof currentSnapshot === 'object' ? currentSnapshot : {}),
+            pollError: currentSnapshot?.pollError ?? toUserErrorMessage(err)
+          },
+          currentSettings
+        )
+      }
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.refresh', async () => {
-      return pollOnce()
+      const snap = await pollOnce()
+      return ensureSafeInboxSnapshot(snap, currentSettings)
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.submitReply', async (input, context) => {
-      return submitReply(input, context.signal)
+      const res = await submitReply(input, context.signal)
+      return sanitizeJsonValue({
+        ...res,
+        snapshot: ensureSafeInboxSnapshot(res.snapshot, currentSettings)
+      })
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.openChat', async (input, context) => {
-      return openChat(input.botId, input.chatId, context.signal)
+      return sanitizeJsonValue(await openChat(input.botId, input.chatId, context.signal))
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.focusWorker', async (input, context) => {
-      return focusWorker(input, context.signal)
+      return sanitizeJsonValue(await focusWorker(input, context.signal))
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.getBotAvatars', async (input) => {
-      return getBotAvatars(input)
+      return sanitizeJsonValue(await getBotAvatars(input))
     })
   )
 
@@ -2457,24 +2435,25 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         ...currentSettings,
         pollIntervalSeconds: nextSec
       }
-      currentSnapshot = {
-        ...currentSnapshot,
-        pollIntervalSeconds: nextSec
-      }
+      currentSnapshot = ensureSafeInboxSnapshot(
+        {
+          ...currentSnapshot,
+          pollIntervalSeconds: nextSec
+        },
+        currentSettings
+      )
       await safeStorageSet(
         STORAGE_KEY_CACHED,
         truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
       )
-      if (!disposed) {
-        orca.panels.post('inbox.updated', currentSnapshot)
-      }
+      safePostSnapshot(currentSnapshot)
     })
     scheduleNextPoll()
-    return {
+    return sanitizeJsonValue({
       ok: true,
       pollIntervalSeconds: nextSec,
-      snapshot: currentSnapshot
-    }
+      snapshot: ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+    })
   }
 
   const findTargetByPipelineKey = (pipelineKey: string): TokenPipelineTarget | null => {
@@ -2556,15 +2535,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       return pipe
     })
     if (changed) {
-      currentSnapshot = {
-        ...currentSnapshot,
-        items: nextItems,
-        activePipelines: nextActive,
-        completedPipelines: nextCompleted
-      }
-      if (!disposed) {
-        orca.panels.post('inbox.updated', currentSnapshot)
-      }
+      currentSnapshot = ensureSafeInboxSnapshot(
+        {
+          ...currentSnapshot,
+          items: nextItems,
+          activePipelines: nextActive,
+          completedPipelines: nextCompleted
+        },
+        currentSettings
+      )
+      safePostSnapshot(currentSnapshot)
     }
   }
 
@@ -2723,25 +2703,25 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   disposables.push(
     orca.panels.handle('inbox.getTokenDiagnosis', async (input) => {
-      return getTokenDiagnosis(input)
+      return sanitizeJsonValue(await getTokenDiagnosis(input))
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.copyDiagnosticPrompt', async (input) => {
-      return copyDiagnosticPrompt(input)
+      return sanitizeJsonValue(await copyDiagnosticPrompt(input))
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.launchOptimizationChat', async (input, context) => {
-      return launchOptimizationChat(input, context.signal)
+      return sanitizeJsonValue(await launchOptimizationChat(input, context.signal))
     })
   )
 
   disposables.push(
     orca.panels.handle('inbox.setPollInterval', async (input) => {
-      return setPollInterval(input)
+      return sanitizeJsonValue(await setPollInterval(input))
     })
   )
 
@@ -2772,18 +2752,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             if (disposed) {
               return
             }
-            currentSnapshot = {
-              ...currentSnapshot,
-              pollIntervalSeconds: nextSettings.pollIntervalSeconds,
-              notificationsEnabled: nextSettings.notificationsEnabled
-            }
+            currentSnapshot = ensureSafeInboxSnapshot(
+              {
+                ...currentSnapshot,
+                pollIntervalSeconds: nextSettings.pollIntervalSeconds,
+                notificationsEnabled: nextSettings.notificationsEnabled
+              },
+              nextSettings
+            )
             await safeStorageSet(
               STORAGE_KEY_CACHED,
               truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
             )
-            if (!disposed) {
-              orca.panels.post('inbox.updated', currentSnapshot)
-            }
+            safePostSnapshot(currentSnapshot)
           })
           scheduleNextPoll()
         } catch (err) {

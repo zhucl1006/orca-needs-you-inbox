@@ -29,7 +29,6 @@
 ## 4. Anti-Patterns & Guardrails
 - **严禁将 Base64 头像塞入轮询广播快照或本地持久化存储**：头像仅允许通过独立按需 RPC `inbox.getBotAvatars`（Worker 侧按 `mtimeMs` 内存缓存，面板侧单次拉取）传递，绝不写入 `InboxSnapshot` 或 `STORAGE_KEY_CACHED`。
 - **严禁从长正文提取任务单号或跨前缀串台**：`extractTaskKey` 仅扫描单行结构化标题与分支名，严禁扫描长正文；存在会话边但上游关联异单时必须严格截断。
-- **严禁让静态 `waiting` 假转圈或截断 `description` 当等待说明**：仅真 `working` 会话或挂载 `running` 子 Worker 的当前轮次节点可展示动态旋转指示；`waitingNote` 仅读取 `rawItem.wait`。
 - **严禁折叠接力链 `+N 站`、引入横向滚动条或单击节点直接跳走屏幕**：接力链必须流式折行全量展示；仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile`/`spawn(..., { shell: false })`；面板动态文本经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI / SQLite 解析前须以本机实跑输出核对；声明无参/可选参 RPC 须写 `{ input: T | undefined; output: R }`。
@@ -42,3 +41,4 @@
 - [防复发] 禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片 → 突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`（JS 端显式校验有限数值防 `null < N` 隐式转换），模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`。
 - [防复发] 禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效 → Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉。
 - [防复发] 禁止同名 nodeLabel 跨多轮返修/子 Worker 聚合 nodeCallsBreakdown 时丢失单会话峰值或由面板用全局 peakNodeCalls/节点累加值反推告警，亦禁止 panel.test.ts 手写 token-diagnostics.ts 未实际产出的可选字段 → 必须由生产者产出单会话 peakSessionCalls 与 tone 并经 Worker→Panel 真实产物联调单测校验（根因：R1+R2 各 15 呼合并为 30 呼误报单会话超限且被手写 Mock 掩盖）。
+- [防复发] 禁止在 Panel RPC 返回值、广播快照或存储负载中残留值为 `undefined` 的对象自有属性、非有限数值（`NaN`/`±Infinity`）、`BigInt` 或非 Plain Object，亦禁止面板在持有有效快照时因页签恢复/刷新瞬态异常清空界面或裸露桥接英文报错 → Worker 全出口须经 `sanitizeJsonValue` / `ensureSafeInboxSnapshot` 清洗，`panel` 须具备有界短退避单飞重试与既有快照温和保活（根因：桌面宿主走 V8 Structured Clone IPC 保留 `{ recommended: undefined }` 等属性后被 `PluginPanelBridge` 的 `z.json()` 拒绝并抛出 `answered with a non-JSON value`）。

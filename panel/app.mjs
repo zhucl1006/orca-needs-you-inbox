@@ -321,6 +321,18 @@ function bootstrapPanel() {
     }
   })
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      void ctrl.resume()
+    }
+  })
+
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted) {
+      void ctrl.resume()
+    }
+  })
+
   window.addEventListener('pagehide', () => {
     ctrl.dispose()
   })
