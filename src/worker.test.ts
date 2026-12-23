@@ -4,6 +4,7 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test } from 'orca/testing'
+import * as cliModule from './cli.ts'
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
@@ -906,7 +907,8 @@ describe('worker & domain behavior', () => {
   })
 
   test('AC-01 (P1-1): enforces per-poll total budget across multi-wave bots, aborts in-flight CLI, preserves healthy bots, and sets degraded statusBar', async () => {
-    assert.equal(workerModule.POLL_TOTAL_BUDGET_MS, 20_000)
+    assert.equal(workerModule.POLL_CONCURRENCY, 10)
+    assert.equal(workerModule.POLL_TOTAL_BUDGET_MS, 60_000)
     const bots = Array.from({ length: 12 }, (_, idx) => ({
       id: `bot-${idx + 1}`,
       name: `worker-bot-${idx + 1}`,
@@ -955,6 +957,7 @@ describe('worker & domain behavior', () => {
 
     workerModule.setWorkerTestDeps({
       cliRunner: runner,
+      pollConcurrency: 4,
       pollTotalBudgetMs: 90,
       pollCliTimeoutMs: 500
     })
@@ -9356,6 +9359,671 @@ describe('ORCA-27 AGENTS.md rule crystallization & safe write Worker RPCs', () =
       await worker.deactivate()
       workerModule.deactivate()
       workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('BUG-30 AC-01: resolves Windows Orca CLI without hitting Electron desktop orca.exe, strips ELECTRON_RUN_AS_NODE, sets windowsHide: true, and preserves macOS/Linux behavior', async () => {
+    const resolveBinary = (
+      cliModule as unknown as {
+        resolveOrcaCliBinary?: (opts?: Record<string, unknown>) => string
+      }
+    ).resolveOrcaCliBinary
+    const buildChildEnv = (
+      cliModule as unknown as {
+        buildCliChildEnv?: (
+          baseEnv?: Record<string, string | undefined>
+        ) => Record<string, string | undefined>
+      }
+    ).buildCliChildEnv
+
+    assert.equal(typeof resolveBinary, 'function', 'resolveOrcaCliBinary must be exported')
+    assert.equal(typeof buildChildEnv, 'function', 'buildCliChildEnv must be exported')
+
+    // 1. Issue #19 exact Windows scenario: cwd & execPath in Orca install root with desktop orca.exe
+    const winRoot = 'C:\\Users\\dev\\AppData\\Local\\Programs\\orca'
+    const winDesktopExe = `${winRoot}\\orca.exe`
+    const winCliExe = `${winRoot}\\resources\\bin\\orca.exe`
+    const winExisting1 = new Set([
+      winDesktopExe.toLowerCase(),
+      `${winRoot}\\resources\\app.asar`.toLowerCase(),
+      winCliExe.toLowerCase()
+    ])
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: winDesktopExe,
+        cwd: winRoot,
+        env: {},
+        fileExists: (p: string) => winExisting1.has(p.toLowerCase())
+      }),
+      winCliExe,
+      'win32 must resolve resources\\bin\\orca.exe instead of bare orca / desktop orca.exe'
+    )
+
+    // 2. ORCA_CLI_COMMAND priority & anti-desktop guard if ORCA_CLI_COMMAND accidentally points to desktop root orca.exe
+    const customCliExe = 'D:\\OrcaCustom\\cli\\orca.exe'
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: winDesktopExe,
+        cwd: winRoot,
+        env: { ORCA_CLI_COMMAND: customCliExe },
+        fileExists: (p: string) =>
+          p.toLowerCase() === customCliExe.toLowerCase() || winExisting1.has(p.toLowerCase())
+      }),
+      customCliExe,
+      'ORCA_CLI_COMMAND must take top priority when pointing to a valid CLI binary'
+    )
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: winDesktopExe,
+        cwd: winRoot,
+        env: { ORCA_CLI_COMMAND: winDesktopExe },
+        fileExists: (p: string) => winExisting1.has(p.toLowerCase())
+      }),
+      winCliExe,
+      'ORCA_CLI_COMMAND pointing to Electron desktop root orca.exe must redirect to resources\\bin\\orca.exe'
+    )
+
+    // 3. LOCALAPPDATA / PROGRAMFILES inference when execPath & cwd are unrelated
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },
+        fileExists: (p: string) => p.toLowerCase() === winCliExe.toLowerCase()
+      }),
+      winCliExe,
+      'win32 must infer %LOCALAPPDATA%\\Programs\\orca\\resources\\bin\\orca.exe'
+    )
+
+    // 4. PATH same-name desktop collision avoidance & broken-install desktop GUI launch prevention
+    const desktopOnPath = 'D:\\Apps\\OrcaDesktop'
+    const realCliOnPath = 'D:\\Tools\\orca-cli\\orca.exe'
+    const pathSet = new Set([
+      `${desktopOnPath}\\orca.exe`.toLowerCase(),
+      `${desktopOnPath}\\resources\\electron.asar`.toLowerCase(),
+      realCliOnPath.toLowerCase()
+    ])
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: desktopOnPath,
+        env: { Path: `"${desktopOnPath}";D:\\Tools\\orca-cli` },
+        fileExists: (p: string) => pathSet.has(p.toLowerCase())
+      }),
+      realCliOnPath,
+      'win32 PATH scan must skip Electron desktop orca.exe and resolve real CLI orca.exe'
+    )
+
+    const brokenDesktopOnly = new Set([
+      winDesktopExe.toLowerCase(),
+      `${winRoot}\\resources\\app.asar`.toLowerCase()
+    ])
+    assert.equal(
+      resolveBinary!({
+        platform: 'win32',
+        execPath: winDesktopExe,
+        cwd: winRoot,
+        env: { PATH: 'C:\\Windows\\System32' },
+        fileExists: (p: string) => brokenDesktopOnly.has(p.toLowerCase())
+      }),
+      winCliExe,
+      'when desktop orca.exe is in cwd/execPath and no CLI exists anywhere, must not return bare orca.exe that would spawn desktop GUI'
+    )
+
+    // 5. macOS / Linux zero regression
+    assert.equal(
+      resolveBinary!({
+        platform: 'darwin',
+        command: '  /opt/custom/orca-bin  ',
+        env: { ORCA_CLI_COMMAND: '/Applications/Orca.app/Contents/Resources/bin/orca' },
+        fileExists: () => true
+      }),
+      '/opt/custom/orca-bin'
+    )
+    assert.equal(
+      resolveBinary!({
+        platform: 'darwin',
+        env: { ORCA_CLI_COMMAND: '/Applications/Orca.app/Contents/Resources/bin/orca' },
+        fileExists: (p: string) => p === '/Applications/Orca.app/Contents/Resources/bin/orca'
+      }),
+      '/Applications/Orca.app/Contents/Resources/bin/orca'
+    )
+    assert.equal(
+      resolveBinary!({
+        platform: 'linux',
+        env: {},
+        fileExists: () => false
+      }),
+      'orca'
+    )
+
+    // 6. Child env strips ELECTRON_RUN_AS_NODE case-insensitively and omits undefined values
+    const cleanedEnv = buildChildEnv!({
+      PATH: 'C:\\Windows\\System32',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+      EMPTY_UNDEF: undefined
+    })
+    assert.equal('ELECTRON_RUN_AS_NODE' in cleanedEnv, false)
+    assert.equal('electron_run_as_node' in cleanedEnv, false)
+    assert.equal('EMPTY_UNDEF' in cleanedEnv, false)
+    assert.equal(cleanedEnv.PATH, 'C:\\Windows\\System32')
+
+    // 7. execFile options spy: verifies windowsHide: true, shell: false, and stripped env
+    let capturedExecOpts: Record<string, unknown> | null = null
+    let capturedBinary = ''
+    const spyRunner = createNodeCliRunner({
+      platform: 'win32',
+      execPath: winDesktopExe,
+      cwd: winRoot,
+      env: { PATH: 'C:\\Windows\\System32', ELECTRON_RUN_AS_NODE: '1' },
+      fileExists: (p: string) => winExisting1.has(p.toLowerCase()),
+      execFileFn: ((file: string, _args: readonly string[], opts: Record<string, unknown>, cb: (err: null, stdout: string, stderr: string) => void) => {
+        capturedBinary = file
+        capturedExecOpts = opts
+        cb(null, JSON.stringify({ ok: true, result: { bots: [] } }), '')
+      }) as unknown as never
+    } as Record<string, unknown>)
+    const spyRes = await runOrcaJson<{ bots: unknown[] }>(spyRunner, ['bot', 'list', '--json'], {
+      timeoutMs: 3000
+    })
+    assert.equal(spyRes.ok, true)
+    assert.equal(capturedBinary, winCliExe)
+    assert.equal(capturedExecOpts?.['windowsHide'], true)
+    assert.equal(capturedExecOpts?.['shell'], false)
+    assert.equal(
+      ((capturedExecOpts?.['env'] as Record<string, unknown>) ?? {})['ELECTRON_RUN_AS_NODE'],
+      undefined
+    )
+
+    // 8. Real subprocess end-to-end Worker poll with trap desktop orca.exe vs resources/bin/orca.exe and ELECTRON_RUN_AS_NODE=1
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-bug30-win32-'))
+    try {
+      const desktopTrapPath = path.join(tmpRoot, 'orca.exe')
+      const resourcesBinDir = path.join(tmpRoot, 'resources', 'bin')
+      await fs.mkdir(resourcesBinDir, { recursive: true })
+      await fs.writeFile(path.join(tmpRoot, 'resources', 'app.asar'), 'stub', 'utf8')
+
+      const shebang = `#!${process.execPath}\n`
+      await fs.writeFile(
+        desktopTrapPath,
+        `${shebang}process.stderr.write("Error: Cannot find module 'C:\\\\Users\\\\dev\\\\AppData\\\\Local\\\\Programs\\\\orca\\\\bot'\\n"); process.exit(1);\n`,
+        'utf8'
+      )
+      await fs.chmod(desktopTrapPath, 0o755)
+
+      const sampleItemJson = JSON.stringify(
+        makeRawItem({
+          uid: 'u-win-1',
+          number: 42,
+          title: '[PROJ-12] Windows poll verification'
+        })
+      )
+      const realCliPath = path.join(resourcesBinDir, 'orca.exe')
+      await fs.writeFile(
+        realCliPath,
+        `${shebang}
+if (process.env.ELECTRON_RUN_AS_NODE !== undefined) {
+  process.stderr.write('ELECTRON_RUN_AS_NODE leaked into CLI child process!\\n');
+  process.exit(1);
+}
+const sampleItem = ${sampleItemJson};
+const args = process.argv.slice(2);
+if (args[0] === 'bot' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-win', name: 'win-bot', paused: false }] } }));
+} else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { items: [sampleItem], nextCursor: null } }));
+} else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { item: sampleItem, events: [] } }));
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, result: { messages: [], worktrees: [], chats: [], terminals: [] } }));
+}
+`,
+        'utf8'
+      )
+      await fs.chmod(realCliPath, 0o755)
+
+      const realWinSimRunner = createNodeCliRunner({
+        platform: 'win32',
+        execPath: desktopTrapPath,
+        cwd: tmpRoot,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ORCA_CLI_COMMAND: '' }
+      } as Record<string, unknown>)
+
+      workerModule.setWorkerTestDeps({ cliRunner: realWinSimRunner })
+      const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        const snap = await worker.request('inbox.refresh')
+        assert.equal(snap.pollError, null, `expected clean poll, got: ${snap.pollError}`)
+        assert.equal(snap.items.length, 1)
+        assert.equal(snap.items[0].uid, 'u-win-1')
+      } finally {
+        await worker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('BUG-30 AC-02: completes 72+ bot polling at concurrency 10 within expanded budget without truncation, isolates single-bot failures, and adaptively scales budget for 150 bots', async () => {
+    assert.equal(workerModule.POLL_CONCURRENCY, 10)
+    assert.equal(workerModule.POLL_TOTAL_BUDGET_MS, 60_000)
+
+    const computeAdaptive = (
+      workerModule as unknown as {
+        computeAdaptivePollBudgetMs?: (
+          botCount: number,
+          concurrency?: number,
+          baseBudgetMs?: number
+        ) => number
+      }
+    ).computeAdaptivePollBudgetMs
+    assert.equal(
+      typeof computeAdaptive,
+      'function',
+      'computeAdaptivePollBudgetMs must be exported'
+    )
+    assert.equal(computeAdaptive!(72, 10, 60_000), 60_000)
+    assert.equal(computeAdaptive!(150, 10, 60_000), 82_500)
+    assert.equal(computeAdaptive!(500, 10, 60_000), 120_000)
+
+    // 1. 72 Bots full poll + concurrency peak verification + single-bot fault isolation
+    const bots72 = Array.from({ length: 72 }, (_, idx) => ({
+      id: `bot-${idx + 1}`,
+      name: `fleet-bot-${idx + 1}`,
+      paused: false
+    }))
+    let virtualNow = 1_700_000_000_000
+    let inFlightLists = 0
+    let peakConcurrentLists = 0
+    let injectSingleBotFaults = false
+
+    const { runner: fleetRunner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: bots72 })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botId = args[args.indexOf('--bot') + 1]
+        const botNum = Number(botId.replace('bot-', ''))
+        inFlightLists += 1
+        if (inFlightLists > peakConcurrentLists) {
+          peakConcurrentLists = inFlightLists
+        }
+        return new Promise<string>((resolve, reject) => {
+          setTimeout(() => {
+            inFlightLists -= 1
+            // Simulate ~320-450ms cumulative time across 72 bots (32,400ms total > old 20,000ms budget, < 60,000ms)
+            virtualNow += 450
+            if (injectSingleBotFaults && botNum === 37) {
+              reject(new InboxRpcError('timeout', '调用 orca CLI 超时或已取消。'))
+              return
+            }
+            if (injectSingleBotFaults && botNum === 58) {
+              resolve(
+                JSON.stringify({
+                  ok: false,
+                  error: { code: 'action_failed', message: 'bot runtime busy' }
+                })
+              )
+              return
+            }
+            const item = makeRawItem({
+              uid: `u-fleet-${botNum}`,
+              number: 1000 + botNum,
+              updatedAt: 1_700_000_000_000 + botNum
+            })
+            resolve(okJson({ items: [item], nextCursor: null }))
+          }, 6)
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        const botNum = num - 1000
+        return okJson({
+          item: makeRawItem({ uid: `u-fleet-${botNum}`, number: num }),
+          events: []
+        })
+      }
+      return okJson({ chats: [], terminals: [] })
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: fleetRunner,
+      now: () => virtualNow
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap1 = await worker.request('inbox.refresh')
+      assert.equal(snap1.pollError, null, `72-bot poll must not truncate, got: ${snap1.pollError}`)
+      assert.equal(snap1.items.length, 72, 'all 72 bots must be polled without budget truncation')
+      assert.equal(
+        peakConcurrentLists,
+        10,
+        `expected peak concurrency 10 for 72 bots, got ${peakConcurrentLists}`
+      )
+
+      // Inject single-bot timeout (bot-37) + action_failed (bot-58) on next poll:
+      // Remaining 70 bots must succeed, and prior items for unsynced bot-37 & bot-58 remain preserved!
+      injectSingleBotFaults = true
+      const snap2 = await worker.request('inbox.refresh')
+      assert.ok(snap2.pollError?.includes('部分 Bot 轮询失败'), `unexpected pollError: ${snap2.pollError}`)
+      assert.ok(snap2.pollError?.includes('fleet-bot-37'))
+      assert.ok(snap2.pollError?.includes('fleet-bot-58'))
+      assert.equal(
+        snap2.pollError?.includes('预算'),
+        false,
+        'isolated bot faults must not trigger total budget truncation'
+      )
+      assert.equal(snap2.items.length, 72, 'healthy 70 bots + 2 preserved unsynced bots retained')
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+
+    // 2. 150 Bots adaptive budget extension (>60,000ms virtual elapsed, <82,500ms adaptive budget)
+    const bots150 = Array.from({ length: 150 }, (_, idx) => ({
+      id: `mega-${idx + 1}`,
+      name: `mega-bot-${idx + 1}`,
+      paused: false
+    }))
+    let megaVirtualNow = 1_700_000_000_000
+    const { runner: megaRunner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({ bots: bots150 })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        // 150 * 480ms = 72,000ms (> 60,000ms base budget, < 82,500ms adaptive budget!)
+        megaVirtualNow += 480
+        return okJson({ items: [], nextCursor: null })
+      }
+      return okJson({ messages: [], worktrees: [], chats: [], terminals: [] })
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: megaRunner,
+      now: () => megaVirtualNow
+    })
+    const megaHost = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const megaWorker = await mountWorker(workerModule, { host: megaHost })
+    try {
+      const megaSnap = await megaWorker.request('inbox.refresh')
+      assert.equal(
+        megaSnap.pollError,
+        null,
+        `150-bot adaptive budget should complete cleanly at 72s virtual elapsed, got: ${megaSnap.pollError}`
+      )
+    } finally {
+      await megaWorker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('BUG-30 QA-R1: strips wrapping quotes/whitespace from env CLI paths and guards non-finite/non-positive concurrency & budget inputs against 0-worker skips', async () => {
+    const resolveBinary = cliModule.resolveOrcaCliBinary
+    const mapConcurrent = cliModule.mapWithConcurrency
+    const computeAdaptive = workerModule.computeAdaptivePollBudgetMs
+
+    // 1. B1: Quoted & spaced ORCA_CLI_COMMAND, ORCA_CLI_BIN_DIR, LOCALAPPDATA, PROGRAMFILES, PROGRAMFILES(X86), and empty quotes fallback
+    const quotedCliExe = 'D:\\My Tools\\Orca CLI\\orca.exe'
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: { ORCA_CLI_COMMAND: `"${quotedCliExe}"` },
+        fileExists: (p: string) => p === quotedCliExe
+      }),
+      quotedCliExe,
+      'double-quoted ORCA_CLI_COMMAND with spaces must resolve cleanly'
+    )
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: { ORCA_CLI_COMMAND: `  '${quotedCliExe}'  ` },
+        fileExists: (p: string) => p === quotedCliExe
+      }),
+      quotedCliExe,
+      'single-quoted and padded ORCA_CLI_COMMAND with spaces must resolve cleanly'
+    )
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        env: { ORCA_CLI_COMMAND: '"D:\\\\My Tools\\\\Orca CLI\\\\orca.exe"' },
+        fileExists: (p: string) => p === quotedCliExe
+      }),
+      quotedCliExe,
+      'double-backslash quoted ORCA_CLI_COMMAND from .env/JSON must normalize and resolve cleanly'
+    )
+    assert.equal(
+      resolveBinary({
+        platform: 'darwin',
+        command: ' "./local-bin/orca" '
+      }),
+      './local-bin/orca',
+      'explicit relative ./ prefix must be preserved after quote stripping'
+    )
+
+    const binDirWithSpaces = 'E:\\Shared Tools\\Orca CLI Bin'
+    const binDirExe = `${binDirWithSpaces}\\orca.exe`
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: {
+          ORCA_CLI_COMMAND: '  ""  ',
+          ORCA_CLI_BIN_DIR: `  "${binDirWithSpaces}"  `
+        },
+        fileExists: (p: string) => p === binDirExe
+      }),
+      binDirExe,
+      'empty-quoted ORCA_CLI_COMMAND must fall through to double-quoted ORCA_CLI_BIN_DIR'
+    )
+
+    const localAppDir = 'C:\\Users\\dev user\\AppData\\Local'
+    const localAppCli = `${localAppDir}\\Programs\\orca\\resources\\bin\\orca.exe`
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: {
+          ORCA_CLI_COMMAND: "''",
+          ORCA_CLI_BIN_DIR: '""',
+          LOCALAPPDATA: `"${localAppDir}"`
+        },
+        fileExists: (p: string) => p === localAppCli
+      }),
+      localAppCli,
+      'quoted LOCALAPPDATA with spaces must infer Programs\\orca\\resources\\bin\\orca.exe'
+    )
+
+    const pfDir = 'D:\\Custom Program Files'
+    const pfCli = `${pfDir}\\Orca\\resources\\bin\\orca.exe`
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: {
+          LOCALAPPDATA: '""',
+          PROGRAMFILES: `  "${pfDir}"  `
+        },
+        fileExists: (p: string) => p === pfCli
+      }),
+      pfCli,
+      'quoted PROGRAMFILES with spaces must infer Orca\\resources\\bin\\orca.exe'
+    )
+
+    const pf86Dir = 'C:\\Program Files (x86)'
+    const pf86Cli = `${pf86Dir}\\Orca\\resources\\bin\\orca.exe`
+    assert.equal(
+      resolveBinary({
+        platform: 'win32',
+        execPath: 'C:\\Windows\\System32\\node.exe',
+        cwd: 'C:\\Workspace\\demo',
+        env: {
+          PROGRAMFILES: "''",
+          'PROGRAMFILES(X86)': `'${pf86Dir}'`
+        },
+        fileExists: (p: string) => p === pf86Cli
+      }),
+      pf86Cli,
+      'single-quoted PROGRAMFILES(X86) must infer Orca\\resources\\bin\\orca.exe'
+    )
+
+    assert.equal(
+      resolveBinary({
+        platform: 'darwin',
+        env: { ORCA_CLI_COMMAND: '"/Applications/Orca App/Contents/Resources/bin/orca"' },
+        fileExists: (p: string) => p === '/Applications/Orca App/Contents/Resources/bin/orca'
+      }),
+      '/Applications/Orca App/Contents/Resources/bin/orca',
+      'quoted ORCA_CLI_COMMAND on macOS/Linux must also strip wrapping quotes'
+    )
+
+    // 2. B2: computeAdaptivePollBudgetMs guards across NaN, 0, negative, and +/-Infinity
+    assert.equal(computeAdaptive(Number.NaN), 60_000)
+    assert.equal(computeAdaptive(72, Number.NaN), 60_000)
+    assert.equal(computeAdaptive(72, 10, Number.NaN), 60_000)
+    assert.equal(computeAdaptive(0, 10, 60_000), 60_000)
+    assert.equal(computeAdaptive(-12, 10, 60_000), 60_000)
+    assert.equal(computeAdaptive(Number.POSITIVE_INFINITY, 10, 60_000), 60_000)
+    assert.equal(computeAdaptive(Number.NEGATIVE_INFINITY, 10, 60_000), 60_000)
+    assert.equal(computeAdaptive(72, 0, 60_000), 120_000)
+    assert.equal(computeAdaptive(72, -5, 60_000), 120_000)
+    assert.equal(computeAdaptive(72, Number.POSITIVE_INFINITY, 60_000), 60_000)
+    assert.equal(computeAdaptive(72, Number.NEGATIVE_INFINITY, 60_000), 60_000)
+    assert.equal(computeAdaptive(72, 10, 0), 60_000)
+    assert.equal(computeAdaptive(72, 10, -5_000), 60_000)
+    assert.equal(computeAdaptive(72, 10, Number.POSITIVE_INFINITY), 60_000)
+    assert.equal(computeAdaptive(72, 10, Number.NEGATIVE_INFINITY), 60_000)
+
+    // 3. B2: mapWithConcurrency & Worker polling never spawn 0 workers on NaN / 0 / negative / +/-Infinity
+    assert.deepEqual(
+      await mapConcurrent([], Number.NaN, async (x: number) => x * 2),
+      []
+    )
+    for (const badLimit of [
+      Number.NaN,
+      0,
+      -3,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY
+    ]) {
+      let active = 0
+      let peak = 0
+      const source = [10, 20, 30, 40]
+      const mapped = await mapConcurrent(source, badLimit, async (val, idx) => {
+        active += 1
+        if (active > peak) {
+          peak = active
+        }
+        await new Promise((r) => setTimeout(r, 2))
+        active -= 1
+        return val + idx
+      })
+      assert.deepEqual(
+        mapped,
+        [10, 21, 32, 43],
+        `mapWithConcurrency must process all items when limit=${String(badLimit)}`
+      )
+      assert.ok(
+        peak >= 1 && peak <= source.length,
+        `mapWithConcurrency peak (${peak}) must be in [1, ${source.length}] for limit=${String(badLimit)}`
+      )
+    }
+
+    const sampleBots = Array.from({ length: 12 }, (_, idx) => ({
+      id: `guard-bot-${idx + 1}`,
+      name: `guard-bot-${idx + 1}`,
+      paused: false
+    }))
+    for (const badNumeric of [
+      Number.NaN,
+      0,
+      -10,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY
+    ]) {
+      const seenBots = new Set<string>()
+      const { runner: guardRunner } = createFakeRunner((args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots: sampleBots })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          const botId = args[args.indexOf('--bot') + 1]
+          seenBots.add(botId)
+          const idx = Number(botId.replace('guard-bot-', ''))
+          return okJson({
+            items: [
+              makeRawItem({
+                uid: `u-guard-${idx}`,
+                number: 2000 + idx,
+                updatedAt: 1_700_000_000_000 + idx
+              })
+            ],
+            nextCursor: null
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+          const num = Number(args[3])
+          const idx = num - 2000
+          return okJson({
+            item: makeRawItem({ uid: `u-guard-${idx}`, number: num }),
+            events: []
+          })
+        }
+        return okJson({ messages: [], worktrees: [], chats: [], terminals: [] })
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: guardRunner,
+        pollConcurrency: badNumeric,
+        pollTotalBudgetMs: badNumeric,
+        pollCliTimeoutMs: badNumeric
+      })
+      const guardHost = mockHost({
+        settings: { pollIntervalSeconds: 60, notificationsEnabled: false }
+      })
+      const guardWorker = await mountWorker(workerModule, { host: guardHost })
+      try {
+        const snap = await guardWorker.request('inbox.refresh')
+        assert.equal(
+          snap.pollError,
+          null,
+          `poll must succeed with fallback defaults when deps numeric=${String(badNumeric)}, got: ${snap.pollError}`
+        )
+        assert.equal(
+          seenBots.size,
+          sampleBots.length,
+          `all ${sampleBots.length} bots must be scanned when deps numeric=${String(badNumeric)}`
+        )
+        assert.equal(snap.items.length, sampleBots.length)
+      } finally {
+        await guardWorker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
     }
   })
 })
