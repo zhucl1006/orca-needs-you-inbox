@@ -31,7 +31,6 @@
 - **严禁从长正文提取任务单号或跨前缀串台**：`extractTaskKey` 仅扫描单行结构化标题与分支名，严禁扫描长正文；存在会话边但上游关联异单时必须严格截断。
 - **严禁让静态 `waiting` 假转圈或截断 `description` 当等待说明**：仅真 `working` 会话或挂载 `running` 子 Worker 的当前轮次节点可展示动态旋转指示；`waitingNote` 仅读取 `rawItem.wait`。
 - **严禁折叠接力链 `+N 站`、引入横向滚动条或单击节点直接跳走屏幕**：接力链必须流式折行全量展示；仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
-- **严禁对闲置 Bot 全量轮询 `bot chats`**：`bot chats --all` 仅对活跃、活跃 `botHome` 或近 7 天前 20 条已完成链路关联 Bot 按需受限并发拉取。
 - **禁止拼接 Shell 命令或放行非 HTTP(S) / 未转义 HTML**：所有 CLI 调用必须使用 `execFile`/`spawn(..., { shell: false })`；面板动态文本经 `escapeHtml` 转义且外链经 `sanitizeExternalUrl` 白名单校验。
 - **严禁直接信任 Mock CLI Schema 或在 `PluginRequests` 使用可选属性键 `input?: T`**：新增 CLI / SQLite 解析前须以本机实跑输出核对；声明无参/可选参 RPC 须写 `{ input: T | undefined; output: R }`。
 - [防复发] 禁止在沙盒 HTML 面板 html / body 上设置 overflow-x: hidden → 必须统一使用 overflow-x: clip（Blink 下会触发滚动容器劫持导致 sticky 吸顶失效）。
@@ -42,3 +41,4 @@
 - [防复发] 模型档位分类严禁裸子串 `.includes()` 匹配 → 必须按非字母数字词边界分词匹配词元（防 `gemini-3-pro` 误命中 `mini` 被错判为 `light`）。
 - [防复发] 一键优化严禁污染原会话、直传易失效仓库选择器或遗漏敏感入参脱敏 → 须经 `orca agent launch --surface chat --focus`（`--worktree` 优先 `path:<dir>` 且失败自动无 `--worktree` 重试 1 次）新开会话；抽屉与 Prompt 入参脱敏须覆盖 `Authorization`（含 `Basic`/`Bearer`）、CLI 密码参数（`--password` 等）、裸 Token 前缀（`ghp_`/`AKIA`/JWT/`xox*-`/`sk-`）、邮箱及跨平台任意用户主目录（`/Users/<name>`、`/home/<name>`、`C:\Users\<name>`）并单行 `<=120` 字符截断。
 - [防复发] 禁止将首轮/估算帧计入单步突刺、对单轮或零缓存估算输出 `0%` 命中率、或渲染已回收空壳会话卡片 → 突刺仅统计相邻精确步骤增量，`cacheHitRate` 在 `llmCalls < 2` 或估算零缓存时须判 `null`（JS 端显式校验有限数值防 `null < N` 隐式转换），模块 5 须跳过 `unavailable`/`<=0` 呼会话并按 `(nodeLabel, provider, model)` 聚合重算且兼容数组型 `options.model`。
+- [防复发] 禁止胶囊微章与展开归因抽屉维护分裂的时间窗/目标构造、忽略 SQLite `-wal` 指纹或静态缓存详情不随胶囊签名失效 → Home Chat 时间窗须统一结合 `journal_items` 轮次起止与同会话相邻单据互斥夹逼，SQLite 账单指纹须纳入 `.db-wal`，Worker 与面板详情缓存须随 `buildTokenBadgeSignature` 变化即时失效重拉。

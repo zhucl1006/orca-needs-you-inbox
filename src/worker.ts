@@ -74,6 +74,7 @@ import {
   type SubmitReplyResult
 } from './protocol.ts'
 import {
+  buildTokenBadgeSignature,
   createTokenDiagnosticsEngine,
   type TokenDiagnosticsMetrics,
   type TokenPipelineTarget,
@@ -450,7 +451,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   let disposed = false
   const lifecycleController = new AbortController()
-  let initialized = false
+  let initPromise: Promise<void> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let activePollController: AbortController | null = null
   let inFlightPoll: Promise<InboxSnapshot> | null = null
@@ -488,6 +489,52 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   >()
   const pipelineTargetsByKey = new Map<string, TokenPipelineTarget>()
   const diagnosedDetailByKey = new Map<string, PipelineTokenDiagnosisDetail>()
+  let latestHomeChatIds = new Set<string>()
+  let latestWorktreePathById = new Map<string, string>()
+
+  const buildPipelineTarget = (params: {
+    pipelineKey: string
+    taskKey: string | null
+    title: string
+    isCompleted: boolean
+    relayChain: RelayNode[]
+    workerPods: readonly { worktreeId: string | null }[] & TokenPipelineTarget['workerPods']
+    updatedAt: number
+    itemChatId?: string | null
+    itemIsHomeChat?: boolean
+    homeChatIds?: ReadonlySet<string>
+    worktreePathById?: ReadonlyMap<string, string>
+  }): TokenPipelineTarget => {
+    const mergedHomeIds = new Set<string>(params.homeChatIds ?? latestHomeChatIds)
+    if (params.itemIsHomeChat && typeof params.itemChatId === 'string') {
+      const clean = normalizeChatId(params.itemChatId.replace(/^chat:/i, ''))
+      if (clean) mergedHomeIds.add(clean)
+    }
+    for (const node of params.relayChain) {
+      if (node.isHomeChat && typeof node.chatId === 'string') {
+        const clean = normalizeChatId(node.chatId.replace(/^chat:/i, ''))
+        if (clean) mergedHomeIds.add(clean)
+      }
+    }
+    const wtMap = params.worktreePathById ?? latestWorktreePathById
+    const selectors: string[] = []
+    for (const pod of params.workerPods) {
+      if (pod.worktreeId) {
+        selectors.push(wtMap.get(pod.worktreeId) ?? pod.worktreeId)
+      }
+    }
+    return {
+      pipelineKey: params.pipelineKey,
+      taskKey: params.taskKey,
+      title: params.title,
+      isCompleted: params.isCompleted,
+      relayChain: params.relayChain,
+      workerPods: params.workerPods,
+      homeChatIds: mergedHomeIds,
+      worktreeSelectors: selectors,
+      updatedAt: params.updatedAt
+    }
+  }
   const inFlightSubmissionsByUid = new Map<
     string,
     { submissionId: string; promise: Promise<SubmitReplyResult> }
@@ -578,32 +625,34 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   }
 
   const initializeState = async (): Promise<void> => {
-    if (initialized) {
-      return
+    if (initPromise) {
+      return initPromise
     }
-    initialized = true
-    try {
-      await loadSettings()
-      const cached = parseStoredSnapshot(
-        await safeStorageGet(STORAGE_KEY_CACHED),
-        currentSettings
-      )
-      if (cached) {
-        currentSnapshot = {
-          ...cached,
-          pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-          notificationsEnabled: currentSettings.notificationsEnabled
+    initPromise = (async () => {
+      try {
+        await loadSettings()
+        const cached = parseStoredSnapshot(
+          await safeStorageGet(STORAGE_KEY_CACHED),
+          currentSettings
+        )
+        if (cached) {
+          currentSnapshot = {
+            ...cached,
+            pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+            notificationsEnabled: currentSettings.notificationsEnabled
+          }
+        } else {
+          currentSnapshot = makeDefaultSnapshot(currentSettings)
         }
-      } else {
-        currentSnapshot = makeDefaultSnapshot(currentSettings)
+      } catch (err) {
+        currentSnapshot = {
+          ...makeDefaultSnapshot(currentSettings),
+          pollError: toUserErrorMessage(err)
+        }
       }
-    } catch (err) {
-      currentSnapshot = {
-        ...makeDefaultSnapshot(currentSettings),
-        pollError: toUserErrorMessage(err)
-      }
-    }
-    await safeUpdateStatusBar(currentSnapshot)
+      await safeUpdateStatusBar(currentSnapshot)
+    })()
+    return initPromise
   }
 
   const clearPollTimer = (): void => {
@@ -1508,61 +1557,56 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             }
           }
 
-          const collectSelectors = (pods: readonly { worktreeId: string | null }[] | undefined): string[] => {
-            const out: string[] = []
-            for (const pod of pods ?? []) {
-              if (pod.worktreeId) {
-                const pathSel = worktreePathById.get(pod.worktreeId)
-                out.push(pathSel ?? pod.worktreeId)
-              }
-            }
-            return out
-          }
+          latestHomeChatIds = homeChatIds
+          latestWorktreePathById = worktreePathById
+          pipelineTargetsByKey.clear()
 
           const targets: TokenPipelineTarget[] = []
           for (const item of nextSnapshot.items) {
             const pKey = item.pipelineKey ?? `needs:${item.uid}`
-            const target: TokenPipelineTarget = {
+            const target = buildPipelineTarget({
               pipelineKey: pKey,
               taskKey: item.taskKey ?? null,
               title: item.title,
               isCompleted: false,
               relayChain: item.relayChain ?? [],
               workerPods: item.workerPods ?? [],
+              updatedAt: item.updatedAt,
+              itemChatId: item.chatId,
+              itemIsHomeChat: item.isHomeChat,
               homeChatIds,
-              worktreeSelectors: collectSelectors(item.workerPods),
-              updatedAt: item.updatedAt
-            }
+              worktreePathById
+            })
             targets.push(target)
             pipelineTargetsByKey.set(pKey, target)
           }
           for (const pipe of nextSnapshot.activePipelines) {
-            const target: TokenPipelineTarget = {
+            const target = buildPipelineTarget({
               pipelineKey: pipe.pipelineKey,
               taskKey: pipe.taskKey,
               title: pipe.title,
               isCompleted: false,
               relayChain: pipe.relayChain ?? [],
               workerPods: pipe.workerPods ?? [],
+              updatedAt: pipe.updatedAt,
               homeChatIds,
-              worktreeSelectors: collectSelectors(pipe.workerPods),
-              updatedAt: pipe.updatedAt
-            }
+              worktreePathById
+            })
             targets.push(target)
             pipelineTargetsByKey.set(pipe.pipelineKey, target)
           }
           for (const pipe of nextSnapshot.completedPipelines ?? []) {
-            const target: TokenPipelineTarget = {
+            const target = buildPipelineTarget({
               pipelineKey: pipe.pipelineKey,
               taskKey: pipe.taskKey,
               title: pipe.title,
               isCompleted: true,
               relayChain: pipe.relayChain ?? [],
               workerPods: [],
+              updatedAt: pipe.updatedAt,
               homeChatIds,
-              worktreeSelectors: [],
-              updatedAt: pipe.updatedAt
-            }
+              worktreePathById
+            })
             targets.push(target)
             pipelineTargetsByKey.set(pipe.pipelineKey, target)
           }
@@ -1603,6 +1647,31 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
             return badge ? { ...pipe, tokenBadge: badge } : pipe
           })
+
+          // Invalidate cached diagnosis details whose pipeline disappeared or whose badge fingerprint changed
+          const latestBadgesByKey = new Map<string, PipelineTokenBadgeSummary | null>()
+          for (const it of nextSnapshot.items) {
+            latestBadgesByKey.set(it.pipelineKey ?? `needs:${it.uid}`, it.tokenBadge ?? null)
+          }
+          for (const p of nextSnapshot.activePipelines) {
+            latestBadgesByKey.set(p.pipelineKey, p.tokenBadge ?? null)
+          }
+          for (const p of nextSnapshot.completedPipelines ?? []) {
+            latestBadgesByKey.set(p.pipelineKey, p.tokenBadge ?? null)
+          }
+          for (const [diagKey, cachedDetail] of Array.from(diagnosedDetailByKey.entries())) {
+            if (!latestBadgesByKey.has(diagKey)) {
+              diagnosedDetailByKey.delete(diagKey)
+              continue
+            }
+            const nextBadge = latestBadgesByKey.get(diagKey)
+            if (
+              buildTokenBadgeSignature(cachedDetail.badge) !==
+              buildTokenBadgeSignature(nextBadge)
+            ) {
+              diagnosedDetailByKey.delete(diagKey)
+            }
+          }
         } catch (tokErr) {
           orca.log(`needs-you-inbox: token badge aggregation skipped (${shortErrorForLog(tokErr)})`)
         }
@@ -2417,19 +2486,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       (it) => (it.pipelineKey ?? `needs:${it.uid}`) === pipelineKey
     )
     if (item) {
-      return {
+      return buildPipelineTarget({
         pipelineKey,
         taskKey: item.taskKey ?? null,
         title: item.title,
         isCompleted: false,
         relayChain: item.relayChain ?? [],
         workerPods: item.workerPods ?? [],
-        updatedAt: item.updatedAt
-      }
+        updatedAt: item.updatedAt,
+        itemChatId: item.chatId,
+        itemIsHomeChat: item.isHomeChat
+      })
     }
     const active = currentSnapshot.activePipelines.find((p) => p.pipelineKey === pipelineKey)
     if (active) {
-      return {
+      return buildPipelineTarget({
         pipelineKey,
         taskKey: active.taskKey,
         title: active.title,
@@ -2437,13 +2508,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         relayChain: active.relayChain ?? [],
         workerPods: active.workerPods ?? [],
         updatedAt: active.updatedAt
-      }
+      })
     }
     const completed = (currentSnapshot.completedPipelines ?? []).find(
       (p) => p.pipelineKey === pipelineKey
     )
     if (completed) {
-      return {
+      return buildPipelineTarget({
         pipelineKey,
         taskKey: completed.taskKey,
         title: completed.title,
@@ -2451,9 +2522,50 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         relayChain: completed.relayChain ?? [],
         workerPods: [],
         updatedAt: completed.updatedAt
-      }
+      })
     }
     return null
+  }
+
+  const syncSnapshotBadgeFromDetail = (
+    pKey: string,
+    freshBadge: PipelineTokenBadgeSummary
+  ): void => {
+    const freshSig = buildTokenBadgeSignature(freshBadge)
+    let changed = false
+    const nextItems = currentSnapshot.items.map((item) => {
+      const k = item.pipelineKey ?? `needs:${item.uid}`
+      if (k === pKey && buildTokenBadgeSignature(item.tokenBadge) !== freshSig) {
+        changed = true
+        return { ...item, tokenBadge: freshBadge }
+      }
+      return item
+    })
+    const nextActive = currentSnapshot.activePipelines.map((pipe) => {
+      if (pipe.pipelineKey === pKey && buildTokenBadgeSignature(pipe.tokenBadge) !== freshSig) {
+        changed = true
+        return { ...pipe, tokenBadge: freshBadge }
+      }
+      return pipe
+    })
+    const nextCompleted = (currentSnapshot.completedPipelines ?? []).map((pipe) => {
+      if (pipe.pipelineKey === pKey && buildTokenBadgeSignature(pipe.tokenBadge) !== freshSig) {
+        changed = true
+        return { ...pipe, tokenBadge: freshBadge }
+      }
+      return pipe
+    })
+    if (changed) {
+      currentSnapshot = {
+        ...currentSnapshot,
+        items: nextItems,
+        activePipelines: nextActive,
+        completedPipelines: nextCompleted
+      }
+      if (!disposed) {
+        orca.panels.post('inbox.updated', currentSnapshot)
+      }
+    }
   }
 
   const getTokenDiagnosis = async (
@@ -2470,6 +2582,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
     const detail = await tokenEngine.diagnosePipeline(target)
     diagnosedDetailByKey.set(pKey, detail)
+    syncSnapshotBadgeFromDetail(pKey, detail.badge)
     return detail
   }
 

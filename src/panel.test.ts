@@ -2127,4 +2127,173 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('BUG-24 AC-01: invalidates and reloads token diagnosis drawer when snapshot badge refreshes from 0 to 4 calls (open or closed) without losing approval drafts', async () => {
+    const NOW = 1_710_000_100_000
+    let diagnosisCalls = 0
+    let serverCallsCount = 0
+
+    const makeBadge = (calls: number): NonNullable<ActivePipelineItem['tokenBadge']> =>
+      calls <= 0
+        ? {
+            pipelineKey: 'task:PROJ-24',
+            tone: 'unavailable',
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            peakContextTokens: 0,
+            over200kCalls: 0,
+            cacheHitRate: null,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: []
+          }
+        : {
+            pipelineKey: 'task:PROJ-24',
+            tone: 'healthy',
+            llmCalls: calls,
+            totalInputTokens: calls * 25_000,
+            totalOutputTokens: calls * 400,
+            peakContextTokens: 25_000,
+            over200kCalls: 0,
+            cacheHitRate: 87,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: []
+          }
+
+    const approvalItem = makeItem({
+      uid: 'uid-draft-24',
+      number: 24,
+      title: '[PROJ-24-APPROVAL] 待批复事项草稿保持验证'
+    })
+
+    const makeHomeActivePipe = (calls: number): ActivePipelineItem => ({
+      pipelineKey: 'task:PROJ-24',
+      taskKey: 'PROJ-24',
+      title: 'Home Chat 执行中卡片',
+      status: 'in_progress',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'sess-home-24',
+      itemNumber: 42,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 10_000,
+      tokenBadge: makeBadge(calls)
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [approvalItem],
+            activePipelines: [makeHomeActivePipe(serverCallsCount)],
+            completedPipelines: []
+          }),
+        'inbox.getTokenDiagnosis': () => {
+          diagnosisCalls++
+          const badge = makeBadge(serverCallsCount)
+          return {
+            pipelineKey: 'task:PROJ-24',
+            taskKey: 'PROJ-24',
+            title: 'Home Chat 执行中卡片',
+            badge,
+            sources: serverCallsCount > 0 ? ['Antigravity'] : [],
+            cacheHitCount: 0,
+            totalSessionsCount: 1,
+            degradedNodes:
+              serverCallsCount === 0
+                ? ['dev-bot: 该 Home 时间窗内无匹配的模型调用步骤']
+                : [],
+            nodeCallsBreakdown:
+              serverCallsCount > 0 ? [{ nodeLabel: 'dev-bot', llmCalls: serverCallsCount }] : [],
+            cacheBreakpoints: [],
+            spikes: [],
+            nodeModels: [],
+            optimizationPrompt: `LLM 呼叫总次数: ${serverCallsCount} 次`
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // User selects option and writes custom draft on approval item
+    ctrl.toggleMultiOption('uid-draft-24', 0, 'Approve', true)
+    ctrl.setDraft('uid-draft-24', '确认按统一时间窗方案执行')
+
+    // 1. User opens drawer initially when 0 calls were matched -> caches 0-call detail
+    await ctrl.toggleTokenDrawer('active:task:PROJ-24', 'task:PROJ-24')
+    await flushMicrotasks()
+    assert.equal(diagnosisCalls, 1)
+    assert.ok(html.includes('该 Home 时间窗内无匹配的模型调用步骤'))
+
+    // 2. Live poll pushes updated snapshot with badge = "4 呼 · 87% 缓存" while drawer is OPEN
+    serverCallsCount = 4
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [approvalItem],
+        activePipelines: [makeHomeActivePipe(4)],
+        completedPipelines: []
+      })
+    )
+    await flushMicrotasks()
+    await flushMicrotasks()
+
+    assert.equal(
+      diagnosisCalls,
+      2,
+      'open drawer must automatically re-fetch diagnosis when snapshot badge advances from 0 to 4 calls'
+    )
+    assert.ok(html.includes('🟢 4 呼 · 87% 缓存'))
+    assert.ok(html.includes('4 次（健康 &lt;20）') || html.includes('4 次（健康 <20）'))
+    assert.equal(
+      html.includes('该 Home 时间窗内无匹配的模型调用步骤'),
+      false,
+      'stale 0-call degraded banner must be replaced immediately'
+    )
+    // Approval draft and selected option MUST remain 100% intact
+    assert.ok(html.includes('确认按统一时间窗方案执行'))
+    assert.equal(ctrl.canSubmitUid('uid-draft-24'), true)
+
+    // 3. User closes drawer, then another poll advances badge from 4 calls to 6 calls, then user re-opens drawer
+    await ctrl.toggleTokenDrawer('active:task:PROJ-24', 'task:PROJ-24')
+    await flushMicrotasks()
+
+    serverCallsCount = 6
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [approvalItem],
+        activePipelines: [makeHomeActivePipe(6)],
+        completedPipelines: []
+      })
+    )
+    await flushMicrotasks()
+
+    // While closed, it must invalidate stale 4-call cache without eagerly fetching until re-opened
+    assert.equal(diagnosisCalls, 2, 'closed drawer invalidates cache lazily without polling RPC')
+
+    await ctrl.toggleTokenDrawer('active:task:PROJ-24', 'task:PROJ-24')
+    await flushMicrotasks()
+    assert.equal(diagnosisCalls, 3, 're-opening drawer after badge change must fetch fresh 6-call detail')
+    assert.ok(html.includes('🟢 6 呼 · 87% 缓存'))
+    assert.ok(html.includes('dev-bot (6 次)'))
+    assert.ok(html.includes('确认按统一时间窗方案执行'))
+
+    ctrl.dispose()
+  })
 })

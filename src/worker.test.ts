@@ -6630,4 +6630,825 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
       await env.cleanup()
     }
   })
+
+  test('BUG-24 AC-01 & AC-02: unifies badge and detail attribution across Home Chat pre-create calls, frozen updatedAt In progress, post-close final reply, adjacent Home task isolation, standalone branch Chat, and SQLite WAL writes', async () => {
+    const env = await createSyntheticOrcaEnv()
+    let walWriterDb: DatabaseSync | null = null
+    try {
+      const baseMs = 1_710_000_000_000
+      const homeAgyId = '24242424-1111-4111-8111-111111111111'
+      const branchAgyId = '24242424-2222-4222-8222-222222222222'
+
+      // 1. Shared Home Chat Antigravity DB using WAL mode (keeps an open writer connection so Step #5 stays in .db-wal!)
+      const homeDbPath = path.join(env.agyAccountHome, 'conversations', `${homeAgyId}.db`)
+      walWriterDb = new DatabaseSync(homeDbPath)
+      walWriterDb.exec('PRAGMA journal_mode = WAL;')
+      walWriterDb.exec('PRAGMA wal_autocheckpoint = 0;')
+      walWriterDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const insertHomeStep = walWriterDb.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+
+      // Turn 0 (base + 100s..120s): unrelated earlier casual chat in Home Chat (NO Bot Item) -> must NEVER bleed into #41 or #42
+      insertHomeStep.run(
+        1,
+        makeAgyStepBlob({
+          tsMs: baseMs + 110_000,
+          uncached: 95_000,
+          cacheRead: 0,
+          totalOutput: 800,
+          thinking: 400,
+          visible: 400
+        })
+      )
+
+      // Task A (#41, Done): Turn 1 spans [base + 200s .. base + 275s]
+      // - 2 pre-create calls at +205s and +218s (before item.created_at = +230s!)
+      // - 1 in-progress call at +250s
+      // - item closed at +260s (closed_at = updated_at = +260s)
+      // - 1 post-close final summary call at +270s (10s after closed_at, inside the same Turn 1!)
+      insertHomeStep.run(
+        2,
+        makeAgyStepBlob({
+          tsMs: baseMs + 205_000,
+          uncached: 5_000,
+          cacheRead: 15_000,
+          totalOutput: 300,
+          thinking: 100,
+          visible: 200
+        })
+      )
+      insertHomeStep.run(
+        3,
+        makeAgyStepBlob({
+          tsMs: baseMs + 218_000,
+          uncached: 2_000,
+          cacheRead: 18_000,
+          totalOutput: 250,
+          thinking: 100,
+          visible: 150
+        })
+      )
+      insertHomeStep.run(
+        4,
+        makeAgyStepBlob({
+          tsMs: baseMs + 250_000,
+          uncached: 2_000,
+          cacheRead: 18_000,
+          totalOutput: 350,
+          thinking: 150,
+          visible: 200
+        })
+      )
+      insertHomeStep.run(
+        5,
+        makeAgyStepBlob({
+          tsMs: baseMs + 270_000,
+          uncached: 1_000,
+          cacheRead: 19_000,
+          totalOutput: 300,
+          thinking: 50,
+          visible: 250
+        })
+      )
+
+      // Task B (#42, In progress · 1m): Turn 2 starts at base + 300s (completedAt = null, still running!)
+      // - 4 pre-create reasoning/tool steps at +304s, +312s, +320s, +328s (all >7s before item.created_at = +335s!)
+      //   Total input = 100_000, cacheRead = 87_000 -> 87% cache hit rate!
+      insertHomeStep.run(
+        6,
+        makeAgyStepBlob({
+          tsMs: baseMs + 304_000,
+          uncached: 7_000,
+          cacheRead: 18_000,
+          totalOutput: 400,
+          thinking: 200,
+          visible: 200
+        })
+      )
+      insertHomeStep.run(
+        7,
+        makeAgyStepBlob({
+          tsMs: baseMs + 312_000,
+          uncached: 2_000,
+          cacheRead: 23_000,
+          totalOutput: 300,
+          thinking: 100,
+          visible: 200
+        })
+      )
+      insertHomeStep.run(
+        8,
+        makeAgyStepBlob({
+          tsMs: baseMs + 320_000,
+          uncached: 2_000,
+          cacheRead: 23_000,
+          totalOutput: 300,
+          thinking: 100,
+          visible: 200
+        })
+      )
+      insertHomeStep.run(
+        9,
+        makeAgyStepBlob({
+          tsMs: baseMs + 328_000,
+          uncached: 2_000,
+          cacheRead: 23_000,
+          totalOutput: 500,
+          thinking: 250,
+          visible: 250
+        })
+      )
+      // Force initial checkpoint so steps 1..9 reside in main .db, while future step 10 stays exclusively in .db-wal
+      walWriterDb.exec('PRAGMA wal_checkpoint(FULL);')
+
+      // 2. Standalone branch Chat (non-Home) with pre-create and post-update calls
+      const branchDbPath = path.join(env.agyAccountHome, 'conversations', `${branchAgyId}.db`)
+      const branchDb = new DatabaseSync(branchDbPath)
+      branchDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      branchDb
+        .prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+        .run(
+          1,
+          makeAgyStepBlob({
+            tsMs: baseMs + 50_000,
+            uncached: 4_000,
+            cacheRead: 16_000,
+            totalOutput: 200,
+            thinking: 50,
+            visible: 150
+          })
+        )
+      branchDb
+        .prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+        .run(
+          2,
+          makeAgyStepBlob({
+            tsMs: baseMs + 380_000,
+            uncached: 2_000,
+            cacheRead: 18_000,
+            totalOutput: 300,
+            thinking: 100,
+            visible: 200
+          })
+        )
+      branchDb.close()
+
+      // 3. Populate bot-items.sqlite
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-41',
+          41,
+          'bot-dev',
+          'sess-home-b24',
+          '[PROJ-41] 已完成前序任务',
+          'done',
+          baseMs + 230_000,
+          baseMs + 260_000,
+          baseMs + 260_000
+        )
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-42',
+          42,
+          'bot-dev',
+          'sess-home-b24',
+          '[PROJ-42] 当前执行中任务',
+          'in_progress',
+          baseMs + 335_000,
+          baseMs + 335_000,
+          null
+        )
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-43',
+          43,
+          'bot-qa',
+          'sess-branch-b24',
+          '[PROJ-43] 独立支线会话任务',
+          'in_progress',
+          baseMs + 300_000,
+          baseMs + 305_000,
+          null
+        )
+      botDb.close()
+
+      // 4. Populate agent-session-domain.db (session records + journal_items turns)
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-home-b24',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            options: { model: 'gemini-3-pro' },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: homeAgyId } }],
+            lastTurn: { state: 'working' }
+          })
+        )
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-branch-b24',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            options: { model: 'gemini-3-flash' },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: branchAgyId } }],
+            lastTurn: { state: 'working' }
+          })
+        )
+
+      const insertTurn = sessDb.prepare(
+        'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      // Turn 0: unrelated casual chat [100s..120s]
+      insertTurn.run(
+        'sess-home-b24',
+        'e1',
+        'turn-0',
+        1,
+        'turn',
+        baseMs + 120_000,
+        JSON.stringify({
+          body: { kind: 'turn', startedAt: baseMs + 100_000, completedAt: baseMs + 120_000 }
+        })
+      )
+      // Turn 1: Task A (#41) [200s..275s]
+      insertTurn.run(
+        'sess-home-b24',
+        'e1',
+        'turn-1',
+        2,
+        'turn',
+        baseMs + 275_000,
+        JSON.stringify({
+          body: { kind: 'turn', startedAt: baseMs + 200_000, completedAt: baseMs + 275_000 }
+        })
+      )
+      // Turn 2: Task B (#42) [300s..null] (still actively running!)
+      insertTurn.run(
+        'sess-home-b24',
+        'e1',
+        'turn-2',
+        3,
+        'turn',
+        null,
+        JSON.stringify({
+          body: { kind: 'turn', startedAt: baseMs + 300_000, completedAt: null }
+        })
+      )
+      sessDb.close()
+
+      let clock = baseMs + 395_000 // 1m after #42 creation
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => clock
+      })
+
+      const homeSet = new Set(['sess-home-b24'])
+      const targetTaskA = {
+        pipelineKey: 'task:PROJ-41',
+        taskKey: 'PROJ-41',
+        title: '已完成前序任务',
+        isCompleted: true,
+        homeChatIds: homeSet,
+        relayChain: [
+          {
+            nodeId: 'origin:0',
+            roleKind: 'owner' as const,
+            botId: null,
+            displayName: '你',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: null,
+            chatAvailable: false,
+            handedOffAt: baseMs + 230_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'bot-dev:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            itemStatus: 'done' as const,
+            itemNumber: 41,
+            round: 1,
+            chatId: 'orca_session_id:sess-home-b24',
+            isHomeChat: true,
+            chatAvailable: true,
+            handedOffAt: baseMs + 230_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseMs + 260_000
+      }
+
+      // Notice visualState is 'completed' (e.g. non-tail hop while DB item #42 is still in_progress!) to also verify DB status authority
+      const targetTaskB = {
+        pipelineKey: 'task:PROJ-42',
+        taskKey: 'PROJ-42',
+        title: '当前执行中任务',
+        isCompleted: false,
+        homeChatIds: homeSet,
+        relayChain: [
+          {
+            nodeId: 'origin:0',
+            roleKind: 'owner' as const,
+            botId: null,
+            displayName: '你',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: null,
+            chatAvailable: false,
+            handedOffAt: baseMs + 335_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'bot-dev:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            itemStatus: 'in_progress' as const,
+            itemNumber: 42,
+            round: 1,
+            chatId: 'orca_session_id:sess-home-b24',
+            isHomeChat: true,
+            chatAvailable: true,
+            handedOffAt: baseMs + 335_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseMs + 335_000
+      }
+
+      const targetTaskC = {
+        pipelineKey: 'task:PROJ-43',
+        taskKey: 'PROJ-43',
+        title: '独立支线会话任务',
+        isCompleted: false,
+        homeChatIds: homeSet,
+        relayChain: [
+          {
+            nodeId: 'bot-qa:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-qa',
+            displayName: 'qa-bot',
+            visualState: 'working' as const,
+            itemStatus: 'in_progress' as const,
+            itemNumber: 43,
+            round: 1,
+            chatId: 'orca_session_id:sess-branch-b24',
+            isHomeChat: false,
+            chatAvailable: true,
+            handedOffAt: baseMs + 300_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseMs + 305_000
+      }
+
+      const poll1 = await engine.collectPipelineBadges(
+        [targetTaskA, targetTaskB, targetTaskC],
+        {}
+      )
+      const badgeA = poll1.badgesByPipelineKey.get('task:PROJ-41')
+      const badgeB = poll1.badgesByPipelineKey.get('task:PROJ-42')
+      const badgeC = poll1.badgesByPipelineKey.get('task:PROJ-43')
+
+      const detailA = await engine.diagnosePipeline(targetTaskA)
+      const detailB = await engine.diagnosePipeline(targetTaskB)
+      const detailC = await engine.diagnosePipeline(targetTaskC)
+
+      // Task B (In progress · 1m): 4 pre-create calls, 87% cache hit rate, ZERO mismatch between badge and detail!
+      assert.ok(badgeB)
+      assert.equal(badgeB.llmCalls, 4, 'Task B badge must include 4 pre-create same-turn calls')
+      assert.equal(badgeB.cacheHitRate, 87)
+      assert.deepEqual(detailB.badge, badgeB, 'Task B detail.badge must strictly equal card badge')
+      assert.equal(detailB.degradedNodes.length, 0, 'Task B must NOT report 该 Home 时间窗内无匹配的模型调用步骤')
+      assert.deepEqual(detailB.nodeCallsBreakdown, [{ nodeLabel: 'dev-bot', llmCalls: 4 }])
+
+      // Task A (Completed): 2 pre-create + 1 mid + 1 post-close final reply = 4 calls, isolated from Turn 0 (95k) and Task B
+      assert.ok(badgeA)
+      assert.equal(badgeA.llmCalls, 4, 'Task A must capture pre-create + mid + post-close calls without bleeding')
+      assert.equal(badgeA.totalInputTokens, 80_000)
+      assert.deepEqual(detailA.badge, badgeA, 'Task A detail.badge must strictly equal card badge')
+
+      // Task C (Standalone branch Chat): includes all 2 calls regardless of item.created_at
+      assert.ok(badgeC)
+      assert.equal(badgeC.llmCalls, 2)
+      assert.deepEqual(detailC.badge, badgeC, 'Task C detail.badge must strictly equal card badge')
+
+      // Now advance clock to +440s while Task B item.updated_at stays FROZEN at +335s,
+      // and write Step #10 (+420s) ONLY into SQLite .db-wal (no checkpoint on main .db)!
+      clock = baseMs + 440_000
+      const mainDbSizeBefore = (await fs.stat(homeDbPath)).size
+      insertHomeStep.run(
+        10,
+        makeAgyStepBlob({
+          tsMs: baseMs + 420_000,
+          uncached: 2_000,
+          cacheRead: 23_000,
+          totalOutput: 400,
+          thinking: 200,
+          visible: 200
+        })
+      )
+      const mainDbSizeAfter = (await fs.stat(homeDbPath)).size
+      assert.equal(mainDbSizeAfter, mainDbSizeBefore, 'uncheckpointed WAL write keeps main .db size unchanged')
+
+      const poll2 = await engine.collectPipelineBadges(
+        [targetTaskA, targetTaskB, targetTaskC],
+        poll1.nextPersistedCache
+      )
+      const badgeB2 = poll2.badgesByPipelineKey.get('task:PROJ-42')
+      const detailB2 = await engine.diagnosePipeline(targetTaskB)
+
+      assert.ok(badgeB2)
+      assert.equal(
+        badgeB2.llmCalls,
+        5,
+        'badge must detect .db-wal growth and capture ongoing In progress calls despite frozen updatedAt'
+      )
+      assert.deepEqual(detailB2.badge, badgeB2, 'badge and detail must stay strictly identical after WAL append')
+      // Task A remained settled at 4 calls without absorbing Task B's new call
+      assert.equal(poll2.badgesByPipelineKey.get('task:PROJ-41')?.llmCalls, 4)
+
+      // Blast-radius invariant: two items (#61, #62) created back-to-back inside ONE shared long Turn must partition without overlap or crushing #61!
+      const sharedTurnAgyId = '24242424-6162-4111-8111-111111111111'
+      const sharedTurnDb = new DatabaseSync(
+        path.join(env.agyAccountHome, 'conversations', `${sharedTurnAgyId}.db`)
+      )
+      sharedTurnDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const insShared = sharedTurnDb.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+      // Single long Turn [500s..600s]: step@505s (pre #61), step@530s (during #61 [510s..550s]), step@555s (pre #62), step@580s (during #62 [560s..595s])
+      for (const [idx, off] of [
+        [1, 505_000],
+        [2, 530_000],
+        [3, 555_000],
+        [4, 580_000]
+      ] as const) {
+        insShared.run(
+          idx,
+          makeAgyStepBlob({
+            tsMs: baseMs + off,
+            uncached: 4_000,
+            cacheRead: 16_000,
+            totalOutput: 200,
+            thinking: 100,
+            visible: 100
+          })
+        )
+      }
+      sharedTurnDb.close()
+
+      const botDb2 = new DatabaseSync(env.botItemsDbPath)
+      botDb2
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-61',
+          61,
+          'bot-dev',
+          'sess-home-longturn',
+          '[PROJ-61] 同轮第一单',
+          'done',
+          baseMs + 510_000,
+          baseMs + 550_000,
+          baseMs + 550_000
+        )
+      botDb2
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-62',
+          62,
+          'bot-dev',
+          'sess-home-longturn',
+          '[PROJ-62] 同轮第二单',
+          'done',
+          baseMs + 560_000,
+          baseMs + 595_000,
+          baseMs + 595_000
+        )
+      botDb2.close()
+
+      const sessDb2 = new DatabaseSync(env.sessDbPath)
+      sessDb2
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-home-longturn',
+          JSON.stringify({
+            provider: 'antigravity',
+            accountHome: env.agyAccountHome,
+            options: { model: 'gemini-3-pro' },
+            providerHandleChain: [{ handle: { agent: 'antigravity', nativeId: sharedTurnAgyId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      sessDb2
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, kind, turn_completed_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'sess-home-longturn',
+          'e1',
+          'turn-long',
+          1,
+          'turn',
+          baseMs + 600_000,
+          JSON.stringify({
+            body: { kind: 'turn', startedAt: baseMs + 500_000, completedAt: baseMs + 600_000 }
+          })
+        )
+      sessDb2.close()
+
+      const t61 = {
+        pipelineKey: 'task:PROJ-61',
+        taskKey: 'PROJ-61',
+        title: '同轮第一单',
+        isCompleted: true,
+        homeChatIds: new Set(['sess-home-longturn']),
+        relayChain: [
+          {
+            nodeId: 'bot-dev:0',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            itemStatus: 'done' as const,
+            itemNumber: 61,
+            round: 1,
+            chatId: 'sess-home-longturn',
+            isHomeChat: true,
+            chatAvailable: true,
+            handedOffAt: baseMs + 510_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseMs + 550_000
+      }
+      const t62 = {
+        ...t61,
+        pipelineKey: 'task:PROJ-62',
+        taskKey: 'PROJ-62',
+        title: '同轮第二单',
+        relayChain: [{ ...t61.relayChain[0], itemNumber: 62, handedOffAt: baseMs + 560_000 }],
+        updatedAt: baseMs + 595_000
+      }
+      const sharedPoll = await engine.collectPipelineBadges([t61, t62], {})
+      const d61 = await engine.diagnosePipeline(t61)
+      const d62 = await engine.diagnosePipeline(t62)
+      assert.equal(d61.badge.llmCalls, 2, '#61 keeps its pre-create (505s) + active (530s) calls')
+      assert.equal(d62.badge.llmCalls, 2, '#62 keeps its pre-create (555s) + active (580s) calls')
+      assert.deepEqual(sharedPoll.badgesByPipelineKey.get('task:PROJ-61'), d61.badge)
+      assert.deepEqual(sharedPoll.badgesByPipelineKey.get('task:PROJ-62'), d62.badge)
+    } finally {
+      if (walWriterDb) {
+        try {
+          walWriterDb.close()
+        } catch {
+          // ignore
+        }
+      }
+      await env.cleanup()
+    }
+  })
+
+  test('BUG-24 AC-01 Worker RPC consistency: cold-start cached Home snapshot fallback and live poll invalidation of diagnosedDetailByKey', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const baseMs = 1_715_000_000_000
+      const homeClaudeId = '24242424-3333-4333-8333-333333333333'
+      const claudeJsonlPath = path.join(env.claudeProjectsDir, 'proj-demo', `${homeClaudeId}.jsonl`)
+
+      // Old step outside window (+10s) and 2 valid steps for item #52 (+110s, +120s)
+      await fs.writeFile(
+        claudeJsonlPath,
+        [
+          JSON.stringify({
+            timestamp: new Date(baseMs + 10_000).toISOString(),
+            message: { id: 'm-old', model: 'claude-sonnet-4-6', usage: { input_tokens: 90_000, output_tokens: 900 } }
+          }),
+          JSON.stringify({
+            timestamp: new Date(baseMs + 110_000).toISOString(),
+            message: { id: 'm-1', model: 'claude-sonnet-4-6', usage: { input_tokens: 3_000, cache_read_input_tokens: 17_000, output_tokens: 200 } }
+          }),
+          JSON.stringify({
+            timestamp: new Date(baseMs + 120_000).toISOString(),
+            message: { id: 'm-2', model: 'claude-sonnet-4-6', usage: { input_tokens: 2_000, cache_read_input_tokens: 18_000, output_tokens: 300 } }
+          })
+        ].join('\n'),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      // Single item in this Home Chat (so isSharedHomeByDb === false! Relying on Home Chat flag!)
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-b24-52',
+          52,
+          'bot-dev',
+          'sess-single-home',
+          '[PROJ-52] 单条 Home 会话测试',
+          'in_progress',
+          baseMs + 105_000,
+          baseMs + 105_000,
+          null
+        )
+      botDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-single-home',
+          JSON.stringify({
+            provider: 'claude',
+            options: { model: 'claude-sonnet-4-6' },
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: homeClaudeId } }],
+            lastTurn: { state: 'working' }
+          })
+        )
+      sessDb.close()
+
+      const clipboardWritten: string[] = []
+      let releaseFirstPoll!: () => void
+      const blockPollPromise = new Promise<void>((resolve) => {
+        releaseFirstPoll = resolve
+      })
+      let shouldDelayFirstPoll = true
+
+      const { runner } = createFakeRunner(async (args) => {
+        if (shouldDelayFirstPoll && args[0] === 'bot' && args[1] === 'list') {
+          shouldDelayFirstPoll = false
+          await blockPollPromise
+        }
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots: [{ id: 'bot-dev', name: 'dev-bot', paused: false }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return okJson({
+            items: [
+              {
+                uid: 'uid-b24-52',
+                number: 52,
+                title: '[PROJ-52] 单条 Home 会话测试',
+                status: 'in_progress',
+                version: 1,
+                createdAt: new Date(baseMs + 105_000).toISOString(),
+                updatedAt: new Date(baseMs + 105_000).toISOString(),
+                chat: { id: 'sess-single-home', kind: 'home', title: 'Home' }
+              }
+            ]
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return okJson({
+            chats: [{ id: 'sess-single-home', title: 'Home', home: true, closed: false }]
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({ messages: [] })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({ worktrees: [] })
+        }
+        return okJson({})
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        now: () => baseMs + 150_000,
+        isCheckMode: false,
+        orcaDataDir: env.orcaDataDir,
+        claudeProjectsDir: env.claudeProjectsDir,
+        codexSessionsDir: env.codexSessionsDir,
+        clipboardWriter: async (text) => {
+          clipboardWritten.push(text)
+        }
+      })
+
+      // Seed STORAGE_KEY_CACHED with a hydrated Home Chat activePipeline BEFORE first poll finishes!
+      const cachedSnap = {
+        items: [],
+        activePipelines: [
+          {
+            pipelineKey: 'task:PROJ-52',
+            taskKey: 'PROJ-52',
+            title: '单条 Home 会话测试',
+            status: 'in_progress',
+            currentBotId: 'bot-dev',
+            currentBotName: 'dev-bot',
+            currentChatId: 'sess-single-home',
+            itemNumber: 52,
+            relayChain: [
+              {
+                nodeId: 'bot-dev:0',
+                roleKind: 'bot',
+                botId: 'bot-dev',
+                displayName: 'dev-bot',
+                visualState: 'waiting',
+                itemStatus: 'in_progress',
+                itemNumber: 52,
+                round: 1,
+                chatId: 'sess-single-home',
+                isHomeChat: true,
+                chatAvailable: true,
+                handedOffAt: baseMs + 105_000,
+                handoffSummary: null,
+                links: []
+              }
+            ],
+            workerPods: [],
+            waitingNote: null,
+            externalLinks: [],
+            updatedAt: baseMs + 105_000
+          }
+        ],
+        completedPipelines: [],
+        lastSyncedAt: baseMs + 105_000,
+        pollError: null,
+        partialWarnings: [],
+        pollIntervalSeconds: 15,
+        notificationsEnabled: true
+      }
+
+      const host = mockHost({
+        storage: {
+          [STORAGE_KEY_CACHED]: cachedSnap
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        // Call getTokenDiagnosis while first poll is still blocked -> fallback target MUST still treat sess-single-home as Home Chat (2 calls, NOT 3!)
+        const coldDetail = await worker.request('inbox.getTokenDiagnosis', {
+          pipelineKey: 'task:PROJ-52'
+        })
+        assert.equal(
+          coldDetail.badge.llmCalls,
+          2,
+          'cold-start fallback target must honor isHomeChat and exclude m-old (90k)'
+        )
+
+        // Append 3rd call and unblock poll -> refresh updates badge to 3 calls and MUST invalidate cached diagnosedDetailByKey (was 2 calls)!
+        await fs.appendFile(
+          claudeJsonlPath,
+          '\n' +
+            JSON.stringify({
+              timestamp: new Date(baseMs + 135_000).toISOString(),
+              message: { id: 'm-3', model: 'claude-sonnet-4-6', usage: { input_tokens: 2_000, cache_read_input_tokens: 18_000, output_tokens: 250 } }
+            }),
+          'utf8'
+        )
+        releaseFirstPoll()
+        const refreshedSnap = await worker.request('inbox.refresh')
+        const refreshedPipe = refreshedSnap.activePipelines[0]
+        assert.equal(refreshedPipe?.tokenBadge?.llmCalls, 3)
+
+        await worker.request('inbox.copyDiagnosticPrompt', { pipelineKey: 'task:PROJ-52' })
+        assert.equal(clipboardWritten.length, 1)
+        assert.equal(
+          clipboardWritten[0].includes('2. LLM 呼叫次数: 3 次'),
+          true,
+          'copyDiagnosticPrompt must not reuse stale 2-call diagnosedDetailByKey after badge refreshed to 3 calls'
+        )
+      } finally {
+        releaseFirstPoll()
+        await worker.deactivate()
+      }
+    } finally {
+      await env.cleanup()
+    }
+  })
 })
