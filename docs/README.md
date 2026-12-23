@@ -5,7 +5,11 @@
 ## 核心入口
 - [仓库说明与安装使用指南](../README.md)：功能特性、权限说明、命令配置与本地调试流程。
 - [Agent 协作与工程门禁规范](../AGENTS.md)：代码路由（Context Router）、硬门禁（Hard Gates）、领域约束与防复发护栏。
-- 实施计划目录：
+- 历史工程规格归档目录（`docs/specs/`）：
+  - [REQ-05 — Needs You Inbox MVP 工程规格](./specs/req-05-needs-you-inbox-mvp-spec.md)
+  - [REQ-12 — 双区同屏与全链路派单溯源工程规格](./specs/req-12-dual-zone-pipeline-trace-spec.md)
+  - [REQ-22 — 任务链 Token 健康度诊断工程规格](./specs/req-22-pipeline-token-diagnostics-spec.md)
+- 实施计划目录（`docs/plans/`，按 `/project-planning` 与 `/project-workflow` 约定编号维护）：
   - [001 — 双区同屏态势与全链路串行派单溯源](./plans/001-dual-zone-chain-tracking.md)
   - [002 — v0.3.0 三区同屏、真实 Bot 头像按需渲染与底层数据准确性升级](./plans/002-orca-needs-you-inbox-req-13.md)
   - [003 — v0.4.0 分区独立折叠、顶栏秒级调频、状态胶囊直达导航与社区视觉资产焕新](./plans/003-orca-needs-you-inbox-req-14.md)
