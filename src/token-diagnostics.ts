@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -11,10 +12,12 @@ import {
   type RelayNode,
   type TokenAlertCode,
   type TokenBillQuality,
+  type TokenCacheBreakCategory,
   type TokenCacheBreakpoint,
   type TokenContextSpike,
   type TokenHealthTone,
   type TokenNodeModelSummary,
+  type TokenNodeOver200kSummary,
   type WorkerPod
 } from './protocol.ts'
 
@@ -26,7 +29,74 @@ const MAX_OPTIMIZATION_PROMPT_CHARS = 6000
 const SPIKE_THRESHOLD_TOKENS = 10_000
 const DANGER_SPIKE_THRESHOLD_TOKENS = 40_000
 const OVER_200K_THRESHOLD = 200_000
-const BILL_FINGERPRINT_SCHEMA = 'v3'
+const CACHE_TTL_EXPIRY_MS = 5 * 60 * 1000
+const REGULAR_NODE_CALLS_HEALTHY_MAX = 25
+const REGULAR_NODE_CALLS_WARNING_MAX = 40
+const EXPERIENTIAL_NODE_CALLS_HEALTHY_MAX = 40
+const EXPERIENTIAL_NODE_CALLS_WARNING_MAX = 60
+const BILL_FINGERPRINT_SCHEMA = 'v4'
+const AGY_MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
+
+function isSafePathSegmentId(id: string): boolean {
+  if (typeof id !== 'string') {
+    return false
+  }
+  const trimmed = id.trim()
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes('\0')
+  ) {
+    return false
+  }
+  return path.basename(trimmed) === trimmed
+}
+
+function isTranscriptWithinSizeLimit(transcriptPath: string | null): transcriptPath is string {
+  if (!transcriptPath) {
+    return false
+  }
+  try {
+    const st = statSync(transcriptPath)
+    return st.isFile() && st.size <= AGY_MAX_TRANSCRIPT_BYTES
+  } catch {
+    return false
+  }
+}
+
+export function isExperientialNodeLabel(nodeLabel: string): boolean {
+  return /体验官|实测/i.test(nodeLabel)
+}
+
+export function evaluateNodeCallSeverity(
+  nodeLabel: string,
+  llmCalls: number
+): {
+  isExperiential: boolean
+  healthyMax: number
+  warningMax: number
+  tone: 'healthy' | 'warning' | 'danger'
+  severity: 0 | 1 | 2
+} {
+  const isExperiential = isExperientialNodeLabel(nodeLabel)
+  const healthyMax = isExperiential
+    ? EXPERIENTIAL_NODE_CALLS_HEALTHY_MAX
+    : REGULAR_NODE_CALLS_HEALTHY_MAX
+  const warningMax = isExperiential
+    ? EXPERIENTIAL_NODE_CALLS_WARNING_MAX
+    : REGULAR_NODE_CALLS_WARNING_MAX
+  if (llmCalls > warningMax) {
+    return { isExperiential, healthyMax, warningMax, tone: 'danger', severity: 2 }
+  }
+  if (llmCalls > healthyMax) {
+    return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
+  }
+  return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
+}
 
 export function buildTokenBadgeSignature(
   badge: PipelineTokenBadgeSummary | null | undefined
@@ -37,11 +107,18 @@ export function buildTokenBadgeSignature(
   return [
     badge.tone,
     badge.llmCalls,
+    badge.peakNodeCalls ?? 'na',
+    badge.peakNodeLabel ?? '',
+    badge.callAlertTone ?? '',
     badge.totalInputTokens,
     badge.totalOutputTokens,
     badge.peakContextTokens,
     badge.over200kCalls,
     badge.cacheHitRate ?? 'na',
+    badge.overallCacheHitRate ?? 'na',
+    badge.warmLlmCalls ?? 'na',
+    badge.ttlCacheDropCount ?? 0,
+    badge.hotCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
     (badge.alerts ?? []).join(',')
@@ -80,6 +157,14 @@ export type TokenSummaryCacheEntry = {
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheReadTokens: number
+  warmLlmCalls?: number
+  warmInputTokens?: number
+  warmCacheReadTokens?: number
+  nonTtlWarmCalls?: number
+  nonTtlWarmInputTokens?: number
+  nonTtlWarmCacheReadTokens?: number
+  ttlCacheDropCount?: number
+  hotCacheBreakCount?: number
   thinkingTokens: number | null
   peakContextTokens: number
   over200kCalls: number
@@ -366,42 +451,13 @@ export type AntigravityMetadataParseResult =
   | { kind: 'empty' }
   | { kind: 'corrupt'; reason: string }
 
-export function parseAntigravityMetadataBlob(blob: Uint8Array): AntigravityMetadataParseResult {
-  if (!(blob instanceof Uint8Array)) {
-    return { kind: 'corrupt', reason: 'not_uint8array' }
-  }
-  if (blob.length === 0) {
-    return { kind: 'empty' }
-  }
-  const top = parseProtoFields(blob)
-  if (!top) {
-    return { kind: 'corrupt', reason: 'invalid_top_wire' }
-  }
+export const AGY_MAX_SNAPSHOT_BLOB_BYTES = 102_400
 
-  let timestampMs: number | null = null
-  const f1 = top.find((x): x is { fn: 1; wt: 2; buf: Uint8Array } => x.fn === 1 && x.wt === 2)
-  if (f1) {
-    const tsFields = parseProtoFields(f1.buf)
-    if (!tsFields) {
-      return { kind: 'corrupt', reason: 'invalid_timestamp_wire' }
-    }
-    const secField = tsFields.find((x) => x.fn === 1 && x.wt === 0)
-    const nanosField = tsFields.find((x) => x.fn === 2 && x.wt === 0)
-    const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
-    const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
-    if (Number.isFinite(sec) && sec > 0) {
-      timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
-    }
-  }
-
-  if (top.some((x) => x.fn === 9 && x.wt !== 2)) {
-    return { kind: 'corrupt', reason: 'invalid_usage_wire_type' }
-  }
-  const f9 = top.find((x): x is { fn: 9; wt: 2; buf: Uint8Array } => x.fn === 9 && x.wt === 2)
-  if (!f9) {
-    return { kind: 'empty' }
-  }
-  const usageFields = parseProtoFields(f9.buf)
+function parseUsageFieldsFromProto(
+  usageBuf: Uint8Array,
+  timestampMs: number | null
+): AntigravityMetadataParseResult {
+  const usageFields = parseProtoFields(usageBuf)
   if (!usageFields) {
     return { kind: 'corrupt', reason: 'invalid_usage_wire' }
   }
@@ -455,6 +511,237 @@ export function parseAntigravityMetadataBlob(blob: Uint8Array): AntigravityMetad
     totalInputTokens,
     logModel: null,
     isEstimated: false
+  }
+}
+
+export function parseAntigravityMetadataBlob(blob: Uint8Array): AntigravityMetadataParseResult {
+  if (!(blob instanceof Uint8Array)) {
+    return { kind: 'corrupt', reason: 'not_uint8array' }
+  }
+  if (blob.length === 0) {
+    return { kind: 'empty' }
+  }
+  const isOversizedSnapshot = blob.byteLength > AGY_MAX_SNAPSHOT_BLOB_BYTES
+  const top = parseProtoFields(blob)
+  if (!top) {
+    return isOversizedSnapshot
+      ? { kind: 'empty' }
+      : { kind: 'corrupt', reason: 'invalid_top_wire' }
+  }
+
+  let timestampMs: number | null = null
+  const f1 = top.find((x): x is { fn: 1; wt: 2; buf: Uint8Array } => x.fn === 1 && x.wt === 2)
+  if (f1 && f1.buf.byteLength <= 64) {
+    const tsFields = parseProtoFields(f1.buf)
+    if (!tsFields) {
+      if (!isOversizedSnapshot) {
+        return { kind: 'corrupt', reason: 'invalid_timestamp_wire' }
+      }
+    } else {
+      const secField = tsFields.find((x) => x.fn === 1 && x.wt === 0)
+      const nanosField = tsFields.find((x) => x.fn === 2 && x.wt === 0)
+      const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
+      const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
+      if (Number.isFinite(sec) && sec > 0) {
+        timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
+      }
+    }
+  }
+
+  if (top.some((x) => x.fn === 9 && x.wt !== 2)) {
+    return isOversizedSnapshot
+      ? { kind: 'empty' }
+      : { kind: 'corrupt', reason: 'invalid_usage_wire_type' }
+  }
+  const f9 = top.find((x): x is { fn: 9; wt: 2; buf: Uint8Array } => x.fn === 9 && x.wt === 2)
+  if (!f9) {
+    return { kind: 'empty' }
+  }
+  const parsed = parseUsageFieldsFromProto(f9.buf, timestampMs)
+  if (parsed.kind === 'corrupt' && isOversizedSnapshot) {
+    return { kind: 'empty' }
+  }
+  return parsed
+}
+
+export function parseAntigravityGenMetadataBlob(
+  blob: Uint8Array
+): AntigravityMetadataParseResult {
+  if (!(blob instanceof Uint8Array)) {
+    return { kind: 'corrupt', reason: 'not_uint8array' }
+  }
+  if (blob.length === 0) {
+    return { kind: 'empty' }
+  }
+  const isOversizedSnapshot = blob.byteLength > AGY_MAX_SNAPSHOT_BLOB_BYTES
+  // Strictly skip >100KB state/environment snapshot blobs that lack a compact exact usage structure;
+  // NEVER estimate tokens from raw snapshot byte length.
+  const top = parseProtoFields(blob)
+  if (!top) {
+    return isOversizedSnapshot
+      ? { kind: 'empty' }
+      : { kind: 'corrupt', reason: 'invalid_gen_wire' }
+  }
+
+  // Layout A: direct top-level field 9 usage (same as steps.metadata)
+  const f9 = top.find((x): x is { fn: 9; wt: 2; buf: Uint8Array } => x.fn === 9 && x.wt === 2)
+  if (f9 && f9.buf.byteLength <= 1024) {
+    const directRes = parseUsageFieldsFromProto(f9.buf, null)
+    if (directRes.kind === 'step') {
+      return directRes
+    }
+  }
+
+  // Layout B: gen_metadata record -> top field 1 (sub-message) -> field 4 (exact usage varints).
+  // Retain >100KB records that genuinely carry a compact (<=1024B) field 1.4 exact usage block,
+  // while filtering out >100KB bare state/environment snapshot blobs lacking compact field 1.4 usage.
+  const f1 = top.find((x): x is { fn: 1; wt: 2; buf: Uint8Array } => x.fn === 1 && x.wt === 2)
+  if (!f1) {
+    return { kind: 'empty' }
+  }
+  const sub = parseProtoFields(f1.buf)
+  if (!sub) {
+    return { kind: 'empty' }
+  }
+  const f4 = sub.find((x): x is { fn: 4; wt: 2; buf: Uint8Array } => x.fn === 4 && x.wt === 2)
+  if (!f4 || f4.buf.byteLength > 1024) {
+    if (isOversizedSnapshot) {
+      return { kind: 'empty' }
+    }
+    return { kind: 'empty' }
+  }
+  let timestampMs: number | null = null
+  const f11 = sub.find((x): x is { fn: 11; wt: 2; buf: Uint8Array } => x.fn === 11 && x.wt === 2)
+  if (f11 && f11.buf.byteLength <= 32) {
+    const tsFields = parseProtoFields(f11.buf)
+    const secField = tsFields?.find((x) => x.fn === 1 && x.wt === 0)
+    const nanosField = tsFields?.find((x) => x.fn === 2 && x.wt === 0)
+    const sec = secField && secField.wt === 0 ? Number(secField.val) : 0
+    const nanos = nanosField && nanosField.wt === 0 ? Number(nanosField.val) : 0
+    if (Number.isFinite(sec) && sec > 1_000_000_000) {
+      timestampMs = sec * 1000 + Math.floor(nanos / 1_000_000)
+    }
+  }
+  const parsed = parseUsageFieldsFromProto(f4.buf, timestampMs)
+  return parsed.kind === 'step' ? parsed : { kind: 'empty' }
+}
+
+export function parseAntigravityTranscriptJsonl(content: string): {
+  steps: TokenStep[]
+  logModel: string | null
+} {
+  const lines = content.split(/\r?\n/)
+  const byStepKey = new Map<string, TokenStep>()
+  const orderedKeys: string[] = []
+  let latestModel: string | null = null
+  let anonSeq = 0
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line) {
+      continue
+    }
+    let obj: Record<string, unknown>
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    if (!obj || typeof obj !== 'object') {
+      continue
+    }
+    const recType = typeof obj.type === 'string' ? obj.type.trim().toUpperCase() : ''
+    const nestedUsage =
+      obj.usage && typeof obj.usage === 'object'
+        ? (obj.usage as Record<string, unknown>)
+        : null
+    const hasExplicitTokenFields =
+      typeof obj.input_tokens === 'number' ||
+      typeof obj.cache_read_tokens === 'number' ||
+      typeof obj.output_tokens === 'number' ||
+      (nestedUsage !== null &&
+        (typeof nestedUsage.input_tokens === 'number' ||
+          typeof nestedUsage.cache_read_tokens === 'number' ||
+          typeof nestedUsage.cache_read_input_tokens === 'number'))
+    if (recType !== 'PLANNER_RESPONSE' && !hasExplicitTokenFields) {
+      continue
+    }
+
+    const uncachedInputTokens = toPositiveInt(
+      obj.input_tokens ?? nestedUsage?.input_tokens
+    )
+    const cacheReadInputTokens = toPositiveInt(
+      obj.cache_read_tokens ??
+        obj.cache_read_input_tokens ??
+        nestedUsage?.cache_read_tokens ??
+        nestedUsage?.cache_read_input_tokens
+    )
+    const cacheWriteInputTokens = toPositiveInt(
+      obj.cache_write_tokens ??
+        obj.cache_creation_input_tokens ??
+        nestedUsage?.cache_write_tokens ??
+        nestedUsage?.cache_creation_input_tokens
+    )
+    const totalOutputTokens = toPositiveInt(
+      obj.output_tokens ?? nestedUsage?.output_tokens
+    )
+    const totalInputTokens =
+      uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
+
+    if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
+      continue
+    }
+
+    const rawThinkingNum =
+      typeof obj.thinking_tokens === 'number'
+        ? obj.thinking_tokens
+        : typeof nestedUsage?.thinking_tokens === 'number'
+          ? nestedUsage.thinking_tokens
+          : null
+    const thinkingTokens =
+      rawThinkingNum !== null && Number.isFinite(rawThinkingNum) && rawThinkingNum >= 0
+        ? Math.round(rawThinkingNum)
+        : null
+    const visibleOutputTokens =
+      thinkingTokens !== null && totalOutputTokens >= thinkingTokens
+        ? totalOutputTokens - thinkingTokens
+        : null
+
+    const stepModel =
+      typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
+    if (stepModel) {
+      latestModel = stepModel
+    }
+
+    const timestampMs =
+      parseTimestampMs(obj.created_at) ??
+      parseTimestampMs(obj.timestamp) ??
+      parseTimestampMs(obj.completed_at)
+
+    const key =
+      typeof obj.step_index === 'number' && Number.isFinite(obj.step_index)
+        ? `step:${obj.step_index}`
+        : `line:${anonSeq++}`
+    if (!byStepKey.has(key)) {
+      orderedKeys.push(key)
+    }
+    byStepKey.set(key, {
+      timestampMs,
+      uncachedInputTokens,
+      cacheWriteInputTokens,
+      cacheReadInputTokens,
+      totalOutputTokens,
+      thinkingTokens,
+      visibleOutputTokens,
+      totalInputTokens,
+      logModel: stepModel,
+      isEstimated: false
+    })
+  }
+
+  return {
+    steps: orderedKeys.map((k) => byStepKey.get(k)!),
+    logModel: latestModel
   }
 }
 
@@ -675,10 +962,17 @@ export function parseCodexJsonlContent(content: string): {
 function buildBillFingerprint(
   filePath: string,
   st: { mtimeMs: number; size: number },
-  walSt?: { mtimeMs: number; size: number } | null
+  walSt?: { mtimeMs: number; size: number } | null,
+  companionSt?: { tag: string; mtimeMs: number; size: number } | null
 ): string {
-  const base = `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
-  return walSt ? `${base}|wal:${walSt.mtimeMs}|${walSt.size}` : base
+  let out = `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
+  if (walSt) {
+    out += `|wal:${walSt.mtimeMs}|${walSt.size}`
+  }
+  if (companionSt) {
+    out += `|${companionSt.tag}:${companionSt.mtimeMs}|${companionSt.size}`
+  }
+  return out
 }
 
 async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
@@ -690,6 +984,57 @@ async function fileStatOrNull(filePath: string): Promise<fs.FileStats | null> {
   }
 }
 
+function resolveAgyCompanionPaths(filePath: string): {
+  counterpartDbPath: string | null
+  counterpartTranscriptPath: string | null
+} {
+  const normalized = path.normalize(filePath)
+  const baseName = path.basename(normalized)
+  if (baseName.toLowerCase().endsWith('.db')) {
+    const parentDir = path.dirname(normalized)
+    if (path.basename(parentDir) === 'conversations') {
+      const agyHome = path.dirname(parentDir)
+      const convId = baseName.slice(0, -3)
+      if (!isSafePathSegmentId(convId)) {
+        return { counterpartDbPath: null, counterpartTranscriptPath: null }
+      }
+      return {
+        counterpartDbPath: null,
+        counterpartTranscriptPath: path.join(
+          agyHome,
+          'brain',
+          convId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        )
+      }
+    }
+  } else if (baseName === 'transcript.jsonl') {
+    // .../<agyHome>/brain/<convId>/.system_generated/logs/transcript.jsonl
+    const logsDir = path.dirname(normalized)
+    const sysGenDir = path.dirname(logsDir)
+    const convDir = path.dirname(sysGenDir)
+    const brainDir = path.dirname(convDir)
+    if (
+      path.basename(logsDir) === 'logs' &&
+      path.basename(sysGenDir) === '.system_generated' &&
+      path.basename(brainDir) === 'brain'
+    ) {
+      const agyHome = path.dirname(brainDir)
+      const convId = path.basename(convDir)
+      if (!isSafePathSegmentId(convId)) {
+        return { counterpartDbPath: null, counterpartTranscriptPath: null }
+      }
+      return {
+        counterpartDbPath: path.join(agyHome, 'conversations', `${convId}.db`),
+        counterpartTranscriptPath: null
+      }
+    }
+  }
+  return { counterpartDbPath: null, counterpartTranscriptPath: null }
+}
+
 async function statBillFileWithFingerprint(
   filePath: string
 ): Promise<{ stat: fs.FileStats; fingerprint: string } | null> {
@@ -698,13 +1043,30 @@ async function statBillFileWithFingerprint(
     return null
   }
   const lower = filePath.toLowerCase()
-  const walSt =
+  let walSt =
     lower.endsWith('.db') || lower.endsWith('.sqlite')
       ? await fileStatOrNull(`${filePath}-wal`)
       : null
+  let companionSt: { tag: string; mtimeMs: number; size: number } | null = null
+  const { counterpartDbPath, counterpartTranscriptPath } = resolveAgyCompanionPaths(filePath)
+  if (counterpartTranscriptPath) {
+    const trSt = await fileStatOrNull(counterpartTranscriptPath)
+    if (trSt) {
+      companionSt = { tag: 'tr', mtimeMs: trSt.mtimeMs, size: trSt.size }
+    }
+  } else if (counterpartDbPath) {
+    const dbSt = await fileStatOrNull(counterpartDbPath)
+    if (dbSt) {
+      const dbWalSt = await fileStatOrNull(`${counterpartDbPath}-wal`)
+      if (dbWalSt && !walSt) {
+        walSt = dbWalSt
+      }
+      companionSt = { tag: 'db', mtimeMs: dbSt.mtimeMs, size: dbSt.size }
+    }
+  }
   return {
     stat: st,
-    fingerprint: buildBillFingerprint(filePath, st, walSt)
+    fingerprint: buildBillFingerprint(filePath, st, walSt, companionSt)
   }
 }
 
@@ -808,17 +1170,57 @@ function computeStepSpikesMeta(steps: readonly TokenStep[]): {
   return { spikeCount, maxSpikeDelta, stepSpikeDeltas }
 }
 
-function computeSessionCacheBreakpoints(
+function analyzeSessionWarmCacheAndBreakpoints(
   steps: readonly TokenStep[],
   nodeLabel: string
-): TokenCacheBreakpoint[] {
-  const out: TokenCacheBreakpoint[] = []
+): {
+  warmLlmCalls: number
+  warmInputTokens: number
+  warmCacheReadTokens: number
+  nonTtlWarmCalls: number
+  nonTtlWarmInputTokens: number
+  nonTtlWarmCacheReadTokens: number
+  ttlCacheDropCount: number
+  hotCacheBreakCount: number
+  breakpoints: TokenCacheBreakpoint[]
+} {
+  let warmLlmCalls = 0
+  let warmInputTokens = 0
+  let warmCacheReadTokens = 0
+  let nonTtlWarmCalls = 0
+  let nonTtlWarmInputTokens = 0
+  let nonTtlWarmCacheReadTokens = 0
+  let ttlCacheDropCount = 0
+  let hotCacheBreakCount = 0
+  const breakpoints: TokenCacheBreakpoint[] = []
+
+  // Exclude step 0 (the session's initial cold-start LLM call); evaluate warm turns i >= 1
   for (let i = 1; i < steps.length; i++) {
     const prev = steps[i - 1]
     const curr = steps[i]
+
+    warmLlmCalls++
+    warmInputTokens += curr.totalInputTokens
+    warmCacheReadTokens += curr.cacheReadInputTokens
+
+    const deltaMs =
+      prev.timestampMs !== null &&
+      curr.timestampMs !== null &&
+      curr.timestampMs >= prev.timestampMs
+        ? curr.timestampMs - prev.timestampMs
+        : null
+    const isOverTtl = deltaMs !== null && deltaMs > CACHE_TTL_EXPIRY_MS
+
+    if (!isOverTtl) {
+      nonTtlWarmCalls++
+      nonTtlWarmInputTokens += curr.totalInputTokens
+      nonTtlWarmCacheReadTokens += curr.cacheReadInputTokens
+    }
+
     if (curr.isEstimated || prev.isEstimated || prev.totalInputTokens < 4096) {
       continue
     }
+
     const prevHitPct =
       prev.totalInputTokens > 0
         ? Math.round((prev.cacheReadInputTokens / prev.totalInputTokens) * 1000) / 10
@@ -827,32 +1229,75 @@ function computeSessionCacheBreakpoints(
       curr.totalInputTokens > 0
         ? Math.round((curr.cacheReadInputTokens / curr.totalInputTokens) * 1000) / 10
         : 0
-    const isZeroDrop = curr.cacheReadInputTokens === 0 && curr.uncachedInputTokens >= 4096
-    const isSharpDrop = prevHitPct - currHitPct >= 45 && curr.uncachedInputTokens >= 8000
-    if (!isZeroDrop && !isSharpDrop) {
+
+    const hadPriorCacheBasis =
+      i === 1 || prev.cacheReadInputTokens > 0 || prev.cacheWriteInputTokens > 0
+    const isZeroDrop =
+      hadPriorCacheBasis &&
+      curr.cacheReadInputTokens === 0 &&
+      curr.uncachedInputTokens >= 4096
+    const isRelativeDrop70 =
+      prev.cacheReadInputTokens >= 4096 &&
+      curr.uncachedInputTokens >= 4096 &&
+      ((prev.cacheReadInputTokens - curr.cacheReadInputTokens) / prev.cacheReadInputTokens >
+        0.7 ||
+        (prevHitPct > 0 && (prevHitPct - currHitPct) / prevHitPct > 0.7))
+    const isSharpPctDrop = prevHitPct - currHitPct >= 45 && curr.uncachedInputTokens >= 8000
+
+    if (!isZeroDrop && !isRelativeDrop70 && !isSharpPctDrop) {
       continue
     }
-    const pauseSeconds =
-      prev.timestampMs !== null && curr.timestampMs !== null && curr.timestampMs >= prev.timestampMs
-        ? Math.round((curr.timestampMs - prev.timestampMs) / 1000)
-        : null
-    let reason = '上下文前缀变化或工具集切换触发缓存重建'
-    if (pauseSeconds !== null && pauseSeconds >= 300) {
-      const mins = Math.floor(pauseSeconds / 60)
-      const secs = pauseSeconds % 60
-      reason = `停顿 ${mins}m${secs}s 超出缓存存活窗口（约 5 分钟）`
+
+    const pauseSeconds = deltaMs !== null ? Math.round(deltaMs / 1000) : null
+    let category: TokenCacheBreakCategory
+    let reason: string
+    if (isOverTtl) {
+      ttlCacheDropCount++
+      category = 'ttl_expired'
+      const totalSec = pauseSeconds ?? 301
+      const mins = Math.floor(totalSec / 60)
+      const secs = totalSec % 60
+      reason = `TTL 自然过期：停顿 ${mins}m${secs}s 超出 5 分钟缓存存活窗口`
+    } else {
+      hotCacheBreakCount++
+      category = 'hot_prefix_break'
+      reason =
+        pauseSeconds !== null
+          ? `热执行前缀击穿：间隔 ${pauseSeconds}s (<=5m) 内缓存骤降，疑似动态上下文前缀或工具集切换`
+          : '热执行前缀击穿：上下文前缀变化或工具集切换触发缓存重建'
     }
-    out.push({
+
+    breakpoints.push({
       nodeLabel,
       stepLabel: `Step #${i + 1}`,
       prevHitRatePct: prevHitPct,
       currHitRatePct: currHitPct,
       coldInputTokens: curr.uncachedInputTokens,
       pauseSeconds,
+      category,
+      deltaMs,
       reason
     })
   }
-  return out
+
+  return {
+    warmLlmCalls,
+    warmInputTokens,
+    warmCacheReadTokens,
+    nonTtlWarmCalls,
+    nonTtlWarmInputTokens,
+    nonTtlWarmCacheReadTokens,
+    ttlCacheDropCount,
+    hotCacheBreakCount,
+    breakpoints
+  }
+}
+
+function computeSessionCacheBreakpoints(
+  steps: readonly TokenStep[],
+  nodeLabel: string
+): TokenCacheBreakpoint[] {
+  return analyzeSessionWarmCacheAndBreakpoints(steps, nodeLabel).breakpoints
 }
 
 function resolveModelName(
@@ -896,21 +1341,35 @@ function formatCompactTokens(n: number): string {
   return String(n)
 }
 
+type SessionSummaryWithNode = {
+  summary: TokenSummaryCacheEntry
+  nodeLabel: string
+}
+
 function aggregateBadgeFromSummaries(
   pipelineKey: string,
-  summaries: readonly TokenSummaryCacheEntry[]
+  items: readonly SessionSummaryWithNode[]
 ): PipelineTokenBadgeSummary {
-  const valid = summaries.filter((s) => s.quality !== 'unavailable' && s.llmCalls > 0)
+  const valid = items.filter(
+    (it) => it.summary.quality !== 'unavailable' && it.summary.llmCalls > 0
+  )
   if (valid.length === 0) {
     return {
       pipelineKey,
       tone: 'unavailable',
       llmCalls: 0,
+      peakNodeCalls: 0,
+      peakNodeLabel: null,
+      callAlertTone: 'healthy',
       totalInputTokens: 0,
       totalOutputTokens: 0,
       peakContextTokens: 0,
       over200kCalls: 0,
       cacheHitRate: null,
+      overallCacheHitRate: null,
+      warmLlmCalls: 0,
+      ttlCacheDropCount: 0,
+      hotCacheBreakCount: 0,
       spikeCount: 0,
       isEstimated: false,
       alerts: []
@@ -918,9 +1377,24 @@ function aggregateBadgeFromSummaries(
   }
 
   let llmCalls = 0
+  let peakNodeCalls = 0
+  let peakNodeLabel: string | null = null
+  let peakNodeSeverity = -1
+  let maxCallSeverity: 0 | 1 | 2 = 0
+  let callAlertTone: 'healthy' | 'warning' | 'danger' = 'healthy'
+
   let totalInputTokens = 0
   let totalOutputTokens = 0
   let totalCacheReadTokens = 0
+  let warmLlmCalls = 0
+  let warmInputTokens = 0
+  let warmCacheReadTokens = 0
+  let nonTtlWarmCalls = 0
+  let nonTtlWarmInputTokens = 0
+  let nonTtlWarmCacheReadTokens = 0
+  let ttlCacheDropCount = 0
+  let hotCacheBreakCount = 0
+
   let peakContextTokens = 0
   let over200kCalls = 0
   let spikeCount = 0
@@ -928,11 +1402,34 @@ function aggregateBadgeFromSummaries(
   let hasContinuousCalls = false
   let isEstimated = false
 
-  for (const s of valid) {
+  for (const { summary: s, nodeLabel } of valid) {
     llmCalls += s.llmCalls
+    const callEval = evaluateNodeCallSeverity(nodeLabel, s.llmCalls)
+    if (callEval.severity > maxCallSeverity) {
+      maxCallSeverity = callEval.severity
+      callAlertTone = callEval.tone
+    }
+    if (
+      s.llmCalls > peakNodeCalls ||
+      (s.llmCalls === peakNodeCalls && callEval.severity > peakNodeSeverity)
+    ) {
+      peakNodeCalls = s.llmCalls
+      peakNodeLabel = nodeLabel
+      peakNodeSeverity = callEval.severity
+    }
+
     totalInputTokens += s.totalInputTokens
     totalOutputTokens += s.totalOutputTokens
     totalCacheReadTokens += s.totalCacheReadTokens
+    warmLlmCalls += s.warmLlmCalls ?? 0
+    warmInputTokens += s.warmInputTokens ?? 0
+    warmCacheReadTokens += s.warmCacheReadTokens ?? 0
+    nonTtlWarmCalls += s.nonTtlWarmCalls ?? 0
+    nonTtlWarmInputTokens += s.nonTtlWarmInputTokens ?? 0
+    nonTtlWarmCacheReadTokens += s.nonTtlWarmCacheReadTokens ?? 0
+    ttlCacheDropCount += s.ttlCacheDropCount ?? 0
+    hotCacheBreakCount += s.hotCacheBreakCount ?? 0
+
     if (s.peakContextTokens > peakContextTokens) {
       peakContextTokens = s.peakContextTokens
     }
@@ -949,19 +1446,37 @@ function aggregateBadgeFromSummaries(
     }
   }
 
-  const cacheHitRate =
-    totalInputTokens > 0 && llmCalls >= 2 && !(isEstimated && totalCacheReadTokens === 0)
+  const overallCacheHitRate =
+    totalInputTokens > 0 && !(isEstimated && totalCacheReadTokens === 0)
       ? Math.round((totalCacheReadTokens / totalInputTokens) * 1000) / 10
+      : null
+
+  const cacheHitRate =
+    warmLlmCalls > 0 && warmInputTokens > 0 && !(isEstimated && warmCacheReadTokens === 0)
+      ? Math.round((warmCacheReadTokens / warmInputTokens) * 1000) / 10
+      : null
+
+  const nonTtlWarmHitRate =
+    nonTtlWarmCalls > 0 &&
+    nonTtlWarmInputTokens > 0 &&
+    !(isEstimated && nonTtlWarmCacheReadTokens === 0)
+      ? Math.round((nonTtlWarmCacheReadTokens / nonTtlWarmInputTokens) * 1000) / 10
       : null
 
   const alerts: TokenAlertCode[] = []
   if (over200kCalls > 0) {
     alerts.push('over_200k')
   }
-  if (llmCalls >= 20) {
+  if (maxCallSeverity >= 1) {
     alerts.push('high_calls')
   }
-  if (hasContinuousCalls && cacheHitRate !== null && cacheHitRate < 70) {
+  if (
+    hotCacheBreakCount > 0 ||
+    (warmLlmCalls > 0 &&
+      hasContinuousCalls &&
+      nonTtlWarmHitRate !== null &&
+      nonTtlWarmHitRate < 70)
+  ) {
     alerts.push('low_cache')
   }
   if (spikeCount > 0) {
@@ -971,7 +1486,7 @@ function aggregateBadgeFromSummaries(
   let tone: TokenHealthTone = isEstimated ? 'estimated' : 'healthy'
   if (
     over200kCalls > 0 ||
-    llmCalls >= 40 ||
+    maxCallSeverity >= 2 ||
     maxSpikeDelta >= DANGER_SPIKE_THRESHOLD_TOKENS
   ) {
     tone = 'danger'
@@ -983,11 +1498,18 @@ function aggregateBadgeFromSummaries(
     pipelineKey,
     tone,
     llmCalls,
+    peakNodeCalls,
+    peakNodeLabel,
+    callAlertTone,
     totalInputTokens,
     totalOutputTokens,
     peakContextTokens,
     over200kCalls,
     cacheHitRate,
+    overallCacheHitRate,
+    warmLlmCalls,
+    ttlCacheDropCount,
+    hotCacheBreakCount,
     spikeCount,
     isEstimated,
     alerts
@@ -1109,6 +1631,9 @@ export function createTokenDiagnosticsEngine(deps: {
   }
 
   const findClaudeFile = async (nativeId: string): Promise<string | null> => {
+    if (!isSafePathSegmentId(nativeId)) {
+      return null
+    }
     const cached = claudeFileIndex.get(nativeId)
     if (cached && (await fileStatOrNull(cached))) {
       return cached
@@ -1118,6 +1643,9 @@ export function createTokenDiagnosticsEngine(deps: {
   }
 
   const findCodexFile = async (nativeId: string): Promise<string | null> => {
+    if (!isSafePathSegmentId(nativeId)) {
+      return null
+    }
     const lowerId = nativeId.toLowerCase()
     const direct = codexFileIndex.get(lowerId)
     if (direct && (await fileStatOrNull(direct))) {
@@ -1158,33 +1686,61 @@ export function createTokenDiagnosticsEngine(deps: {
     return null
   }
 
-  const findAgyConversationDb = async (
+  const findAgySessionArtifacts = async (
     adoptedNativeId: string,
     accountHome: string | null
-  ): Promise<string | null> => {
+  ): Promise<{ dbPath: string | null; transcriptPath: string | null }> => {
+    if (!isSafePathSegmentId(adoptedNativeId)) {
+      return { dbPath: null, transcriptPath: null }
+    }
+    let dbPath: string | null = null
+    let transcriptPath: string | null = null
+
+    const checkHomeDir = async (homeDir: string): Promise<void> => {
+      if (!dbPath) {
+        const dbCandidate = path.join(homeDir, 'conversations', `${adoptedNativeId}.db`)
+        if (await fileStatOrNull(dbCandidate)) {
+          dbPath = dbCandidate
+        }
+      }
+      if (!transcriptPath) {
+        const trCandidate = path.join(
+          homeDir,
+          'brain',
+          adoptedNativeId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        )
+        if (await fileStatOrNull(trCandidate)) {
+          transcriptPath = trCandidate
+        }
+      }
+    }
+
     if (accountHome) {
-      const direct = path.join(accountHome, 'conversations', `${adoptedNativeId}.db`)
-      if (await fileStatOrNull(direct)) {
-        return direct
+      await checkHomeDir(accountHome)
+    }
+
+    if (!dbPath || !transcriptPath) {
+      const agyRoot = path.join(orcaDataDir, 'agy-sessions')
+      try {
+        const subs = await fs.readdir(agyRoot, { withFileTypes: true })
+        for (const sub of subs) {
+          if (!sub.isDirectory()) {
+            continue
+          }
+          await checkHomeDir(path.join(agyRoot, sub.name))
+          if (dbPath && transcriptPath) {
+            break
+          }
+        }
+      } catch {
+        // ignore missing agy-sessions directory
       }
     }
-    const agyRoot = path.join(orcaDataDir, 'agy-sessions')
-    let subs: fs.Dirent[]
-    try {
-      subs = await fs.readdir(agyRoot, { withFileTypes: true })
-    } catch {
-      return null
-    }
-    for (const sub of subs) {
-      if (!sub.isDirectory()) {
-        continue
-      }
-      const candidate = path.join(agyRoot, sub.name, 'conversations', `${adoptedNativeId}.db`)
-      if (await fileStatOrNull(candidate)) {
-        return candidate
-      }
-    }
-    return null
+
+    return { dbPath, transcriptPath }
   }
 
   const resolveSessionsForTarget = async (
@@ -1811,10 +2367,20 @@ export function createTokenDiagnosticsEngine(deps: {
           typeof rec.provider === 'string' && rec.provider.trim()
             ? rec.provider.trim().toLowerCase()
             : 'unknown'
-        const accountHome =
-          typeof rec.accountHome === 'string' && rec.accountHome.trim()
-            ? rec.accountHome.trim()
-            : null
+        let rawAccountHome: string | null = null
+        if (typeof rec.accountHome === 'string' && rec.accountHome.trim()) {
+          rawAccountHome = rec.accountHome.trim()
+        } else if (rec.accountHome && typeof rec.accountHome === 'object') {
+          const objPath = (rec.accountHome as Record<string, unknown>).path
+          if (typeof objPath === 'string' && objPath.trim()) {
+            rawAccountHome = objPath.trim()
+          }
+        }
+        const accountHome = rawAccountHome
+          ? path.isAbsolute(rawAccountHome)
+            ? rawAccountHome
+            : path.join(orcaDataDir, rawAccountHome)
+          : null
 
         let adoptedNativeId =
           typeof row.adopted_native_id === 'string' && row.adopted_native_id.trim()
@@ -1976,15 +2542,25 @@ export function createTokenDiagnosticsEngine(deps: {
     const nativeId = meta?.adoptedNativeId ?? candidate.sessionId
 
     if (provider === 'antigravity') {
-      const dbPath = await findAgyConversationDb(nativeId, meta?.accountHome ?? null)
-      if (dbPath) {
-        const billInfo = await statBillFileWithFingerprint(dbPath)
-        if (billInfo) {
-          metrics.billReads++
-          const fp = billInfo.fingerprint
-          let selfCheckOk = true
-          const steps: TokenStep[] = []
-          const readOk = withReadOnlySqlite(dbPath, (db) => {
+      const { dbPath, transcriptPath } = await findAgySessionArtifacts(
+        nativeId,
+        meta?.accountHome ?? null
+      )
+
+      const readAgyDbExactSteps = (
+        targetDbPath: string
+      ): {
+        readOk: boolean
+        selfCheckOk: boolean
+        skippedOversizedSnapshot: boolean
+        steps: TokenStep[]
+      } => {
+        let selfCheckOk = true
+        let skippedOversizedSnapshot = false
+        const steps: TokenStep[] = []
+        const readOk = withReadOnlySqlite(targetDbPath, (db) => {
+          const stepCols = getTableColumns(db, 'steps')
+          if (stepCols.has('metadata')) {
             const rows = db
               .prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC')
               .all()
@@ -1996,6 +2572,9 @@ export function createTokenDiagnosticsEngine(deps: {
               }
               const parsed = parseAntigravityMetadataBlob(rawBlob)
               if (parsed.kind === 'empty') {
+                if (rawBlob.byteLength > AGY_MAX_SNAPSHOT_BLOB_BYTES) {
+                  skippedOversizedSnapshot = true
+                }
                 continue
               }
               if (parsed.kind === 'corrupt') {
@@ -2005,19 +2584,137 @@ export function createTokenDiagnosticsEngine(deps: {
               const { kind: _kind, ...step } = parsed
               steps.push(step)
             }
-            return true
-          })
+          }
 
-          if (readOk && selfCheckOk && steps.length > 0) {
+          // Fallback/supplement from gen_metadata when steps table has no exact usage rows yet,
+          // strictly skipping >100KB trailing state/environment snapshot blobs without exact usage.
+          if (selfCheckOk && steps.length === 0) {
+            const genCols = getTableColumns(db, 'gen_metadata')
+            if (genCols.has('data')) {
+              const genRows = db
+                .prepare('SELECT idx, data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx ASC')
+                .all()
+              for (const r of genRows) {
+                const rawBlob = r.data
+                if (!(rawBlob instanceof Uint8Array)) {
+                  continue
+                }
+                const parsed = parseAntigravityGenMetadataBlob(rawBlob)
+                if (parsed.kind === 'empty') {
+                  if (rawBlob.byteLength > AGY_MAX_SNAPSHOT_BLOB_BYTES) {
+                    skippedOversizedSnapshot = true
+                  }
+                  continue
+                }
+                if (parsed.kind === 'corrupt') {
+                  selfCheckOk = false
+                  break
+                }
+                const { kind: _kind, ...step } = parsed
+                steps.push(step)
+              }
+            }
+          }
+          return true
+        })
+
+        return {
+          readOk: Boolean(readOk),
+          selfCheckOk,
+          skippedOversizedSnapshot,
+          steps
+        }
+      }
+
+      // Priority 1: Exact reconciliation via transcript.jsonl (PLANNER_RESPONSE input_tokens + cache_read_tokens)
+      if (isTranscriptWithinSizeLimit(transcriptPath)) {
+        const trBillInfo = await statBillFileWithFingerprint(transcriptPath)
+        if (trBillInfo && trBillInfo.stat.size <= AGY_MAX_TRANSCRIPT_BYTES) {
+          metrics.billReads++
+          let trText = ''
+          try {
+            trText = await fs.readFile(transcriptPath, 'utf8')
+          } catch {
+            trText = ''
+          }
+          const trParsed = parseAntigravityTranscriptJsonl(trText)
+          if (trParsed.steps.length > 0) {
+            const mergedSteps = trParsed.steps.map((s) => ({ ...s }))
+            if (dbPath) {
+              const dbRes = readAgyDbExactSteps(dbPath)
+              if (dbRes.readOk && dbRes.selfCheckOk && dbRes.steps.length > 0) {
+                // Enrich missing thinkingTokens on aligned exact steps without altering token totals or step count
+                const commonLen = Math.min(mergedSteps.length, dbRes.steps.length)
+                for (let i = 0; i < commonLen; i++) {
+                  const trStep = mergedSteps[i]
+                  const dbStep = dbRes.steps[i]
+                  if (
+                    trStep.thinkingTokens === null &&
+                    dbStep.thinkingTokens !== null &&
+                    dbStep.totalOutputTokens === trStep.totalOutputTokens
+                  ) {
+                    trStep.thinkingTokens = dbStep.thinkingTokens
+                    trStep.visibleOutputTokens = dbStep.visibleOutputTokens
+                  }
+                }
+                // Append any newer exact DB steps that have not flushed to transcript.jsonl yet
+                const lastTrTs = mergedSteps[mergedSteps.length - 1]?.timestampMs ?? null
+                if (dbRes.steps.length > mergedSteps.length && lastTrTs !== null) {
+                  for (let i = mergedSteps.length; i < dbRes.steps.length; i++) {
+                    const extra = dbRes.steps[i]
+                    if (
+                      !extra.isEstimated &&
+                      extra.timestampMs !== null &&
+                      extra.timestampMs > lastTrTs
+                    ) {
+                      mergedSteps.push(extra)
+                    }
+                  }
+                }
+              }
+            }
+            return {
+              quality: 'exact',
+              billFilePath: transcriptPath,
+              fingerprint: trBillInfo.fingerprint,
+              sourceHint: null,
+              steps: mergedSteps,
+              logModel: trParsed.logModel
+            }
+          }
+        }
+      }
+
+      // Priority 2: Antigravity .db exact usage (steps / gen_metadata with >100KB snapshot blob filtering)
+      if (dbPath) {
+        const billInfo = await statBillFileWithFingerprint(dbPath)
+        if (billInfo) {
+          metrics.billReads++
+          const fp = billInfo.fingerprint
+          const dbRes = readAgyDbExactSteps(dbPath)
+
+          if (dbRes.readOk && dbRes.selfCheckOk && dbRes.steps.length > 0) {
             return {
               quality: 'exact',
               billFilePath: dbPath,
               fingerprint: fp,
               sourceHint: null,
-              steps,
+              steps: dbRes.steps,
               logModel: null
             }
           }
+
+          if (dbRes.readOk && dbRes.selfCheckOk && dbRes.skippedOversizedSnapshot) {
+            return {
+              quality: 'unavailable',
+              billFilePath: dbPath,
+              fingerprint: fp,
+              sourceHint: '会话运行中尚未产出完整精确步骤（已过滤大体积状态快照块）',
+              steps: [],
+              logModel: null
+            }
+          }
+
           // Self-check failed or corrupt protobuf -> fallback to journal_items contextUsage
           const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
           if (fallbackSteps.length > 0) {
@@ -2041,7 +2738,7 @@ export function createTokenDiagnosticsEngine(deps: {
         }
       }
 
-      // Antigravity db missing -> fallback to journal_items contextUsage
+      // Antigravity db & transcript missing -> fallback to journal_items contextUsage
       const fallbackSteps = await readJournalTurnFallback(candidate.sessionId)
       if (fallbackSteps.length > 0) {
         return {
@@ -2216,7 +2913,8 @@ export function createTokenDiagnosticsEngine(deps: {
     const nativeId = meta.adoptedNativeId ?? candidate.sessionId
     let p: string | null = null
     if (meta.provider === 'antigravity') {
-      p = await findAgyConversationDb(nativeId, meta.accountHome)
+      const arts = await findAgySessionArtifacts(nativeId, meta.accountHome)
+      p = isTranscriptWithinSizeLimit(arts.transcriptPath) ? arts.transcriptPath : arts.dbPath
     } else if (meta.provider === 'claude') {
       p = await findClaudeFile(nativeId)
     } else if (meta.provider === 'codex') {
@@ -2348,6 +3046,7 @@ export function createTokenDiagnosticsEngine(deps: {
     const thinkingTokens =
       steps.length === 0 || quality === 'estimated' || anyNullThinking ? null : thinkingSum
     const { spikeCount, maxSpikeDelta } = computeStepSpikesMeta(steps)
+    const warmStats = analyzeSessionWarmCacheAndBreakpoints(steps, candidate.nodeLabel)
 
     const summary: TokenSummaryCacheEntry = {
       cacheKey,
@@ -2362,6 +3061,14 @@ export function createTokenDiagnosticsEngine(deps: {
       totalInputTokens,
       totalOutputTokens,
       totalCacheReadTokens,
+      warmLlmCalls: warmStats.warmLlmCalls,
+      warmInputTokens: warmStats.warmInputTokens,
+      warmCacheReadTokens: warmStats.warmCacheReadTokens,
+      nonTtlWarmCalls: warmStats.nonTtlWarmCalls,
+      nonTtlWarmInputTokens: warmStats.nonTtlWarmInputTokens,
+      nonTtlWarmCacheReadTokens: warmStats.nonTtlWarmCacheReadTokens,
+      ttlCacheDropCount: warmStats.ttlCacheDropCount,
+      hotCacheBreakCount: warmStats.hotCacheBreakCount,
       thinkingTokens,
       peakContextTokens,
       over200kCalls,
@@ -2508,7 +3215,12 @@ export function createTokenDiagnosticsEngine(deps: {
       }
     })
 
-    spikes.sort((a, b) => b.deltaTokens - a.deltaTokens)
+    spikes.sort(
+      (a, b) =>
+        b.deltaTokens - a.deltaTokens ||
+        a.nodeLabel.localeCompare(b.nodeLabel) ||
+        a.toolName.localeCompare(b.toolName)
+    )
     return spikes.slice(0, 5)
   }
 
@@ -2597,7 +3309,7 @@ export function createTokenDiagnosticsEngine(deps: {
             continue
           }
           const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
-          const summaries: TokenSummaryCacheEntry[] = []
+          const summaryItems: SessionSummaryWithNode[] = []
 
           for (const candidate of candidates) {
             if (signal?.aborted || now() - startTime > softBudgetMs) {
@@ -2614,7 +3326,10 @@ export function createTokenDiagnosticsEngine(deps: {
                 isPipelineCompleted: target.isCompleted
               }
             )
-            summaries.push(evaluation.summary)
+            summaryItems.push({
+              summary: evaluation.summary,
+              nodeLabel: candidate.nodeLabel
+            })
             if (cacheUpdatedEntry) {
               const prev = nextPersistedCache[cacheUpdatedEntry.cacheKey]
               if (
@@ -2628,10 +3343,10 @@ export function createTokenDiagnosticsEngine(deps: {
             }
           }
 
-          if (summaries.length > 0) {
+          if (summaryItems.length > 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
-              aggregateBadgeFromSummaries(target.pipelineKey, summaries)
+              aggregateBadgeFromSummaries(target.pipelineKey, summaryItems)
             )
           }
         } catch {
@@ -2668,12 +3383,19 @@ export function createTokenDiagnosticsEngine(deps: {
 
       const badge = aggregateBadgeFromSummaries(
         target.pipelineKey,
-        evaluations.map((e) => e.summary)
+        evaluations.map((e) => ({
+          summary: e.summary,
+          nodeLabel: e.candidate.nodeLabel
+        }))
       )
 
       const sourcesSet = new Set<string>()
       const degradedNodesSet = new Set<string>()
-      const callsByNode = new Map<string, number>()
+      const callsByNode = new Map<string, { llmCalls: number; peakSessionCalls: number }>()
+      const over200kByNode = new Map<
+        string,
+        { over200kCalls: number; peakContextTokens: number; isEstimated: boolean }
+      >()
       const cacheBreakpoints: TokenCacheBreakpoint[] = []
       type NodeModelAccum = {
         nodeLabel: string
@@ -2711,10 +3433,34 @@ export function createTokenDiagnosticsEngine(deps: {
             cacheHitCount++
           }
         }
-        callsByNode.set(
-          ev.candidate.nodeLabel,
-          (callsByNode.get(ev.candidate.nodeLabel) ?? 0) + ev.summary.llmCalls
-        )
+        const existingCalls = callsByNode.get(ev.candidate.nodeLabel)
+        if (!existingCalls) {
+          callsByNode.set(ev.candidate.nodeLabel, {
+            llmCalls: ev.summary.llmCalls,
+            peakSessionCalls: ev.summary.llmCalls
+          })
+        } else {
+          existingCalls.llmCalls += ev.summary.llmCalls
+          if (ev.summary.llmCalls > existingCalls.peakSessionCalls) {
+            existingCalls.peakSessionCalls = ev.summary.llmCalls
+          }
+        }
+        const existingOver = over200kByNode.get(ev.candidate.nodeLabel)
+        if (!existingOver) {
+          over200kByNode.set(ev.candidate.nodeLabel, {
+            over200kCalls: ev.summary.over200kCalls,
+            peakContextTokens: ev.summary.peakContextTokens,
+            isEstimated: ev.summary.quality === 'estimated'
+          })
+        } else {
+          existingOver.over200kCalls += ev.summary.over200kCalls
+          if (ev.summary.peakContextTokens > existingOver.peakContextTokens) {
+            existingOver.peakContextTokens = ev.summary.peakContextTokens
+          }
+          if (ev.summary.quality === 'estimated') {
+            existingOver.isEstimated = true
+          }
+        }
         cacheBreakpoints.push(
           ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel)
         )
@@ -2787,8 +3533,41 @@ export function createTokenDiagnosticsEngine(deps: {
       const degradedNodes = Array.from(degradedNodesSet)
       const spikes = await queryJournalToolCallSpikes(validEvaluations)
       const nodeCallsBreakdown = Array.from(callsByNode.entries())
-        .map(([nodeLabel, llmCalls]) => ({ nodeLabel, llmCalls }))
-        .sort((a, b) => b.llmCalls - a.llmCalls)
+        .map(([nodeLabel, acc]) => {
+          const callEval = evaluateNodeCallSeverity(nodeLabel, acc.peakSessionCalls)
+          return {
+            nodeLabel,
+            llmCalls: acc.llmCalls,
+            peakSessionCalls: acc.peakSessionCalls,
+            baselineLimit: callEval.healthyMax,
+            isExperiential: callEval.isExperiential,
+            tone: callEval.tone
+          }
+        })
+        .sort(
+          (a, b) =>
+            b.llmCalls - a.llmCalls ||
+            b.peakSessionCalls - a.peakSessionCalls ||
+            a.nodeLabel.localeCompare(b.nodeLabel)
+        )
+      const nodeOver200kBreakdown: TokenNodeOver200kSummary[] = Array.from(
+        over200kByNode.entries()
+      )
+        .map(([nodeLabel, acc]) => ({
+          nodeLabel,
+          over200kCalls: acc.over200kCalls,
+          peakContextTokens: acc.peakContextTokens,
+          isOver200k:
+            acc.over200kCalls > 0 || acc.peakContextTokens > OVER_200K_THRESHOLD,
+          isEstimated: acc.isEstimated
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.isOver200k) - Number(a.isOver200k) ||
+            b.over200kCalls - a.over200kCalls ||
+            b.peakContextTokens - a.peakContextTokens ||
+            a.nodeLabel.localeCompare(b.nodeLabel)
+        )
 
       const detailWithoutPrompt = {
         pipelineKey: target.pipelineKey,
@@ -2799,6 +3578,7 @@ export function createTokenDiagnosticsEngine(deps: {
         cacheHitCount,
         totalSessionsCount: evaluations.length,
         degradedNodes,
+        nodeOver200kBreakdown,
         nodeCallsBreakdown,
         cacheBreakpoints,
         spikes,
@@ -2848,6 +3628,89 @@ export function buildOptimizationPrompt(
     Number.isFinite(b.cacheHitRate)
       ? b.cacheHitRate
       : null
+  const overallRate =
+    b.overallCacheHitRate !== null &&
+    b.overallCacheHitRate !== undefined &&
+    typeof b.overallCacheHitRate === 'number' &&
+    Number.isFinite(b.overallCacheHitRate)
+      ? b.overallCacheHitRate
+      : null
+  const isAllSingleColdStart =
+    cacheRate === null &&
+    typeof b.warmLlmCalls === 'number' &&
+    b.warmLlmCalls === 0 &&
+    b.llmCalls > 0 &&
+    !b.isEstimated
+  const ttlCount = b.ttlCacheDropCount ?? 0
+  const hotCount = b.hotCacheBreakCount ?? 0
+
+  const over200kNodeLines =
+    detail.nodeOver200kBreakdown && detail.nodeOver200kBreakdown.length > 0
+      ? detail.nodeOver200kBreakdown
+          .map((n) => {
+            const nApprox = n.isEstimated ? '≈ ' : ''
+            const flag = n.isOver200k ? ' 🔴 [超限 >200k]' : ''
+            return `  - ${n.nodeLabel}: ${n.over200kCalls} 次${flag} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens)}`
+          })
+          .join('\n')
+      : null
+
+  let fallbackPeakCalls = 0
+  let fallbackPeakNodeName = ''
+  for (const nc of detail.nodeCallsBreakdown) {
+    if (
+      typeof nc.peakSessionCalls === 'number' &&
+      Number.isFinite(nc.peakSessionCalls) &&
+      nc.peakSessionCalls > fallbackPeakCalls
+    ) {
+      fallbackPeakCalls = nc.peakSessionCalls
+      fallbackPeakNodeName = nc.nodeLabel
+    }
+  }
+  const peakCalls =
+    typeof b.peakNodeCalls === 'number' && Number.isFinite(b.peakNodeCalls)
+      ? b.peakNodeCalls
+      : fallbackPeakCalls
+  const peakNodeName =
+    b.peakNodeLabel ||
+    fallbackPeakNodeName ||
+    detail.nodeCallsBreakdown[0]?.nodeLabel ||
+    '暂无活跃节点'
+  const callsNodeLines =
+    detail.nodeCallsBreakdown.length > 0
+      ? detail.nodeCallsBreakdown
+          .map((nc) => {
+            const hasExplicitPeak =
+              typeof nc.peakSessionCalls === 'number' && Number.isFinite(nc.peakSessionCalls)
+            const ev = hasExplicitPeak
+              ? evaluateNodeCallSeverity(nc.nodeLabel, nc.peakSessionCalls!)
+              : null
+            const nodeTone = nc.tone ?? ev?.tone ?? 'healthy'
+            const limit =
+              typeof nc.baselineLimit === 'number' && Number.isFinite(nc.baselineLimit)
+                ? nc.baselineLimit
+                : isExperientialNodeLabel(nc.nodeLabel)
+                  ? EXPERIENTIAL_NODE_CALLS_HEALTHY_MAX
+                  : REGULAR_NODE_CALLS_HEALTHY_MAX
+            const flag =
+              nodeTone === 'danger'
+                ? ' 🔴 [单会话超限告警]'
+                : nodeTone === 'warning'
+                  ? ' 🟠 [单会话超基线关注]'
+                  : ''
+            if (hasExplicitPeak && nc.llmCalls > nc.peakSessionCalls!) {
+              return `  - ${nc.nodeLabel}: 共 ${nc.llmCalls} 次（单会话峰值 ${nc.peakSessionCalls} 次，基线 <=${limit}${flag}）`
+            }
+            return `  - ${nc.nodeLabel}: ${nc.llmCalls} 次（基线 <=${limit}${flag}）`
+          })
+          .join('\n')
+      : null
+
+  const cachePromptLine = isAllSingleColdStart
+    ? `3. Prompt Cache 命中率（热轮次主口径）: 首轮冷启动（无热轮次）（含首呼全量命中率: ${overallRate !== null ? `${overallRate}%` : '0%'} | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
+    : cacheRate !== null
+      ? `3. Prompt Cache 命中率（热轮次主口径）: ${prefix}${cacheRate}%（含首呼全量命中率: ${overallRate !== null ? `${prefix}${overallRate}%` : 'N/A'} | 热轮次理想阈值: >70% | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
+      : `3. Prompt Cache 命中率: N/A（估算账单或无调用暂无缓存命中数据 | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
 
   const bpLines =
     detail.cacheBreakpoints.length > 0
@@ -2858,11 +3721,13 @@ export function buildOptimizationPrompt(
               `  - ${bp.nodeLabel} (${bp.stepLabel}): 命中率 ${bp.prevHitRatePct}% -> ${bp.currHitRatePct}%, +${formatCompactTokens(bp.coldInputTokens)} 冷输入（${bp.reason}）`
           )
           .join('\n')
-      : cacheRate === null
-        ? '  - 单轮调用或估算账单暂无缓存命中数据（N/A）'
-        : cacheRate < 70
-          ? '  - 整体缓存命中率偏低，未定位到单步断层'
-          : '  - 无显著缓存断层'
+      : isAllSingleColdStart
+        ? '  - 各节点均仅 1 次冷启动调用，无热轮次缓存复用与断层'
+        : cacheRate === null
+          ? '  - 单轮调用或估算账单暂无缓存命中数据（N/A）'
+          : cacheRate < 70
+            ? '  - 热轮次整体缓存命中率偏低，未定位到单步骤降断层'
+            : '  - 无显著缓存断层'
 
   const spikeLines =
     detail.spikes.length > 0
@@ -2895,8 +3760,10 @@ export function buildOptimizationPrompt(
     '',
     '## 5 项核心诊断指标实测 vs 健康基线',
     `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}（理想阈值: 0 次）`,
-    `2. LLM 呼叫次数: ${b.llmCalls} 次（理想阈值: 常规单节点 <20 次）`,
-    `3. Prompt Cache 命中率: ${cacheRate !== null ? `${prefix}${cacheRate}%` : 'N/A'}（连续对话理想阈值: >70%）`,
+    ...(over200kNodeLines ? [over200kNodeLines] : []),
+    `2. LLM 呼叫次数: ${b.llmCalls} 次（整链共 ${b.llmCalls} 次 · 单节点峰值 ${peakCalls} 次 [${peakNodeName}]；动态健康基线: 常规单节点 <=25 次 / 实测类 <=40 次，跨站拆棒重在控制单会话步数而非限制整链总步数）`,
+    ...(callsNodeLines ? [callsNodeLines] : []),
+    cachePromptLine,
     bpLines,
     `4. 单步上下文突刺 (>=10k): ${b.spikeCount} 处（理想阈值: 单步返回 <10k）`,
     spikeLines,

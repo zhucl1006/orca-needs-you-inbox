@@ -1532,12 +1532,46 @@ html.light .metric-box {
   font-size: 11.5px;
   font-weight: 700;
   text-align: right;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .metric-val.is-danger { color: var(--ny-danger); }
 .metric-val.is-warning { color: var(--ny-amber); }
 .metric-val.is-healthy { color: var(--ny-green); }
+
+.node-over200k-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.node-over200k-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.2px;
+  line-height: 1.35;
+  background: var(--ny-pill-bg);
+  color: var(--ny-muted);
+  border: 1px solid var(--ny-card-border);
+  overflow-wrap: anywhere;
+}
+
+.node-over200k-chip.is-over200k {
+  color: var(--ny-danger);
+  font-weight: 700;
+  background: rgba(239, 68, 68, 0.14);
+  border-color: var(--ny-danger-border);
+}
+
+html.light .node-over200k-chip.is-over200k {
+  background: rgba(220, 38, 38, 0.1);
+}
 
 .metric-sub {
   font-size: 10.8px;

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
 import { createPanelController } from '../panel/controller.mjs'
@@ -10,8 +11,10 @@ import type {
   CompletedPipelineItem,
   InboxItem,
   InboxSnapshot,
+  RelayNode,
   SubmitReplyInput
 } from './protocol.ts'
+import { createTokenDiagnosticsEngine } from './token-diagnostics.ts'
 import * as workerModule from './worker.ts'
 
 const NOW = 1_700_300_000_000
@@ -2259,7 +2262,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       'open drawer must automatically re-fetch diagnosis when snapshot badge advances from 0 to 4 calls'
     )
     assert.ok(html.includes('🟢 4 呼 · 87% 缓存'))
-    assert.ok(html.includes('4 次（健康 &lt;20）') || html.includes('4 次（健康 <20）'))
+    assert.ok(
+      html.includes('整链共 4 次 · 单节点峰值 4 次（dev-bot）') ||
+        html.includes('4 次（健康 &lt;20）') ||
+        html.includes('4 次（健康 <20）')
+    )
     assert.equal(
       html.includes('该 Home 时间窗内无匹配的模型调用步骤'),
       false,
@@ -2295,5 +2302,578 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('确认按统一时间窗方案执行'))
 
     ctrl.dispose()
+  })
+
+  test('REQ-25 AC-01, AC-02 & AC-04: renders per-node >200k red highlight breakdown with XSS escaping, single-node peak call format (including 0-call & cold-start fallbacks), and warm-turn + TTL vs hot-break cache summary', async () => {
+    const NOW = 1_710_200_000_000
+
+    const richPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-25-UI-RICH',
+      taskKey: 'PROJ-25-UI-RICH',
+      title: 'v0.6.3 模块 1/2/3 全景渲染验证',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'Developer',
+      currentChatId: 'chat-r25-rich',
+      itemNumber: 251,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 5_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-25-UI-RICH',
+        tone: 'danger',
+        llmCalls: 67,
+        peakNodeCalls: 35,
+        peakNodeLabel: '体验官',
+        callAlertTone: 'healthy',
+        totalInputTokens: 1_240_000,
+        totalOutputTokens: 28_000,
+        peakContextTokens: 218_400,
+        over200kCalls: 2,
+        cacheHitRate: 84.5,
+        overallCacheHitRate: 61.2,
+        warmLlmCalls: 64,
+        ttlCacheDropCount: 2,
+        hotCacheBreakCount: 1,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: ['over_200k', 'low_cache']
+      }
+    }
+
+    const coldPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-25-UI-COLD',
+      taskKey: 'PROJ-25-UI-COLD',
+      title: '全单呼冷启动与 0 呼边界验证',
+      status: 'working',
+      currentBotId: 'bot-pm',
+      currentBotName: '项目经理',
+      currentChatId: 'chat-r25-cold',
+      itemNumber: 252,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 3_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-25-UI-COLD',
+        tone: 'healthy',
+        llmCalls: 2,
+        peakNodeCalls: 1,
+        peakNodeLabel: '项目经理',
+        callAlertTone: 'healthy',
+        totalInputTokens: 38_000,
+        totalOutputTokens: 900,
+        peakContextTokens: 20_000,
+        over200kCalls: 0,
+        cacheHitRate: null,
+        overallCacheHitRate: 0,
+        warmLlmCalls: 0,
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 0,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    const zeroCallPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-25-UI-ZERO',
+      taskKey: 'PROJ-25-UI-ZERO',
+      title: '零呼叫空节点回退验证',
+      status: 'waiting',
+      currentBotId: 'bot-pm',
+      currentBotName: '项目经理',
+      currentChatId: 'chat-r25-zero',
+      itemNumber: 253,
+      relayChain: [],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 1_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-25-UI-ZERO',
+        tone: 'unavailable',
+        llmCalls: 0,
+        peakNodeCalls: 0,
+        peakNodeLabel: null,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        peakContextTokens: 0,
+        over200kCalls: 0,
+        cacheHitRate: null,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            activePipelines: [richPipe, coldPipe, zeroCallPipe],
+            completedPipelines: []
+          }),
+        'inbox.getTokenDiagnosis': (rawInput) => {
+          const { pipelineKey } = rawInput as { pipelineKey: string }
+          if (pipelineKey === 'task:PROJ-25-UI-RICH') {
+            return {
+              pipelineKey,
+              taskKey: 'PROJ-25-UI-RICH',
+              title: richPipe.title,
+              badge: richPipe.tokenBadge!,
+              sources: ['Antigravity', 'Claude Code'],
+              cacheHitCount: 1,
+              totalSessionsCount: 3,
+              degradedNodes: [],
+              nodeOver200kBreakdown: [
+                {
+                  nodeLabel: 'Developer · Worker <img src=x onerror=alert(1)>',
+                  over200kCalls: 2,
+                  peakContextTokens: 218_400,
+                  isOver200k: true,
+                  isEstimated: false
+                },
+                {
+                  nodeLabel: 'Developer',
+                  over200kCalls: 0,
+                  peakContextTokens: 51_000,
+                  isOver200k: false,
+                  isEstimated: false
+                },
+                {
+                  nodeLabel: '项目经理',
+                  over200kCalls: 0,
+                  peakContextTokens: 35_300,
+                  isOver200k: false,
+                  isEstimated: false
+                }
+              ],
+              nodeCallsBreakdown: [
+                {
+                  nodeLabel: '体验官',
+                  llmCalls: 35,
+                  peakSessionCalls: 35,
+                  baselineLimit: 40,
+                  isExperiential: true,
+                  tone: 'healthy'
+                },
+                {
+                  nodeLabel: 'Developer',
+                  llmCalls: 20,
+                  peakSessionCalls: 20,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                },
+                {
+                  nodeLabel: 'Developer · Worker <img src=x onerror=alert(1)>',
+                  llmCalls: 12,
+                  peakSessionCalls: 12,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                }
+              ],
+              cacheBreakpoints: [
+                {
+                  nodeLabel: 'Developer',
+                  stepLabel: 'Step #4',
+                  prevHitRatePct: 91,
+                  currHitRatePct: 12,
+                  coldInputTokens: 28_000,
+                  pauseSeconds: 35,
+                  category: 'hot_prefix_break',
+                  deltaMs: 35_000,
+                  reason: '热执行前缀击穿：间隔 35s (<=5m) 内缓存骤降'
+                },
+                {
+                  nodeLabel: '体验官',
+                  stepLabel: 'Step #12',
+                  prevHitRatePct: 88,
+                  currHitRatePct: 0,
+                  coldInputTokens: 34_000,
+                  pauseSeconds: 420,
+                  category: 'ttl_expired',
+                  deltaMs: 420_000,
+                  reason: 'TTL 自然过期：停顿 7m0s 超出 5 分钟缓存存活窗口'
+                }
+              ],
+              spikes: [],
+              nodeModels: [],
+              optimizationPrompt: '# Prompt'
+            }
+          }
+          if (pipelineKey === 'task:PROJ-25-UI-COLD') {
+            return {
+              pipelineKey,
+              taskKey: 'PROJ-25-UI-COLD',
+              title: coldPipe.title,
+              badge: coldPipe.tokenBadge!,
+              sources: ['Claude Code'],
+              cacheHitCount: 0,
+              totalSessionsCount: 2,
+              degradedNodes: [],
+              nodeOver200kBreakdown: [
+                {
+                  nodeLabel: '项目经理',
+                  over200kCalls: 0,
+                  peakContextTokens: 20_000,
+                  isOver200k: false,
+                  isEstimated: false
+                }
+              ],
+              nodeCallsBreakdown: [
+                {
+                  nodeLabel: '项目经理',
+                  llmCalls: 1,
+                  peakSessionCalls: 1,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                },
+                {
+                  nodeLabel: 'Developer',
+                  llmCalls: 1,
+                  peakSessionCalls: 1,
+                  baselineLimit: 25,
+                  isExperiential: false,
+                  tone: 'healthy'
+                }
+              ],
+              cacheBreakpoints: [],
+              spikes: [],
+              nodeModels: [],
+              optimizationPrompt: '# Cold Prompt'
+            }
+          }
+          return {
+            pipelineKey,
+            taskKey: 'PROJ-25-UI-ZERO',
+            title: zeroCallPipe.title,
+            badge: zeroCallPipe.tokenBadge!,
+            sources: [],
+            cacheHitCount: 0,
+            totalSessionsCount: 0,
+            degradedNodes: [],
+            nodeOver200kBreakdown: [],
+            nodeCallsBreakdown: [],
+            cacheBreakpoints: [],
+            spikes: [],
+            nodeModels: [],
+            optimizationPrompt: '# Zero Prompt'
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Open rich drawer: verify AC-04 per-node >200k red highlight + XSS safety, AC-01 peak format & explainer, AC-02 warm rate + raw rate + TTL/hot split
+    await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-RICH', 'task:PROJ-25-UI-RICH')
+    await flushMicrotasks()
+
+    assert.equal(html.includes('<img src=x'), false, 'nodeLabel in >200k breakdown must be HTML-escaped against XSS')
+    assert.ok(html.includes('is-over200k'), 'exceeded >200k node must carry explicit red highlight CSS class')
+    assert.ok(
+      html.includes('Developer · Worker &lt;img src=x onerror=alert(1)&gt; (2 次 🔴 · 峰值 218.4k)'),
+      'exceeded node must display >200k count, red marker, and peak tokens'
+    )
+    assert.ok(html.includes('Developer (0 次 · 峰值 51.0k)'), 'non-exceeded node must list 0 count and its peak tokens')
+    assert.ok(html.includes('项目经理 (0 次 · 峰值 35.3k)'), 'all non-exceeded nodes must list their peak tokens')
+
+    assert.ok(html.includes('整链共 67 次 · 单节点峰值 35 次（体验官）'), 'Module 2 must format total calls and single-node peak with node label')
+    assert.ok(html.includes('跨站拆棒重在控制单会话步数而非限制整链总步数'), 'Module 2 sub/tooltip must explain per-session baseline rationale')
+
+    ctrl.toggleMetricExplainer('active:task:PROJ-25-UI-RICH', 'llmCalls')
+    assert.ok(html.includes('40 次'), 'llmCalls explainer must mention experiential <=40 relaxed baseline')
+    assert.ok(html.includes('25 次'), 'llmCalls explainer must mention regular <=25 baseline')
+
+    assert.ok(html.includes('84.5%'), 'Module 3 must show warm-turn cache hit rate')
+    assert.ok(html.includes('61.2%'), 'Module 3 sub must preserve overall raw cache hit rate including cold start')
+    assert.ok(html.includes('TTL 自然过期 2 次'), 'Module 3 must show TTL natural expiry count')
+    assert.ok(html.includes('热执行前缀击穿 1 次'), 'Module 3 must show hot prefix break count')
+
+    // 2. Open all-single-call cold-start drawer: verify "首轮冷启动（无热轮次）"
+    await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-COLD', 'task:PROJ-25-UI-COLD')
+    await flushMicrotasks()
+    assert.ok(html.includes('首轮冷启动（无热轮次）'), 'all-single-call chain must render 首轮冷启动（无热轮次）')
+
+    // 3. Open 0-call empty drawer: verify graceful fallback without empty parentheses
+    await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-ZERO', 'task:PROJ-25-UI-ZERO')
+    await flushMicrotasks()
+    assert.ok(html.includes('整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'), '0-call chain must gracefully render fallback peak node text')
+
+    ctrl.dispose()
+  })
+
+  test('REQ-25 Round 1 (B-01 & S-02): end-to-end diagnosePipeline -> createPanelController integration keeps R1(15)+R2(15) Developer + 35 体验官 healthy without false 🟠, flags real R1(28)+R2(10) exceedance, protects legacy snapshots, and eliminates unescaped < in metric-sub', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-inbox-r25-e2e-'))
+    try {
+      const orcaDataDir = path.join(tmpRoot, 'orca')
+      const claudeProjDir = path.join(tmpRoot, 'claude', 'proj')
+      const codexDir = path.join(tmpRoot, 'codex')
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(claudeProjDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
+
+      const db = new DatabaseSync(path.join(orcaDataDir, 'agent-session-domain.db'))
+      db.exec(
+        'CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL); CREATE TABLE journal_items (id INTEGER PRIMARY KEY, session_id TEXT, kind TEXT, created_at TEXT, item_json TEXT);'
+      )
+      const writeSession = async (sid: string, cid: string, calls: number) => {
+        const lines = Array.from({ length: calls }, (_, idx) =>
+          JSON.stringify({
+            timestamp: new Date(1_766_500_000_000 + idx * 8_000).toISOString(),
+            message: {
+              id: `m-${cid}-${idx}`,
+              model: 'claude-sonnet-4-6',
+              usage: {
+                input_tokens: idx === 0 ? 20_000 : 2_000,
+                cache_read_input_tokens: idx === 0 ? 0 : 20_000,
+                output_tokens: 100
+              }
+            }
+          })
+        )
+        await fs.writeFile(path.join(claudeProjDir, `${cid}.jsonl`), lines.join('\n'), 'utf8')
+        db.prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)').run(
+          sid,
+          cid,
+          JSON.stringify({
+            provider: 'claude',
+            adoptedNativeId: cid,
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+
+      await writeSession('s-dev-r1-15', 'ffffffff-2501-4000-8000-000000000001', 15)
+      await writeSession('s-exp-35', 'ffffffff-2501-4000-8000-000000000002', 35)
+      await writeSession('s-dev-r2-15', 'ffffffff-2501-4000-8000-000000000003', 15)
+      await writeSession('s-dev-r1-28', 'ffffffff-2501-4000-8000-000000000004', 28)
+      await writeSession('s-dev-r2-10', 'ffffffff-2501-4000-8000-000000000005', 10)
+      db.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir,
+          claudeProjectsDir: path.join(tmpRoot, 'claude'),
+          codexSessionsDir: codexDir
+        }
+      })
+
+      const makeRelayNode = (id: string, name: string, chatId: string, round: number): RelayNode => ({
+        nodeId: id,
+        roleKind: 'bot',
+        botId: `bot-${name}`,
+        displayName: name,
+        visualState: 'completed',
+        round,
+        chatId,
+        chatAvailable: true,
+        handedOffAt: null,
+        handoffSummary: null,
+        links: []
+      })
+
+      // Real diagnosePipeline output #1: Healthy R1(15) + R2(15) Developer + 35 体验官 (ZERO hand-crafted detail mock!)
+      const healthyDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-E2E-HEALTHY',
+        taskKey: 'PROJ-25-E2E-HEALTHY',
+        title: '真实产物联调：健康多轮合并',
+        isCompleted: true,
+        updatedAt: 1_766_500_500_000,
+        workerPods: [],
+        relayChain: [
+          makeRelayNode('n1', 'Developer', 's-dev-r1-15', 1),
+          makeRelayNode('n2', '体验官', 's-exp-35', 1),
+          makeRelayNode('n3', 'Developer', 's-dev-r2-15', 2)
+        ]
+      })
+
+      // Real diagnosePipeline output #2: True single-session exceedance R1(28) + R2(10) Developer
+      const warnDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-25-E2E-WARN',
+        taskKey: 'PROJ-25-E2E-WARN',
+        title: '真实产物联调：单会话真超限',
+        isCompleted: true,
+        updatedAt: 1_766_500_500_000,
+        workerPods: [],
+        relayChain: [
+          makeRelayNode('w1', 'Developer', 's-dev-r1-28', 1),
+          makeRelayNode('w2', 'Developer', 's-dev-r2-10', 2)
+        ]
+      })
+
+      // Legacy historical snapshot without peakNodeCalls / callAlertTone / peakSessionCalls / tone
+      const legacyBadge = {
+        pipelineKey: 'task:PROJ-25-LEGACY',
+        tone: 'healthy' as const,
+        llmCalls: 36,
+        totalInputTokens: 120_000,
+        totalOutputTokens: 3_000,
+        peakContextTokens: 40_000,
+        over200kCalls: 0,
+        cacheHitRate: 88,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+      const legacyDetail = {
+        pipelineKey: 'task:PROJ-25-LEGACY',
+        taskKey: 'PROJ-25-LEGACY',
+        title: '极旧快照回退无误报验证',
+        badge: legacyBadge,
+        sources: ['Claude Code'],
+        cacheHitCount: 0,
+        totalSessionsCount: 3,
+        degradedNodes: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'Developer', llmCalls: 30 },
+          { nodeLabel: 'QA', llmCalls: 6 }
+        ],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        optimizationPrompt: '# Legacy'
+      }
+
+      const makeActive = (pKey: string, title: string, badge: ActivePipelineItem['tokenBadge']): ActivePipelineItem => ({
+        pipelineKey: pKey,
+        taskKey: pKey.replace('task:', ''),
+        title,
+        status: 'working',
+        currentBotId: 'bot-dev',
+        currentBotName: 'Developer',
+        currentChatId: 's-dev-r2-15',
+        itemNumber: 1,
+        relayChain: [],
+        workerPods: [],
+        waitingNote: null,
+        externalLinks: [],
+        updatedAt: 1_766_500_500_000,
+        tokenBadge: badge
+      })
+
+      const bridge = createFakeFrameBridge({
+        requests: {
+          'inbox.getState': () =>
+            makeSnapshot({
+              items: [],
+              activePipelines: [
+                makeActive('task:PROJ-25-E2E-HEALTHY', healthyDetail.title, healthyDetail.badge),
+                makeActive('task:PROJ-25-E2E-WARN', warnDetail.title, warnDetail.badge),
+                makeActive('task:PROJ-25-LEGACY', legacyDetail.title, legacyBadge)
+              ],
+              completedPipelines: []
+            }),
+          'inbox.getTokenDiagnosis': (rawInput) => {
+            const { pipelineKey } = rawInput as { pipelineKey: string }
+            if (pipelineKey === 'task:PROJ-25-E2E-HEALTHY') return healthyDetail
+            if (pipelineKey === 'task:PROJ-25-E2E-WARN') return warnDetail
+            return legacyDetail
+          }
+        }
+      })
+
+      let html = ''
+      const ctrl = createPanelController({
+        orcaApi: bridge.orcaApi,
+        now: () => 1_766_500_500_000,
+        onRender: (next) => {
+          html = next
+        }
+      })
+      await ctrl.init()
+      await flushMicrotasks()
+
+      const extractOpenDrawerHtml = (fullHtml: string): string => {
+        const start = fullHtml.indexOf('<section class="token-diag-drawer')
+        assert.ok(start >= 0, 'token diagnosis drawer must be rendered')
+        const end = fullHtml.indexOf('</section>', start)
+        return fullHtml.slice(start, end + '</section>'.length)
+      }
+
+      // Case 1: Healthy merged Developer (15+15=30) + 体验官 (35)
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-HEALTHY', 'task:PROJ-25-E2E-HEALTHY')
+      await flushMicrotasks()
+      const healthyDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.equal(healthyDetail.badge.alerts.includes('high_calls'), false)
+      assert.equal(healthyDrawerHtml.includes('tone-warning'), false, 'Healthy chain must have zero tone-warning box')
+      assert.equal(healthyDrawerHtml.includes('tone-danger'), false, 'Healthy chain must have zero tone-danger box')
+      assert.ok(healthyDrawerHtml.includes('整链共 65 次 · 单节点峰值 35 次（体验官）'))
+      assert.ok(
+        healthyDrawerHtml.includes('Developer (30 次 · 单会话峰值 15 次)'),
+        'Merged healthy Developer must show total calls + single-session peak without 🟠'
+      )
+      assert.equal(
+        healthyDrawerHtml.includes('Developer (30 次 🟠)'),
+        false,
+        'Healthy R1(15)+R2(15) Developer must NEVER be flagged 🟠'
+      )
+      assert.equal(healthyDrawerHtml.includes('🟠'), false, 'Healthy chain drawer must contain zero 🟠 warning icons')
+      assert.ok(
+        healthyDetail.optimizationPrompt.includes('单会话峰值 15 次'),
+        'Prompt must also clarify merged node single-session peak'
+      )
+
+      // S-02: Zero raw unescaped "<" inside any .metric-sub inner content
+      const metricSubs = Array.from(
+        healthyDrawerHtml.matchAll(/<div class="metric-sub">([\s\S]*?)<\/div>/g)
+      ).map((m) => m[1])
+      assert.ok(metricSubs.length === 5)
+      for (const subInner of metricSubs) {
+        assert.equal(
+          subInner.includes('<'),
+          false,
+          `S-02: .metric-sub innerHTML must never contain raw unescaped '<': ${subInner}`
+        )
+      }
+
+      // Case 2: True single-session exceedance R1(28) + R2(10) Developer
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-HEALTHY', 'task:PROJ-25-E2E-HEALTHY')
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-WARN', 'task:PROJ-25-E2E-WARN')
+      await flushMicrotasks()
+      const warnDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.ok(warnDetail.badge.alerts.includes('high_calls'))
+      assert.ok(warnDrawerHtml.includes('tone-warning'), 'True single-session exceedance (28 > 25) must render tone-warning')
+      assert.ok(
+        warnDrawerHtml.includes('Developer (38 次 · 单会话峰值 28 次 🟠)'),
+        'Exceeded merged Developer must show total 38, single-session peak 28, and 🟠'
+      )
+
+      // Case 3: Legacy snapshot lacking peakNodeCalls / peakSessionCalls / tone must stay healthy without false warning
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-WARN', 'task:PROJ-25-E2E-WARN')
+      await ctrl.toggleTokenDrawer('active:task:PROJ-25-LEGACY', 'task:PROJ-25-LEGACY')
+      await flushMicrotasks()
+      const legacyDrawerHtml = extractOpenDrawerHtml(html)
+
+      assert.equal(
+        legacyDrawerHtml.includes('tone-warning'),
+        false,
+        'Legacy historical snapshot without single-session peak evidence must NOT be tainted tone-warning'
+      )
+      assert.equal(legacyDrawerHtml.includes('🟠'), false, 'Legacy historical snapshot must NOT fabricate 🟠 on merged total')
+
+      ctrl.dispose()
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    }
   })
 })

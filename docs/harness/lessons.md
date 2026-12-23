@@ -7,3 +7,5 @@
 - **不确定错误必须先回查再定性**：捕获 `retry_not_replayable` 或投递超时后，必须回查事项状态/版本/事件及会话记录后再收敛或放行重试（已固化于 `src/worker.test.ts` 回查收敛单测）。
 - **并查集合并根必须同步归并组件级附加索引**：多级单据 URL 连通分量合并根时必须同步归并已占用 Bot 集合与 TaskKey 集合并按确定性键序遍历，禁止多轮读取静态快照导致防碰撞失效（已固化于 `src/worker.test.ts` `REQ-15` 回归单测）。
 - **严禁对闲置 Bot 全量轮询 `bot chats`**：`bot chats --all` 仅对活跃、活跃 `botHome` 或近 7 天前 20 条已完成链路关联 Bot 按需受限并发拉取（已固化于 `src/worker.test.ts` 选择性会话拉取单测）。
+- **模型档位分类必须按非字母数字词边界分词匹配**：严禁裸子串 `.includes()` 匹配，防止 `gemini-3-pro` 误命中 `mini` 被错判为 `light`（已固化于 `src/worker.test.ts` `classifyModelTier` 词边界单测）。
+- **沙盒 HTML 面板禁止在 `html` / `body` 上设置 `overflow-x: hidden`**：Blink 内核下会触发滚动容器劫持导致 `sticky` 吸顶失效，必须统一使用 `overflow-x: clip`（已固化于 `src/panel.test.ts` sticky 护栏单测）。
