@@ -24,6 +24,7 @@
   - [011 — v0.7.1 修复规则复制失效并升级弹窗式动态归因规则生成](./plans/011-orca-needs-you-inbox-req-28.md)
   - [012 — v0.7.2 移除「导入最佳实践」并修复一键写入 AGENTS.md 弹窗背景透明](./plans/012-orca-needs-you-inbox-req-29.md)
   - [013 — v0.7.3 修复 Windows 误命中桌面版 orca.exe / ELECTRON_RUN_AS_NODE 污染及 72+ 多 Bot 轮询预算截断](./plans/013-orca-needs-you-inbox-bug-30.md)
+  - [014 — 更新 README 及插件市场展示描述与元数据（截至 v0.7.3 四大核心能力与社区目录同步机制）](./plans/014-orca-needs-you-inbox-req-31.md)
 
 ## 模块职责速查
 | 模块路径 | 职责边界 |
@@ -36,5 +37,5 @@
 | `src/cli.ts` | 跨平台 `orca` CLI 路径解析（`resolveOrcaCliBinary`，规避 Windows Electron 桌面主程序 `orca.exe`）、`ELECTRON_RUN_AS_NODE` 环境变量净化（`buildCliChildEnv`）、子进程执行器（`shell: false`、`windowsHide: true`）、JSON 信封解析与并发控制 |
 | `src/worker.ts` | 三区轮询状态机（`10` 并发 + `60s~120s` 多 Bot 自适应总预算 `computeAdaptivePollBudgetMs`）、双向会话派生拉取、双向轮询间隔热更新、按需 `mtimeMs` 内存缓存头像缩略图 RPC、乐观锁校验、幂等投递与回查恢复 |
 | `panel/*` | 沙盒 HTML 三区态势面板、四态微章胶囊（`✓` / `#Item ⏳` / `⚙️ N` / 本尊运行）、上下级委派关系与 `├─ / └─` 子 Worker 树检视、粘性吸顶胶囊直达导航与调频、独立持久化折叠、XSS 安全 Markdown 渲染与草稿管理 |
-| `src/worker.test.ts`, `src/panel.test.ts` | 覆盖领域层、后台 Worker 与沙盒 HTML 面板的自动化单元与端到端测试套件 |
+| `src/worker.test.ts`, `src/panel.test.ts`, `src/agents-md-rules.test.ts`, `src/manifest-docs.test.ts` | 覆盖领域层、后台 Worker、沙盒 HTML 面板、`AGENTS.md` 规则引擎及插件市场清单/文档一致性的自动化测试套件 |
 | `.github/workflows/release.yml` | PR / `main` 门禁校验与 `orca-plugin.json` 版本驱动的幂等 Tag / Release 自动化发版 |

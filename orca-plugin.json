@@ -3,7 +3,7 @@
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
   "version": "0.7.3",
-  "description": "跨 Bot 协同指挥塔与统一审批收件箱：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势，提供跨 Antigravity / Claude Code / Codex 三源的任务链 Token 健康度诊断、5 要素通俗说明浮层、一键优化与执行链全景归因动态防复发规则沉淀至项目 AGENTS.md（复制规则 / 启动独立 Chat / 安全 Diff 预览原子直写）闭环。",
+  "description": "跨 Bot 协同指挥塔与统一审批收件箱（原生支持 macOS / Windows）：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势；内置 Antigravity / Claude Code / Codex 三源执行链 Token 全景归因诊断、5 要素说明浮层与一键优化，支持动态合成防复发护栏并沉淀至项目 AGENTS.md（UTF-8 复制 / 启动独立 Chat / 安全 Diff 预览原子直写）。",
   "author": {
     "name": "zhucl1006",
     "url": "https://github.com/zhucl1006"
@@ -75,7 +75,7 @@
         "key": "pollIntervalSeconds",
         "type": "integer",
         "title": "Polling interval (seconds)",
-        "description": "How often the background worker polls local bots for needs_you items.",
+        "description": "How often the background worker polls local bots across macOS and Windows for three-zone pipeline states and Needs You approvals.",
         "default": 15,
         "enum": [5, 10, 15, 30, 60],
         "enumLabels": [
