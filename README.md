@@ -2,29 +2,65 @@
 
 ![Needs You Inbox Cover](./assets/cover.png)
 
-**Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向多智能体并行研发场景的 **跨 Bot 协同指挥塔与统一审批收件箱**。它将本机所有 Orca Bot 的待拍板决策、在途推进链路与近期结案交付汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
+**Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向 Orca 多智能体并行研发场景的 **跨 Bot 协同指挥塔、统一审批收件箱与执行链 Token 治理面板**（原生支持 **macOS & Windows**）。它将本机所有 Orca Bot 的待拍板决策、在途推进接力链、Token 健康度归因与项目级防复发护栏沉淀汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
 
-## 5 大核心差异化亮点
+| 核心能力支柱 | 关键价值速览（截至 `v0.7.3`） |
+| --- | --- |
+| **1. Needs You 聚合收件箱** | 跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视委派与 `├─ / └─` 子 Worker 树、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
+| **2. 执行链 Token 全景归因诊断** | 纯只读零锁适配 **Antigravity / Claude Code / Codex** 三源本地账单（零价格表/零金额换算），支持角色动态呼叫基线、热轮次缓存命中率与 `5m` TTL 二分类、`>200k` 越界与 Top 突刺工具定位及一键独立会话分析 |
+| **3. 动态归因规则沉淀至 `AGENTS.md`** | 基于执行链真实命中的 5 维病灶动态合成专属祈使句护栏，支持跨平台 UTF-8 校验复制、拉起独立 Chat 智能合入，或经白名单软链校验 + `git status` 脏工作区确认 + 双层指纹去重 + `<=120` 行 / `<=15` 条门禁的 **安全 Diff 预览原子直写** |
+| **4. macOS & Windows 跨平台支持** | Windows 真实 `orca` CLI 精准解析（规避同名 Electron 桌面版 `orca.exe`）、剥离 `ELECTRON_RUN_AS_NODE`、`windowsHide: true` 无弹窗静默运行、双平台 UTF-8 剪贴板回读校验及 `60s~120s` 自适应预算支撑 **70+ 多 Bot** 稳定巡检 |
 
-1. 🚦 **三区全生命周期同屏 + 跨 Bot 多级父子单自动合流**：粘性吸顶态势栏实时呈现 `🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三态胶囊（点击自动展开并平滑滚动定位）；通过共享规范化业务单 URL（Notion 页面 ID / GitHub·GitLab·Jira·Linear PR 与 Issue）及 Handoff `fromChatId ➔ toChatId` 派生会话链，将上游无单号立项督办单与下游带单号执行单自动合流为唯一主链卡片，彻底消灭父子单分裂与补充说明引发的虚假 `R2` 倒退节点。
-2. 🔗 **专属头图接力链 + 四态微章一眼识态势**：按需渲染本机各 Bot 真实圆形头图（Base64 绝不污染轮询广播与持久化存储），流式折行完整展示接力全链路与 `R2`/`R3` 真实返修轮次，并在横向胶囊上精准区分 **已结案交棒（`✓`）**、**上游挂起督办（`#Item ⏳`）**、**等待旗下子 Worker 执行（`⚙️ N` + 蓝色运行环）** 与 **Bot 本尊对话执行中（蓝色运行环）** 四种状态。
-3. 🔍 **前线焦点锁定 + 点击节点就地检视委派关系与 `├─ / └─` 子 Worker 树**：卡片默认焦点严格锁定前线最活跃节点（`待拍板 > 活跃 Worker/working > in_progress > 最下游 waiting`），绝不因上游 `waiting` 单更新备注抢走焦点；点选上游 `⏳` 督办节点即刻展示「上下级委派关系：承接自 X ➔ 已委派给下游 Y」与 `Waits on` 条件，点选 `⚙️ N` 节点则以 `├─ / └─` 父子缩进树并列呈现全部运行中与已完成子 `Worker`（支持一键 `[聚焦]` 终端/工作区）。
-4. 🔬 **跨三源任务链 Token 健康度诊断 + 全景归因动态防复发规则沉淀至 `AGENTS.md`（v0.7.3）**：零价格表与零金额换算，纯只读适配 **Antigravity（优先 `transcript.jsonl` 精确对账并过滤 `.db` `>100KB` 状态快照 Blob）/ Claude Code / Codex** 三类本地账单源（支持 `session_id` 去重、Home Chat 时间窗切片、自校验降级与 `v4` 伴生指纹增量缓存），在三区卡片呈现风险微章；点击即可懒加载 5 项核心指标、防裁切 5 要素通俗说明浮层、「复制优化 Prompt / 启动独立分析 Chat」，更内置 **不透明居中模态弹窗「全景归因动态合成专属护栏 → 沉淀至目标项目根级 `AGENTS.md`」闭环**（基于缓存二分类 TTL 断层 vs 热命中率、突刺节点量级、超基线呼叫与 `>200k` 越界节点动态合成专属规则，支持自动推断关联仓库、UTF-8 回读校验一键复制、启动 Chat 智能整理合入、或经白名单软链防穿越 + `git status` 脏工作区校验 + 指纹去重 + `<=120` 行/`<=15` 条门禁的 Diff 预览原子直写）。
-5. ⚡ **顶栏 5s~60s 秒级热调频 + 乐观锁零冲突一键批复**：顶栏内置 `⏱ 5s / 10s / 15s / 30s / 60s` 刷新间隔快捷选择器，与 Orca 插件设置页免重启双向同步；批复内置 `orca bot item show` 乐观锁版本/事件校验、120 秒 Pending-Ack 防闪烁缓冲与冲突草稿 100% 保留保护。
+---
 
-## 功能细则
+## 四大核心能力详解
 
-- **三区态势、节点级独立挂载与孤儿单自动归拢**：
-  - `🟠 待你拍板`：跨 Bot（含暂停态 Bot）实时汇总所有 `needs_you` 决策事项，自动吸收同链路无单号上游督办单并去除提问正文中的重复上下文前缀。
-  - `🔵 正在执行`：同一合并链路上每一棒 Bot 节点独立保留其自身 `#Item`、状态、`Waits on` 与名下全部 `WorkerPods[]`（1:1 去重融合 `worktree ps` 运行态 Worker 与 `item.links[kind="dispatch"]` 已完成子 Worker 摘要），同时捕获 `botHome` 直接对话信号。
-  - `🟢 已完成`：聚合近 7 天内最多 20 条 `done` / `canceled` 链路按更新时间倒序归档，并在下游结案且无真运行节点时自动收拢上游遗留孤儿 `waiting` 旧单。
-- **跨团队与泛链接严格防串台**：单号提取仅扫描单行结构化标题与分支名，严禁从长正文误提取举例单号；URL 合流仅识别精确业务单实体（排除泛域名、仓库根路径、代码文件 `/blob/`、Notion 数据库视图 `?v=` 及跨 `TaskID` 共享伞状链接）；Home 会话与异单会话严格截断。
-- **底部状态栏实时指示器**：
-  - `Needs You: 0`（中性态）：无阻塞与在途事项；存在在途链路时显示 `Needs You: 0 · M 运行中`。
-  - `Needs You: 1..4`（琥珀色预警） / `Needs You: >=5`（高优提醒）：提示待处理数量及对应 Bot 名单，点击直接打开右侧面板。
-  - `Needs You: !` / `Needs You: N (!)`：轮询异常降级提示，保留最近一次可用缓存供核查重试。
-- **持久化去重桌面通知**：按 `(uid, askEventId)` 记录已通知状态，重启 Orca 或插件不重复弹窗打扰；同一事项产生新一轮提问时自动重新提醒。
-- **一站式安全批复**：支持 `★ 推荐` 单选一键提交、多选复选框、多问题组合答复及 `Cmd/Ctrl + Enter` 补充说明合并发送；外部链接严格限制为 `http:` / `https:` 白名单协议。
+### 1. 🚦 Needs You 聚合收件箱与三区全生命周期协同
+
+- **三区同屏态势与顶栏秒级调频**：
+  - 粘性吸顶态势栏实时呈现 `🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三态胶囊（点击自动展开目标分区并平滑滚动定位，各分区折叠偏好独立持久化）。
+  - 顶栏内置 `⏱ 5s / 10s / 15s / 30s / 60s` 刷新间隔快捷选择器，与 Orca 插件设置页免重启双向同步。
+  - `🟠 待拍板` 汇总本机全部（含暂停态）Bot 的 `needs_you` 决策事项并自动去除提问正文中的重复上下文前缀；`🔵 正在执行` 保留每一棒 Bot 独立的 `#Item`、`Waits on` 与名下运行中/已完成 `WorkerPods[]`（同时捕获 `botHome` 直接对话信号）；`🟢 已完成` 倒序归档近 7 天内最多 20 条结案链路，并在下游结案且无真运行节点时自动归拢上游遗留孤儿 `waiting` 旧单。
+- **跨 Bot 多级父子单自动合流与严格防串台**：
+  - 通过共享规范化精确业务单 URL（Notion 页面 ID / GitHub·GitLab·Jira·Linear PR 与 Issue，自动排除泛域名、仓库根路径、代码文件 `/blob/`、Notion 数据库视图 `?v=` 及跨单伞状链接）及 Handoff `fromChatId ➔ toChatId` 派生会话链，将上游无单号立项督办单与下游带单号执行单自动合流为唯一主链卡片，消除父子单分裂与补充说明引发的虚假 `R2` 倒退节点。
+  - 单号提取仅扫描单行结构化标题与分支名，严禁从长正文误提取举例单号；Home 泛会话与跨前缀异单严格截断。
+- **专属头图接力链、四态微章与就地节点检视（Node Inspector）**：
+  - 按需内存缓存渲染本机各 Bot 真实圆形头图（Base64 绝不污染轮询广播与持久化存储），流式折行全量展示接力链路与 `R2` / `R3` 返修轮次。
+  - 横向胶囊精准区分 **已结案交棒（`✓`）**、**上游挂起督办（`#Item ⏳`）**、**等待旗下子 Worker 执行（`⚙️ N` + 蓝色运行环）** 与 **Bot 本尊对话执行中（蓝色运行环）** 四种状态。
+  - 默认焦点严格锁定前线最活跃节点（`待拍板 > 活跃 Worker/working > in_progress > 最下游 waiting`）；点选 `#Item ⏳` 节点原地展示「上下级委派关系：承接自 X ➔ 已委派给下游 Y」与 `Waits on` 等待条件，点选 `⚙️ N` 节点以 `├─ / └─` 父子缩进树并列展示运行中与已完成子 Worker（支持一键 `[聚焦]` 工作区/终端），仅点击 `[↗ 打开该会话]` 才跳转对应会话。
+- **乐观锁安全批复、草稿零丢失与去重桌面通知**：
+  - 支持 `★ 推荐` 单选一键提交、多选复选框、多问题组合答复及 `Cmd/Ctrl + Enter` 补充说明合并发送；所有外链严格经 `http:` / `https:` 白名单校验与 HTML 转义。
+  - 提交前经 `orca bot item show` 校验事项仍处于 `needs_you` 且 `version` / `askEventId` 未发生漂移，投递成功后启用 120 秒 Pending-Ack 缓冲防止轮询闪烁；切换节点检视、开关抽屉/弹窗或提交遇版本冲突/超时时，100% 保留已勾选选项与文本草稿。
+  - 按 `(uid, askEventId)` 持久化去重桌面通知（重启不重弹，新提问自动提醒），并在底部状态栏实时更新 `Needs You: 0` / `Needs You: 0 · M 运行中` / `Needs You: N` / `Needs You: !` 指示器。
+
+### 2. 🔬 执行链 Token 全景归因诊断（三源纯只读 · 零价格表）
+
+- **跨三源纯只读零锁账单解析**：全程不包含任何厂商价格表与货币金额换算，统一以只读零锁方式适配本机三类 Agent 账单源：
+  - **Antigravity**：优先读取 `transcript.jsonl` 精确对账，自动跳过 `.db` 中无精确 Usage 的 `>100KB` 状态快照 Blob；二进制/协议帧区分合法缺省与损坏截断，任一步损坏整会话立即自校验降级为 `estimated`。
+  - **Claude Code**：按 `message.id` 取流式末块，杜绝流式分块导致的 Token 翻倍累加。
+  - **Codex**：从 `input_tokens` 中扣减 `cached_input_tokens`，防止缓存输入重复计费统计。
+- **防串台切片与 `v4` 伴生指纹增量缓存**：支持 `session_id` 全局去重、复用 `Home Chat` 时的 Turn 感知互斥时间窗切片，以及覆盖 `.db-wal` 伴生日志的 `mtimeMs + size` 内容指纹缓存；常规轮询期仅计算轻量微章签名，绝不全量扫描 `journal_items` 或将重明细塞入主快照。
+- **单会话角色动态基线与缓存二分类**：
+  - **动态呼叫基线**：按单会话角色区分呼叫阈值（常规节点 `<=25` 次、实测/QA 验证类节点 `<=40` 次），逐节点取最差等级触发微章，避免多棒正常接力被整链累加误报高频呼叫。
+  - **热轮次缓存命中率与 `5m` TTL 二分类**：主口径自动剔除各会话首呼冷启动，并以 `300,000 ms`（5 分钟）间隔区分 **TTL 自然过期断层** 与 **热执行前缀击穿**。
+  - **节点级越界与突刺归因**：逐节点定位 `>200k` 长上下文阶梯越界轮次与 Top 突刺工具调用。
+- **5 指标懒加载抽屉与独立分析会话**：点击卡片风险微章即可懒加载 5 项核心指标抽屉与防裁切 5 要素通俗说明浮层；支持一键复制经严格脱敏（覆盖 `Authorization`、CLI 密码参数、`ghp_`/`AKIA`/JWT/`xox*-`/`sk-` 凭据、邮箱及跨平台主目录路径，单行 `<=120` 字符截断）的优化 Prompt，或通过 `orca agent launch --surface chat --focus` 拉起独立分析 Chat，绝不污染原任务会话。
+
+### 3. 🛡️ 动态归因规则沉淀与一键写入 `AGENTS.md`
+
+- **执行链病灶动态合成专属护栏**：在 Token 诊断抽屉底部点击 `📦 沉淀规则到 AGENTS.md`，开启深/浅色 100% 不透明实色居中模态弹窗（打开二级预览确认框时自动挂起一级弹窗 DOM 防止双层叠影）。引擎基于当前执行链真实命中的 5 维告警（热执行前缀击穿、TTL 冷却断层、Top 工具突刺量级、单节点超角色基线呼叫、`>200k` 长上下文越界）动态合成可勾选的祈使句防复发护栏；健康 0 告警链路清晰提示零病灶并禁用空写入。
+- **自动推断关联仓库与三种安全落盘闭环**：自动关联并允许切换 `orca repo list` 已登记本地项目，提供三路落盘方式：
+  1. **一键复制规则**：输出标准 Markdown 护栏列表，经系统剪贴板 UTF-8 非空回读校验（面板配 `execCommand('copy')` 与只读文本框兜底，绝不静默假报“已复制”）。
+  2. **启动独立 Chat 智能整理（`🚀 启动 Chat 写入 AGENTS.md`）**：优先携带 `path:<repoDir>`（失败自动无 `--worktree` 重试 1 次）拉起新 Chat，预填语义去重及超限下沉 `docs/harness/lessons.md` 合入指令。
+  3. **安全 Diff 预览原子直写（`🛡️ 一键写入 AGENTS.md`）**：强制通过 `orca repo list` 白名单校验、`realpath` / `lstat` 软链防穿越检查、`git status --porcelain` 脏工作区显式勾选确认（仅改本地文件，不自动 `git commit`）、双层文本与语义指纹去重、`baseSha256` 乐观锁以及整文件 `<=120` 行 / 护栏 `<=15` 条上限门禁（目标仓库缺失 `AGENTS.md` 时自动初始化四层标准骨架；自定义文件缺失 `## 4.` 锚点或超出容量上限时一律拦截并引导启动 Chat 整理），在二级 Diff 预览弹窗确认后经同目录临时文件 `rename` 原子落盘。
+
+### 4. 💻 macOS & Windows 跨平台支持与 70+ 多 Bot 稳定巡检
+
+- **Windows 真实 CLI 定位与环境变量净化**：`resolveOrcaCliBinary` 自动剥离环境变量路径首尾引号并优先解析 `ORCA_CLI_COMMAND` 与安装目录 `resources\bin\orca.exe`，规避在 Windows 下裸调 `'orca'` 误命中 `cwd`、`execPath` 或 `PATH` 中同名 Electron 桌面主程序 `orca.exe`；`buildCliChildEnv` 自动剥离 `ELECTRON_RUN_AS_NODE` 防止运行时冲突，全部子进程启用 `shell: false` 与 `windowsHide: true` 无控制台黑框闪烁。
+- **跨平台 UTF-8 系统剪贴板回读校验**：macOS 子进程自动清除非 UTF-8 `LC_ALL` 并注入 UTF-8 `LANG` / `LC_CTYPE`，通过 `pbcopy` 写入后立即以 `pbpaste` 回读核验；Windows 通过 `powershell -NoProfile -Sta` 强制 UTF-8 编码执行 `Set-Clipboard` 与 `Get-Clipboard` 非空回读校验。
+- **70+ 多 Bot 自适应并发轮询预算**：后台巡检采用 `10` 并发受控队列与 `60s~120s` 自适应总预算（`computeAdaptivePollBudgetMs`，所有并发度与预算入参内置 `Number.isFinite` 正数兜底），在 70+ Bot 大规模工作区下保持零预算截断与零空跑。
+
+---
 
 ## 界面预览
 
@@ -40,19 +76,19 @@
 
 ![分区折叠与顶栏秒级热调频双向同步](./assets/screenshot-zero-inbox-settings.png)
 
-## 安装指南
+---
 
-要求宿主版本：**Orca `>= 1.4.248`**。支持以下三种安装方式：
+## 安装与升级指南
 
-### 方式一：Orca 插件目录搜索安装（推荐）
+支持平台：**macOS** 与 **Windows**（要求宿主版本：**Orca `>= 1.4.248`**）。
 
-1. 打开 Orca，进入 **Settings → Plugins**（确保已开启插件系统）。
-2. 在社区插件目录（Orca Community Plugins）中搜索 **`Needs You Inbox`** 或 **`zhucl1006.needs-you-inbox`**。
-3. 点击 **Install**，核对插件请求的权限说明并确认授权后即可启用。
+### 方式一：Orca 插件市场搜索安装（推荐）
+
+1. 打开 Orca，进入 **Settings → Plugins**（确保已启用社区插件目录 `stablyai/orca-community-plugins`）。
+2. 搜索 **`Needs You Inbox`** 或 **`zhucl1006.needs-you-inbox`**。
+3. 点击 **Install**，核对插件请求的 3 项最小权限并确认授权后即可启用。
 
 ### 方式二：Orca CLI 安装
-
-在终端执行以下命令从插件目录安装：
 
 ```sh
 orca plugin install zhucl1006.needs-you-inbox
@@ -60,12 +96,9 @@ orca plugin install zhucl1006.needs-you-inbox
 
 首次安装时 CLI 会列出所需权限并返回确认指纹，核对无误后按终端提示附带 `--approve <fingerprint>` 重新执行即可完成安装与启用。
 
-### 方式三：GitHub 仓库 URL 安装
+### 方式三：GitHub 仓库 URL 直装
 
-可通过仓库地址 `https://github.com/zhucl1006/orca-needs-you-inbox` 直接安装：
-
-- **图形界面**：在 **Settings → Plugins** 中选择从 URL 安装，粘贴 `https://github.com/zhucl1006/orca-needs-you-inbox`。
-- **命令行**：
+可通过仓库地址 `https://github.com/zhucl1006/orca-needs-you-inbox` 直接安装最新 `main` 分支版本：
 
 ```sh
 orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
@@ -73,11 +106,11 @@ orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 
 ### 版本升级
 
-已安装插件可通过以下命令同步至最新发布版本：
-
 ```sh
 orca plugin update zhucl1006.needs-you-inbox
 ```
+
+---
 
 ## 命令与设置项
 
@@ -95,31 +128,41 @@ orca plugin update zhucl1006.needs-you-inbox
 | `pollIntervalSeconds` | `integer` | `15` | `5`、`10`、`15`、`30`、`60`（后台自动轮询间隔秒数；支持面板顶栏 `⏱` 选择器与设置页免重启双向热更新） |
 | `notificationsEnabled` | `boolean` | `true` | 是否在新问题到达或提问更新时弹出桌面通知 |
 
+---
+
 ## 最小权限说明（Capabilities）
 
 本插件遵循最小权限原则，在 [orca-plugin.json](orca-plugin.json) 中仅声明以下 3 项宿主权限（执行模型为 `trusted-worker`）：
 
 | 权限标识 | 用途说明 |
 | --- | --- |
-| `storage:own` | 仅在插件私有存储目录中持久化通知去重记录、Pending-Ack 批复缓冲、分区折叠偏好及最近一次收件箱缓存快照，不读写其他插件或工作区文件 |
+| `storage:own` | 仅在插件私有存储目录中持久化通知去重记录、Pending-Ack 批复缓冲、分区折叠偏好、Token 增量指纹缓存及最近一次收件箱快照，不越界读写其他插件数据 |
 | `settings:own` | 读取、写入并实时监听本插件自身的 `pollIntervalSeconds` 与 `notificationsEnabled` 配置项，实现面板顶栏与设置页双向同步 |
 | `notifications:show` | 在检测到新的或更新的待确认问题时，发送带有插件名称标识的系统桌面通知 |
 
-> 说明：后台 Worker 在 `trusted-worker` 进程中通过调用本机 `orca` CLI（关闭 Shell 解释器，`shell: false`）查询本机 Bot 状态并向目标会话发送你的批复，不发起任何外部网络请求。
+> 说明：后台 Worker 在 `trusted-worker` 进程中通过调用本机 `orca` CLI（强制关闭 Shell 解释器，`shell: false`）读取本机 Bot 态势与只读账单日志并投递批复；写入项目 `AGENTS.md` 仅在用户主动触发且经已登记本地仓库白名单、软链校验与 Diff 预览二次确认后方可执行，全程不发起任何外部网络请求。
 
-## 目录结构与本地开发验证
+---
 
-- [orca-plugin.json](orca-plugin.json)：Manifest v2 插件声明（元数据、视觉资产、`panel/index.html` 面板、状态栏项、命令、设置与最小权限）
-- [src/protocol.ts](src/protocol.ts)：Worker 与面板之间的类型化 RPC 协议（含 `inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）与存储键定义
-- [src/domain.ts](src/domain.ts)：纯函数领域逻辑（标题/分支单号提取、跨团队防串台、接力链与实时会话归并、孤儿单收拢、提问上下文前缀去重、Pending-Ack 对账与状态栏映射）
-- [src/token-diagnostics.ts](src/token-diagnostics.ts)：三源只读 Token 健康度采集、自校验降级、去重切片、`mtimeMs + size` 增量缓存与懒加载优化 Prompt 组装
-- [src/cli.ts](src/cli.ts)：基于 `execFile` 的本机 `orca` CLI 调用封装与并发控制
-- [src/worker.ts](src/worker.ts)：后台三区轮询调度、按需内存缓存头像缩略图 RPC、双向轮询间隔热更新、乐观锁校验、批复投递与回查恢复
-- [panel/index.html](panel/index.html)、[panel/app.mjs](panel/app.mjs)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：右侧栏零构建沙盒 HTML 三区态势面板、粘性吸顶胶囊直达导航、顶栏调频、独立持久化折叠、Node Inspector 联动检视器与 XSS 安全 Markdown 渲染
-- [src/worker.test.ts](src/worker.test.ts)、[src/panel.test.ts](src/panel.test.ts)：单元与端到端自动化测试套件
-- [.github/workflows/release.yml](.github/workflows/release.yml)：GitHub Actions 门禁校验与自动发版流水线（合入 `main` 且 `orca-plugin.json` 版本号尚未发版时自动创建 `v<version>` Tag 与 GitHub Release）
+## 目录结构、本地开发验证与插件市场同步机制
 
-在仓库根目录执行以下命令完成本地校验与测试：
+### 核心目录结构
+
+- [orca-plugin.json](orca-plugin.json)：Orca Plugin Manifest v2 清单（元数据、视觉资产、`panel/index.html` 面板、状态栏项、命令、设置与 3 项最小权限声明）
+- [AGENTS.md](AGENTS.md) 与 [docs/README.md](docs/README.md)：仓库代码路由（Context Router）、硬门禁规范、历史工程规格与迭代计划索引
+- [src/protocol.ts](src/protocol.ts)：Worker 与面板之间的类型化 RPC 契约（含三区快照、Token 诊断懒加载、`AGENTS.md` 动态归因规则沉淀与安全预览直写、剪贴板复制、独立分析 Chat 拉起、按需头像与轮询热调频）及持久化存储键
+- [src/domain.ts](src/domain.ts)：无副作用纯函数领域层（JSON 安全清洗、精确业务单 URL 与标题/分支单号提取、跨级父子单合流与跨团队防串台、节点级 Item/Worker 挂载、孤儿单收拢、提问前缀去重与 Pending-Ack 对账）
+- [src/token-diagnostics.ts](src/token-diagnostics.ts)：三源（Antigravity / Claude Code / Codex）纯只读 Token 账单解析、单会话角色动态呼叫基线、热轮次缓存命中率与 `5m` TTL 二分类、`v4` 伴生指纹增量缓存与入参脱敏优化 Prompt 组装
+- [src/agents-md-rules.ts](src/agents-md-rules.ts)：`AGENTS.md` 动态归因规则合成、双层指纹与语义去重、已登记本地仓库白名单与软链防穿越校验、`git status` 脏工作区检查、四层骨架初始化及 `<=120` 行 / `<=15` 条门禁原子直写引擎
+- [src/cli.ts](src/cli.ts)：跨平台 `orca` CLI 定位（`resolveOrcaCliBinary`）、`ELECTRON_RUN_AS_NODE` 环境净化（`buildCliChildEnv`）、`execFile`（`shell: false`, `windowsHide: true`）JSON 信封执行器与并发限制器
+- [src/worker.ts](src/worker.ts)：后台三区自适应并发轮询（`10` 并发 + `60s~120s` 自适应预算）、轻量 Token 微章摘要、按需头像缩略图、跨平台 UTF-8 回读校验剪贴板、`AGENTS.md` 沉淀直写 RPC 与乐观锁批复投递
+- [panel/index.html](panel/index.html)、[panel/app.mjs](panel/app.mjs)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：零构建沙盒 HTML 三区态势面板、四态微章胶囊、Node Inspector、5 指标 Token 诊断抽屉、不透明居中 `AGENTS.md` 规则沉淀与安全 Diff 预览确认弹窗及草稿保护
+- [src/worker.test.ts](src/worker.test.ts)、[src/panel.test.ts](src/panel.test.ts)、[src/agents-md-rules.test.ts](src/agents-md-rules.test.ts)、[src/manifest-docs.test.ts](src/manifest-docs.test.ts)：覆盖领域层、后台 Worker、沙盒面板、`AGENTS.md` 规则引擎及清单/文档一致性的自动化测试套件
+- [.github/workflows/release.yml](.github/workflows/release.yml)：GitHub Actions 门禁校验与基于 `orca-plugin.json` `version` 的幂等 `v<version>` Tag / GitHub Release 自动发版流水线
+
+### 本地开发与硬门禁校验
+
+在仓库根目录执行以下命令完成完整类型、清单、单测、离线渲染与发布条目校验：
 
 ```sh
 orca plugin types .
@@ -130,11 +173,17 @@ orca plugin check . --json
 orca plugin release-entry . --json
 ```
 
-本地加载调试：
+本地热重载调试：
 
 ```sh
 orca plugin dev watch .
 ```
+
+### 发布与社区插件市场（`stablyai/orca-community-plugins`）自动同步机制
+
+- **自动抓取免提外部 PR**：本仓库已配置 GitHub topic `orca-plugin` 并在官方社区目录 `stablyai/orca-community-plugins` 登记为 `listed`。社区目录为 `orca-directory-bot` 自动生成的只读追加仓库（*Don't edit by hand*），**无需也不应向 `stablyai/orca-community-plugins` 手动提交 PR**。
+- **元数据与分类标签来源**：每次递增 [orca-plugin.json](orca-plugin.json) 的 `version` 并合入 `main` 后，[.github/workflows/release.yml](.github/workflows/release.yml) 会自动推送 `v<version>` Git Tag 与 GitHub Release；`orca-directory-bot` 随后自动抓取该 Tag 指向的精确 Commit，从 `orca-plugin.json` 同步 `name`、`description`、`version`、`engines.orca`、`capabilities`、`contributes`（自动派生市场分类标签 `panels` / `commands`）及封面截图，并在 Orca 客户端插件详情页按该 Release Commit 关联渲染 `README.md`。
+- **不可变版本锁（First-Seen-Wins）**：社区目录 `releases.lock.json` 对已收录的 `<plugin>@<version>` 锁定首次抓取的 Commit 与 `contentHash`；仅在 `main` 分支修改文档而不递增 `version` 时，GitHub 仓库首页与 Git URL 直装立即更新，而插件市场内的列表描述与详情页 `README` 将随下一次新版本 Release Tag 发布自动刷新。
 
 ## License
 
