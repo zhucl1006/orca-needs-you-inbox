@@ -10026,4 +10026,309 @@ if (args[0] === 'bot' && args[1] === 'list') {
       }
     }
   })
+
+  test('REQ-34 AC-03, AC-04 & AC-05 (diagnostics): aggregates chain totalCacheReadTokens, per-bot multi-round/multi-model summaries, and per-node relay summaries', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const baseTime = 1_700_000_500_000
+      const pmNativeId = '11111111-2222-4333-8444-555555555501'
+      const devR1NativeId = '11111111-2222-4333-8444-555555555502'
+      const devWorkerNativeId = '11111111-2222-4333-8444-555555555503'
+      const qaNativeId = '11111111-2222-4333-8444-555555555504'
+      const devR2NativeId = '11111111-2222-4333-8444-555555555505'
+
+      const makeClaudeLine = (
+        id: string,
+        tsMs: number,
+        model: string,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model,
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+
+      // pm-bot: totalInput = 20_000, cacheRead = 15_000 (75%), output = 1_000
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${pmNativeId}.jsonl`),
+        [
+          makeClaudeLine('pm-1', baseTime + 100, 'claude-sonnet-4-6', 5_000, 0, 400),
+          makeClaudeLine('pm-2', baseTime + 200, 'claude-sonnet-4-6', 0, 15_000, 600)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // dev-bot R1 main session (claude-opus-4-6): totalInput = 50_000, cacheRead = 40_000, output = 3_000
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${devR1NativeId}.jsonl`),
+        [
+          makeClaudeLine('dev1-1', baseTime + 1_000, 'claude-opus-4-6', 10_000, 0, 1_000),
+          makeClaudeLine('dev1-2', baseTime + 2_000, 'claude-opus-4-6', 0, 40_000, 2_000)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // dev-bot R1 dispatched child worker (claude-haiku-4-5): totalInput = 10_000, cacheRead = 5_000, output = 500
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${devWorkerNativeId}.jsonl`),
+        [
+          makeClaudeLine('devw-1', baseTime + 1_500, 'claude-haiku-4-5', 5_000, 0, 200),
+          makeClaudeLine('devw-2', baseTime + 1_800, 'claude-haiku-4-5', 0, 5_000, 300)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // qa-bot: totalInput = 30_000, cacheRead = 24_000 (80%), output = 1_500
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${qaNativeId}.jsonl`),
+        [
+          makeClaudeLine('qa-1', baseTime + 3_000, 'claude-sonnet-4-6', 6_000, 0, 500),
+          makeClaudeLine('qa-2', baseTime + 4_000, 'claude-sonnet-4-6', 0, 24_000, 1_000)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // dev-bot R2 rework session (claude-sonnet-4-6): totalInput = 40_000, cacheRead = 30_000, output = 2_000
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${devR2NativeId}.jsonl`),
+        [
+          makeClaudeLine('dev2-1', baseTime + 5_000, 'claude-sonnet-4-6', 10_000, 0, 800),
+          makeClaudeLine('dev2-2', baseTime + 6_000, 'claude-sonnet-4-6', 0, 30_000, 1_200)
+        ].join('\n'),
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insertSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['sess-pm-34', pmNativeId],
+        ['sess-dev-r1-34', devR1NativeId],
+        ['sess-dev-worker-34', devWorkerNativeId],
+        ['sess-qa-34', qaNativeId],
+        ['sess-dev-r2-34', devR2NativeId]
+      ] as const) {
+        insertSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      orchDb.exec(`
+        CREATE TABLE IF NOT EXISTS dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          assignee_orca_session_id TEXT,
+          dispatched_at INTEGER,
+          created_at INTEGER,
+          completed_at INTEGER,
+          follow_up_of_dispatch_id TEXT
+        );
+      `)
+      orchDb
+        .prepare(
+          'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at) VALUES (?, ?, ?, ?, ?)'
+        )
+        .run('ctx-dev-w1', 'orca_session_id:sess-dev-worker-34', baseTime + 1_400, baseTime + 1_400, baseTime + 1_900)
+      orchDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => baseTime + 10_000
+      })
+
+      const target = {
+        pipelineKey: 'task:PROJ-34',
+        taskKey: 'PROJ-34',
+        title: '链路与分 Bot Token 明细校验',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'pm:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-pm',
+            displayName: 'pm-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-pm-34',
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-dev-r1-34',
+            chatAvailable: true,
+            handedOffAt: baseTime + 1_000,
+            handoffSummary: null,
+            links: [],
+            workerPods: [
+              {
+                podId: 'pod-dev-w1',
+                status: 'completed' as const,
+                agentName: 'sub-worker',
+                branch: 'feat/proj-34',
+                taskSummary: '子任务检索',
+                startedAt: baseTime + 1_400,
+                settledAt: baseTime + 1_900,
+                dispatchRef: 'dispatch:ctx-dev-w1',
+                terminalHandle: null,
+                worktreeId: null,
+                workspaceKind: 'worktree' as const,
+                hostId: 'local'
+              }
+            ]
+          },
+          {
+            nodeId: 'qa:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-qa',
+            displayName: 'qa-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-qa-34',
+            chatAvailable: true,
+            handedOffAt: baseTime + 3_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'dev:2',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'working' as const,
+            round: 2,
+            chatId: 'sess-dev-r2-34',
+            chatAvailable: true,
+            handedOffAt: baseTime + 5_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 6_500
+      }
+
+      const pollRes = await engine.collectPipelineBadges([target], {})
+      const badge = pollRes.badgesByPipelineKey.get('task:PROJ-34')
+      assert.ok(badge)
+      // Total input: 20k + 50k + 10k + 30k + 40k = 150_000
+      // Total output: 1k + 3k + 0.5k + 1.5k + 2k = 8_000
+      // Total cacheRead: 15k + 40k + 5k + 24k + 30k = 114_000
+      assert.equal(badge.totalInputTokens, 150_000)
+      assert.equal(badge.totalOutputTokens, 8_000)
+      assert.equal(badge.totalCacheReadTokens, 114_000)
+
+      // AC-05: badge carries lightweight per-node relay summaries so Node Inspector renders synchronously
+      assert.ok(Array.isArray(badge.nodeSummaries))
+      const devR1Node = badge.nodeSummaries!.find((n) => n.nodeId === 'dev:1')
+      const devR2Node = badge.nodeSummaries!.find((n) => n.nodeId === 'dev:2')
+      assert.ok(devR1Node, 'dev:1 R1 summary must exist (including attached child workerPod)')
+      assert.equal(devR1Node!.totalInputTokens, 60_000)
+      assert.equal(devR1Node!.totalOutputTokens, 3_500)
+      assert.equal(devR1Node!.cacheReadTokens, 45_000)
+      assert.equal(devR1Node!.totalTokens, 63_500)
+      assert.equal(devR1Node!.cacheHitRate, 75)
+
+      assert.ok(devR2Node, 'dev:2 R2 summary must be tracked separately for R2 node inspection')
+      assert.equal(devR2Node!.totalInputTokens, 40_000)
+      assert.equal(devR2Node!.totalOutputTokens, 2_000)
+      assert.equal(devR2Node!.cacheReadTokens, 30_000)
+      assert.equal(devR2Node!.totalTokens, 42_000)
+
+      // AC-03 & AC-04: diagnosePipeline aggregates per-bot summaries across R1 + R2 + child models while retaining model breakdown
+      const detail = await engine.diagnosePipeline(target)
+      assert.equal(detail.badge.totalCacheReadTokens, 114_000)
+      assert.ok(Array.isArray(detail.botSummaries))
+      assert.equal(detail.botSummaries!.length, 3, 'dev-bot R1 + worker + R2 must consolidate into one bot row alongside pm-bot and qa-bot')
+
+      const devBotSummary = detail.botSummaries!.find((b) => b.botId === 'bot-dev')
+      assert.ok(devBotSummary)
+      assert.equal(devBotSummary!.displayName, 'dev-bot')
+      assert.deepEqual(devBotSummary!.rounds, [1, 2])
+      assert.equal(devBotSummary!.totalInputTokens, 100_000)
+      assert.equal(devBotSummary!.totalOutputTokens, 5_500)
+      assert.equal(devBotSummary!.cacheReadTokens, 75_000)
+      assert.equal(devBotSummary!.cacheHitRate, 75)
+      assert.equal(devBotSummary!.totalTokens, 105_500)
+      assert.equal(devBotSummary!.models.length, 3, 'retains opus, sonnet, and haiku model breakdown under dev-bot')
+
+      // nodeModels also carries cacheReadTokens and cacheHitRate
+      const opusModel = detail.nodeModels.find((m) => m.model === 'claude-opus-4-6')
+      assert.ok(opusModel)
+      assert.equal(opusModel!.totalInputTokens, 50_000)
+      assert.equal(opusModel!.cacheReadTokens, 40_000)
+      assert.equal(opusModel!.cacheHitRate, 80)
+
+      // Blast-radius guard: when R1 and R2 reuse the SAME Home Chat sessionId, chain totals & botSummaries MUST NOT double-count while still recording rounds [1, 2]
+      const sharedHomeTarget = {
+        ...target,
+        pipelineKey: 'task:PROJ-34-SHARED',
+        homeChatIds: new Set(['sess-dev-r1-34']),
+        relayChain: [
+          {
+            nodeId: 'dev:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-dev-r1-34',
+            isHomeChat: true,
+            chatAvailable: true,
+            handedOffAt: baseTime + 900,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'dev:2',
+            roleKind: 'bot' as const,
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            visualState: 'working' as const,
+            round: 2,
+            chatId: 'sess-dev-r1-34',
+            isHomeChat: true,
+            chatAvailable: true,
+            handedOffAt: baseTime + 1_900,
+            handoffSummary: null,
+            links: []
+          }
+        ]
+      }
+      const sharedDetail = await engine.diagnosePipeline(sharedHomeTarget)
+      assert.equal(sharedDetail.badge.totalInputTokens, 50_000, 'shared Home Chat across R1+R2 must never double-count input tokens')
+      assert.deepEqual(sharedDetail.botSummaries?.[0]?.rounds, [1, 2], 'shared Home Chat across R1+R2 must preserve both rounds [1, 2]')
+    } finally {
+      await env.cleanup()
+    }
+  })
 })

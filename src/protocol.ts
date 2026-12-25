@@ -122,6 +122,7 @@ export type PipelineTokenBadgeSummary = {
   llmCalls: number
   totalInputTokens: number
   totalOutputTokens: number
+  totalCacheReadTokens?: number | null
   peakContextTokens: number
   over200kCalls: number
   cacheHitRate: number | null
@@ -135,6 +136,7 @@ export type PipelineTokenBadgeSummary = {
   overallCacheHitRate?: number | null
   ttlCacheDropCount?: number
   hotCacheBreakCount?: number
+  nodeSummaries?: TokenRelayNodeSummary[]
 }
 
 export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break'
@@ -176,11 +178,67 @@ export type TokenNodeModelSummary = {
   llmCalls: number
   totalInputTokens: number
   totalOutputTokens: number
+  cacheReadTokens?: number | null
+  cacheHitRate?: number | null
+  totalTokens?: number
   thinkingTokens: number | null
   thinkingRatioPct: number | null
   quality: TokenBillQuality
   sourceHint: string | null
   tierHint: string | null
+  botKey?: string
+  botDisplayName?: string
+  nodeIds?: string[]
+  rounds?: number[]
+}
+
+export type TokenRelayNodeSummary = {
+  nodeId: string
+  botId: string | null
+  displayName: string
+  round: number
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  cacheReadTokens: number | null
+  cacheHitRate: number | null
+  totalTokens: number
+  peakContextTokens: number
+  over200kCalls: number
+  quality: TokenBillQuality
+  models: string[]
+}
+
+export type TokenBotModelBreakdown = {
+  model: string
+  provider: string
+  tier: ModelTier
+  scopeLabels?: string[]
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  cacheReadTokens: number | null
+  cacheHitRate: number | null
+  totalTokens: number
+  thinkingTokens: number | null
+  thinkingRatioPct: number | null
+  quality: TokenBillQuality
+}
+
+export type TokenBotSummary = {
+  botKey: string
+  botId: string | null
+  displayName: string
+  rounds: number[]
+  nodeIds: string[]
+  llmCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  cacheReadTokens: number | null
+  cacheHitRate: number | null
+  totalTokens: number
+  quality: TokenBillQuality
+  models: TokenBotModelBreakdown[]
 }
 
 export type PipelineTokenDiagnosisDetail = {
@@ -204,6 +262,8 @@ export type PipelineTokenDiagnosisDetail = {
   cacheBreakpoints: TokenCacheBreakpoint[]
   spikes: TokenContextSpike[]
   nodeModels: TokenNodeModelSummary[]
+  botSummaries?: TokenBotSummary[]
+  relayNodeSummaries?: TokenRelayNodeSummary[]
   optimizationPrompt: string
   diagnosticRules?: AgentsMdGuardrailRule[]
 }
@@ -435,6 +495,8 @@ export type OpenChatResult = {
 }
 
 export type FocusWorkerInput = {
+  podId?: string | null
+  agentName?: string | null
   terminalHandle?: string | null
   worktreeId?: string | null
   workspaceKind?: WorkerWorkspaceKind
