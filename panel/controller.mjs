@@ -1994,59 +1994,89 @@ export function createPanelController(options) {
       return null
     }
     const detail = pipelineKey ? tokenDetailByPipelineKey[pipelineKey] : null
-    if (detail && Array.isArray(detail.relayNodeSummaries) && detail.relayNodeSummaries.length > 0) {
-      const exact = detail.relayNodeSummaries.find((s) => s.nodeId === node.nodeId)
-      if (exact) {
-        return exact
-      }
-    }
     const badge = detail?.badge || tokenBadge
-    if (badge && Array.isArray(badge.nodeSummaries) && badge.nodeSummaries.length > 0) {
-      const exactFromBadge = badge.nodeSummaries.find((s) => s.nodeId === node.nodeId)
-      if (exactFromBadge) {
-        const sharedChatSiblings =
-          node.chatId
-            ? (chain ?? []).filter(
-                (n) => n.roleKind === 'bot' && n.chatId === node.chatId && n.nodeId !== node.nodeId
-              )
-            : []
-        return sharedChatSiblings.length > 0
-          ? { ...exactFromBadge, isSharedSessionAggregate: true }
-          : exactFromBadge
-      }
-      if (node.chatId) {
-        const sharedAnchor = (chain ?? []).find(
+    const sharedChatSiblings = node.chatId
+      ? (chain ?? []).filter(
           (n) => n.roleKind === 'bot' && n.chatId === node.chatId && n.nodeId !== node.nodeId
         )
-        if (sharedAnchor) {
-          const sharedSummary = badge.nodeSummaries.find((s) => s.nodeId === sharedAnchor.nodeId)
-          if (sharedSummary) {
-            return { ...sharedSummary, nodeId: node.nodeId, round: node.round || 1, isSharedSessionAggregate: true }
+      : []
+
+    const relayList = detail ? detail.relayNodeSummaries : undefined
+    const badgeList = badge ? badge.nodeSummaries : undefined
+    if (Array.isArray(relayList) || Array.isArray(badgeList)) {
+      const authoritativeList =
+        Array.isArray(relayList) && (relayList.length > 0 || !Array.isArray(badgeList))
+          ? relayList
+          : Array.isArray(badgeList)
+            ? badgeList
+            : []
+      const exact = authoritativeList.find((s) => s.nodeId === node.nodeId)
+      if (exact) {
+        return sharedChatSiblings.length > 0
+          ? { ...exact, isSharedSessionAggregate: true }
+          : exact
+      }
+      for (const sibling of sharedChatSiblings) {
+        const sharedSummary = authoritativeList.find((s) => s.nodeId === sibling.nodeId)
+        if (sharedSummary) {
+          return {
+            ...sharedSummary,
+            nodeId: node.nodeId,
+            round: node.round || 1,
+            isSharedSessionAggregate: true
           }
         }
       }
+      return null
     }
+
+    const sameBotHops = (chain ?? []).filter(
+      (n) =>
+        n.roleKind === 'bot' &&
+        ((node.botId && n.botId === node.botId) || n.displayName === node.displayName)
+    )
     if (detail && Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
       const byBot = detail.botSummaries.find(
         (bs) => (node.botId && bs.botId === node.botId) || bs.displayName === node.displayName
       )
       if (byBot) {
-        return {
-          nodeId: node.nodeId,
-          botId: node.botId ?? null,
-          displayName: node.displayName,
-          round: node.round || 1,
-          llmCalls: byBot.llmCalls,
-          totalInputTokens: byBot.totalInputTokens,
-          totalOutputTokens: byBot.totalOutputTokens,
-          cacheReadTokens: byBot.cacheReadTokens,
-          cacheHitRate: byBot.cacheHitRate,
-          totalTokens: byBot.totalTokens,
-          peakContextTokens: 0,
-          over200kCalls: 0,
-          quality: byBot.quality,
-          models: byBot.models.map((m) => m.model).filter((m) => m && m !== 'Unknown'),
-          isSharedSessionAggregate: byBot.rounds.length > 1
+        const hasNodeIds = Array.isArray(byBot.nodeIds)
+        const directHit = hasNodeIds && byBot.nodeIds.includes(node.nodeId)
+        const sharedChatHit = hasNodeIds
+          ? sharedChatSiblings.some((sib) => byBot.nodeIds.includes(sib.nodeId))
+          : Boolean(node.chatId) &&
+            sameBotHops.length > 1 &&
+            sameBotHops.every((n) => n.chatId === node.chatId)
+        const multiNodeAllSharedChat =
+          hasNodeIds &&
+          byBot.nodeIds.length > 1 &&
+          Boolean(node.chatId) &&
+          byBot.nodeIds.every((nid) => {
+            const hop = (chain ?? []).find((n) => n.nodeId === nid)
+            return Boolean(hop && hop.chatId === node.chatId)
+          })
+        const ownedByNode = hasNodeIds
+          ? (directHit && (byBot.nodeIds.length <= 1 || multiNodeAllSharedChat)) || sharedChatHit
+          : sameBotHops.length <= 1 || sharedChatHit
+        if (ownedByNode) {
+          return {
+            nodeId: node.nodeId,
+            botId: node.botId ?? null,
+            displayName: node.displayName,
+            round: node.round || 1,
+            llmCalls: byBot.llmCalls,
+            totalInputTokens: byBot.totalInputTokens,
+            totalOutputTokens: byBot.totalOutputTokens,
+            cacheReadTokens: byBot.cacheReadTokens,
+            cacheHitRate: byBot.cacheHitRate,
+            totalTokens: byBot.totalTokens,
+            peakContextTokens: 0,
+            over200kCalls: 0,
+            quality: byBot.quality,
+            models: byBot.models.map((m) => m.model).filter((m) => m && m !== 'Unknown'),
+            isSharedSessionAggregate:
+              sharedChatSiblings.length > 0 || (Array.isArray(byBot.rounds) && byBot.rounds.length > 1)
+          }
         }
       }
     }
@@ -2058,11 +2088,6 @@ export function createPanelController(options) {
         const baseName = (nm.botDisplayName || nm.nodeLabel || '').split('/')[0]
         return baseName === node.displayName
       })
-      const sameBotHops = (chain ?? []).filter(
-        (n) =>
-          n.roleKind === 'bot' &&
-          ((node.botId && n.botId === node.botId) || n.displayName === node.displayName)
-      )
       if (matchedModels.length > 0 && sameBotHops.length <= 1) {
         let llmCalls = 0
         let totalInputTokens = 0

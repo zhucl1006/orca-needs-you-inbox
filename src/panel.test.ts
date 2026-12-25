@@ -4657,4 +4657,422 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-34 QA-Round-1 Regression (AC-05): multi-round bot with 0-token R2 node never leaks R1 tokens into R2 Node Inspector before or after opening Token drawer, while preserving shared-chatId and legacy fallbacks', async () => {
+    const NOW = 1_700_001_000_000
+    const makePipeline = (overrides: Partial<ActivePipelineItem> & Pick<ActivePipelineItem, 'pipelineKey' | 'taskKey' | 'title' | 'relayChain'>): ActivePipelineItem => ({
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: null,
+      itemNumber: 1,
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 1_000,
+      workerPods: [],
+      ...overrides
+    })
+
+    type TestTokenBadge = NonNullable<ActivePipelineItem['tokenBadge']>
+    const badgeWithR1Only: TestTokenBadge = {
+      pipelineKey: 'task:PROJ-34-R2-ZERO',
+      tone: 'healthy',
+      llmCalls: 2,
+      totalInputTokens: 50_000,
+      totalOutputTokens: 3_000,
+      totalCacheReadTokens: 40_000,
+      peakContextTokens: 40_000,
+      over200kCalls: 0,
+      cacheHitRate: 80,
+      overallCacheHitRate: 80,
+      spikeCount: 0,
+      isEstimated: false,
+      alerts: [],
+      nodeSummaries: [
+        {
+          nodeId: 'dev:1',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          round: 1,
+          llmCalls: 2,
+          totalInputTokens: 50_000,
+          totalOutputTokens: 3_000,
+          cacheReadTokens: 40_000,
+          cacheHitRate: 80,
+          totalTokens: 53_000,
+          peakContextTokens: 40_000,
+          over200kCalls: 0,
+          quality: 'exact',
+          models: ['claude-opus-4-6']
+        }
+      ]
+    }
+
+    const zeroR2Pipe = makePipeline({
+      pipelineKey: 'task:PROJ-34-R2-ZERO',
+      taskKey: 'PROJ-34-R2-ZERO',
+      title: '[PROJ-34] QA Round 1 返修 0-token 新会话防串台',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-dev-r2-empty',
+      itemNumber: 341,
+      tokenBadge: badgeWithR1Only,
+      relayChain: [
+        {
+          nodeId: 'dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-dev-r1-done',
+          chatAvailable: true,
+          handedOffAt: NOW - 9_000,
+          handoffSummary: null,
+          links: []
+        },
+        {
+          nodeId: 'dev:2',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 2,
+          chatId: 'chat-dev-r2-empty',
+          chatAvailable: true,
+          handedOffAt: NOW - 1_000,
+          handoffSummary: null,
+          links: []
+        }
+      ]
+    })
+
+    const sharedChatBadge: TestTokenBadge = {
+      ...badgeWithR1Only,
+      pipelineKey: 'task:PROJ-34-SHARED',
+      nodeSummaries: [{ ...badgeWithR1Only.nodeSummaries![0], nodeId: 'sdev:1' }]
+    }
+    const sharedChatPipe = makePipeline({
+      pipelineKey: 'task:PROJ-34-SHARED',
+      taskKey: 'PROJ-34-SHARED',
+      title: '[PROJ-34] 同 Home Chat 跨轮共享会话',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-home-shared',
+      itemNumber: 342,
+      tokenBadge: sharedChatBadge,
+      relayChain: [
+        {
+          nodeId: 'sdev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-home-shared',
+          chatAvailable: true,
+          handedOffAt: NOW - 8_000,
+          handoffSummary: null,
+          links: []
+        },
+        {
+          nodeId: 'sdev:2',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 2,
+          chatId: 'chat-home-shared',
+          chatAvailable: true,
+          handedOffAt: NOW - 1_000,
+          handoffSummary: null,
+          links: []
+        }
+      ]
+    })
+
+    const legacyBadgeWithoutNodeList: TestTokenBadge = {
+      ...badgeWithR1Only,
+      pipelineKey: 'task:PROJ-34-LEGACY',
+      nodeSummaries: undefined
+    }
+    const legacyPipe = makePipeline({
+      pipelineKey: 'task:PROJ-34-LEGACY',
+      taskKey: 'PROJ-34-LEGACY',
+      title: '[PROJ-34] 旧快照缺省分节点权威列表兼容',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-legacy-r2',
+      itemNumber: 343,
+      tokenBadge: legacyBadgeWithoutNodeList,
+      relayChain: [
+        {
+          nodeId: 'ldev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-legacy-r1',
+          chatAvailable: true,
+          handedOffAt: NOW - 7_000,
+          handoffSummary: null,
+          links: []
+        },
+        {
+          nodeId: 'ldev:2',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 2,
+          chatId: 'chat-legacy-r2',
+          chatAvailable: true,
+          handedOffAt: NOW - 1_000,
+          handoffSummary: null,
+          links: []
+        }
+      ]
+    })
+
+    const emptyAuthoritativeBadge: TestTokenBadge = {
+      ...badgeWithR1Only,
+      pipelineKey: 'task:PROJ-34-EMPTY-AUTH',
+      nodeSummaries: []
+    }
+    const emptyAuthoritativePipe = makePipeline({
+      pipelineKey: 'task:PROJ-34-EMPTY-AUTH',
+      taskKey: 'PROJ-34-EMPTY-AUTH',
+      title: '[PROJ-34] 显式空权威列表防穿透',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-empty-r1',
+      itemNumber: 344,
+      tokenBadge: emptyAuthoritativeBadge,
+      relayChain: [
+        {
+          nodeId: 'edev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-empty-r1',
+          chatAvailable: true,
+          handedOffAt: NOW - 1_000,
+          handoffSummary: null,
+          links: []
+        }
+      ]
+    })
+
+    const makeBotSummary = (nodeIds: string[], rounds: number[]) => [
+      {
+        botKey: 'bot:bot-dev',
+        botId: 'bot-dev',
+        displayName: 'dev-bot',
+        rounds,
+        nodeIds,
+        llmCalls: 2,
+        totalInputTokens: 50_000,
+        totalOutputTokens: 3_000,
+        cacheReadTokens: 40_000,
+        cacheHitRate: 80,
+        totalTokens: 53_000,
+        quality: 'exact' as const,
+        models: []
+      }
+    ]
+
+    const detailsByKey: Record<string, PipelineTokenDiagnosisDetail> = {
+      'task:PROJ-34-R2-ZERO': {
+        pipelineKey: 'task:PROJ-34-R2-ZERO',
+        taskKey: 'PROJ-34-R2-ZERO',
+        title: zeroR2Pipe.title,
+        badge: badgeWithR1Only,
+        sources: ['Claude Code (精确)'],
+        cacheHitCount: 1,
+        totalSessionsCount: 2,
+        degradedNodes: [],
+        nodeCallsBreakdown: [],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        botSummaries: makeBotSummary(['dev:1'], [1]),
+        relayNodeSummaries: badgeWithR1Only.nodeSummaries,
+        optimizationPrompt: ''
+      },
+      'task:PROJ-34-SHARED': {
+        pipelineKey: 'task:PROJ-34-SHARED',
+        taskKey: 'PROJ-34-SHARED',
+        title: sharedChatPipe.title,
+        badge: sharedChatBadge,
+        sources: ['Claude Code (精确)'],
+        cacheHitCount: 1,
+        totalSessionsCount: 1,
+        degradedNodes: [],
+        nodeCallsBreakdown: [],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        botSummaries: makeBotSummary(['sdev:1', 'sdev:2'], [1, 2]),
+        relayNodeSummaries: sharedChatBadge.nodeSummaries,
+        optimizationPrompt: ''
+      },
+      'task:PROJ-34-LEGACY': {
+        pipelineKey: 'task:PROJ-34-LEGACY',
+        taskKey: 'PROJ-34-LEGACY',
+        title: legacyPipe.title,
+        badge: legacyBadgeWithoutNodeList,
+        sources: ['Claude Code (精确)'],
+        cacheHitCount: 1,
+        totalSessionsCount: 2,
+        degradedNodes: [],
+        nodeCallsBreakdown: [],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        botSummaries: makeBotSummary(['ldev:1'], [1]),
+        relayNodeSummaries: undefined,
+        optimizationPrompt: ''
+      },
+      'task:PROJ-34-EMPTY-AUTH': {
+        pipelineKey: 'task:PROJ-34-EMPTY-AUTH',
+        taskKey: 'PROJ-34-EMPTY-AUTH',
+        title: emptyAuthoritativePipe.title,
+        badge: emptyAuthoritativeBadge,
+        sources: [],
+        cacheHitCount: 0,
+        totalSessionsCount: 0,
+        degradedNodes: [],
+        nodeCallsBreakdown: [],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        botSummaries: makeBotSummary(['edev:1'], [1]),
+        relayNodeSummaries: [],
+        optimizationPrompt: ''
+      }
+    }
+
+    let currentPipe: ActivePipelineItem = zeroR2Pipe
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            activePipelines: [currentPipe]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': (raw) => {
+          const pk = (raw as { pipelineKey: string }).pipelineKey
+          return detailsByKey[pk]
+        },
+        'inbox.getAgentsMdContext': () => ({
+          repos: [],
+          defaultRepoId: null,
+          diagnosticRules: []
+        })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1) Before opening drawer: 0-token R2 (dev:2) has NO inspector-token-summary, while R1 (dev:1) renders 53.0k
+    assert.equal(
+      html.includes('inspector-token-summary'),
+      false,
+      '0-token R2 node must not render inspector-token-summary before drawer opens'
+    )
+    ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:1')
+    assert.ok(
+      html.includes('inspector-token-summary') && html.includes('53.0k'),
+      'R1 node must render its own 53.0k token summary before drawer opens'
+    )
+    ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:2')
+    assert.equal(
+      html.includes('inspector-token-summary'),
+      false,
+      'switching back to 0-token R2 node clears inspector-token-summary before drawer opens'
+    )
+
+    // 2) After opening drawer (detail.botSummaries loaded): 0-token R2 MUST STILL NOT leak R1 53.0k into inspector-token-summary
+    await ctrl.toggleTokenDrawer('active:task:PROJ-34-R2-ZERO', 'task:PROJ-34-R2-ZERO')
+    await flushMicrotasks()
+    assert.equal(
+      html.includes('inspector-token-summary'),
+      false,
+      '0-token R2 node must NEVER leak R1 53.0k token summary after opening Token diagnosis drawer'
+    )
+    assert.ok(
+      html.includes('bot-token-breakdown'),
+      'Token drawer itself still renders bot-token-breakdown'
+    )
+    // Switching to R1 while drawer is open still renders R1 53.0k in Node Inspector
+    ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:1')
+    assert.ok(
+      html.includes('inspector-token-summary') && html.includes('53.0k'),
+      'R1 node must render its 53.0k token summary while Token drawer is open'
+    )
+
+    // 3) Shared chatId across R1/R2 renders 跨轮共用会话累计 on both sdev:2 and sdev:1 before and after opening drawer
+    currentPipe = sharedChatPipe
+    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
+    assert.ok(
+      html.includes('跨轮共用会话累计'),
+      'shared-chatId R2 node renders shared session aggregate before drawer opens'
+    )
+    await ctrl.toggleTokenDrawer('active:task:PROJ-34-SHARED', 'task:PROJ-34-SHARED')
+    await flushMicrotasks()
+    assert.ok(
+      html.includes('跨轮共用会话累计'),
+      'shared-chatId R2 node preserves shared session aggregate after drawer opens'
+    )
+    ctrl.selectNode('active:task:PROJ-34-SHARED', 'sdev:1')
+    assert.ok(
+      html.includes('跨轮共用会话累计'),
+      'shared-chatId R1 node also renders shared session aggregate label after drawer opens'
+    )
+
+    // 4) Legacy snapshot without nodeSummaries/relayNodeSummaries checks byBot.nodeIds ownership and refuses bleed onto ldev:2
+    currentPipe = legacyPipe
+    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
+    await ctrl.toggleTokenDrawer('active:task:PROJ-34-LEGACY', 'task:PROJ-34-LEGACY')
+    await flushMicrotasks()
+    assert.equal(
+      html.includes('inspector-token-summary'),
+      false,
+      'legacy fallback to botSummaries must reject 0-token R2 node absent from byBot.nodeIds'
+    )
+    ctrl.selectNode('active:task:PROJ-34-LEGACY', 'ldev:1')
+    assert.ok(
+      html.includes('inspector-token-summary') && html.includes('53.0k'),
+      'legacy fallback to botSummaries still renders R1 node present in byBot.nodeIds'
+    )
+
+    // 5) Explicit empty authoritative list ([]) never penetrates into stale botSummaries
+    currentPipe = emptyAuthoritativePipe
+    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
+    await ctrl.toggleTokenDrawer('active:task:PROJ-34-EMPTY-AUTH', 'task:PROJ-34-EMPTY-AUTH')
+    await flushMicrotasks()
+    assert.equal(
+      html.includes('inspector-token-summary'),
+      false,
+      'explicit empty relayNodeSummaries/nodeSummaries must return null without penetrating to botSummaries'
+    )
+
+    ctrl.dispose()
+  })
 })

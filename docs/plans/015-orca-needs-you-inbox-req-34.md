@@ -71,3 +71,12 @@
 | [x] | `T03` | `panel/*` 聚焦禁用/Loading/悬浮 Toast、诊断抽屉分 Bot 表与 Inspector 摘要实现 | 已完成 | `src/panel.test.ts` REQ-34 `AC-01..05` 全套断言通过 |
 | [x] | `T04` | `blast-radius` 影响面与脱敏核查、文档索引同步及 5 项 Hard Gates 全绿 | 已完成 | `types+tsc` / `validate` / `test (75/75)` / `check` / `release-entry` 全部 PASS，脱敏扫描零泄漏 |
 | [x] | `T05` | 推送远端分支并创建 Draft PR | 已完成 | 分支推送至 `origin` 并以 `gh pr create --draft --base main` 创建 Draft PR |
+
+### QA Round 1 返修记录（`AC-05` 同 Bot 多轮异会话含 0-token 节点防串台）
+
+- **缺陷根因**：当同一 Bot 存在多轮异会话节点（如 R1 `d:1` 已完成产生 `53.0k` Token，R2 `d:2` 新开会话刚启动尚为 `0` Token、未出现在 `badge.nodeSummaries` / `detail.relayNodeSummaries` 分节点权威列表中），展开 Token 诊断抽屉加载 `detail.botSummaries` 后，`panel/controller.mjs` 的 `resolveInspectorNodeTokenSummary` 在分节点权威列表未命中 `d:2` 时未及时返回 `null`，向下穿透到 `detail.botSummaries` 按 `botId` 兜底，误把 R1 的历史账单张冠李戴挂到 `⚡ 本棒 Token · R2`。
+- **修复文件**：
+  - `panel/controller.mjs`：重构 `resolveInspectorNodeTokenSummary` —— 当 `detail.relayNodeSummaries` 或 `badge.nodeSummaries` 分节点权威数组存在（含显式空数组 `[]`）时，仅在精确命中 `node.nodeId` 或命中同 `chatId` 共享会话兄弟节点（统一标记 `isSharedSessionAggregate: true`）时返回摘要，否则立即返回 `null`，严禁穿透到 `detail.botSummaries`；仅在旧快照缺省分节点权威数组回退 `detail.botSummaries` 时，补充 `byBot.nodeIds` 单节点/同 `chatId` 共享会话归属校验，拒绝跨会话账单串台。
+  - `src/panel.test.ts`：新增 `REQ-34 QA-Round-1 Regression (AC-05)` 用例（先验证 RED 失败再验证 GREEN 通过），覆盖同 Bot 多轮异会话 0-token R2 节点在展开诊断抽屉前/后均零串台、切换回 R1 正常展示 `53.0k`、跨轮共用同一 `chatId` 会话展示「跨轮共用会话累计」、旧快照缺省权威列表 `byBot.nodeIds` 归属拦截及显式空权威列表 `[]` 防穿透。
+  - `AGENTS.md`：在 `## 4. Anti-Patterns & Guardrails` 补充单棒级 `nodeId` 视图禁止无条件穿透回退跨轮 `botId` 聚合数据的防复发护栏（保持 `<=15` 条与 `<=120` 行硬门禁）。
+- **验证结论**：QA Round 1 最小复现单行脚本返回退出码 `0`（零泄漏），`AGENTS.md` 全部 5 项 Hard Gates（`types+tsc`、`validate`、`test`、`check`、`release-entry`）、公开仓库脱敏检查与零费用/金额词汇回归检查全部 PASS。
