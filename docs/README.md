@@ -25,6 +25,7 @@
   - [012 — v0.7.2 移除「导入最佳实践」并修复一键写入 AGENTS.md 弹窗背景透明](./plans/012-orca-needs-you-inbox-req-29.md)
   - [013 — v0.7.3 修复 Windows 误命中桌面版 orca.exe / ELECTRON_RUN_AS_NODE 污染及 72+ 多 Bot 轮询预算截断](./plans/013-orca-needs-you-inbox-bug-30.md)
   - [014 — 更新 README 及插件市场展示描述与元数据（截至 v0.7.3 四大核心能力与社区目录同步机制）](./plans/014-orca-needs-you-inbox-req-31.md)
+  - [015 — 修复 Worker 聚焦按钮反馈并补全链路与分 Bot Token 明细](./plans/015-orca-needs-you-inbox-req-34.md)
 
 ## 模块职责速查
 | 模块路径 | 职责边界 |

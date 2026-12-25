@@ -173,6 +173,7 @@ function buildTokenBadgeSignature(badge) {
     badge.callAlertTone ?? '',
     badge.totalInputTokens,
     badge.totalOutputTokens,
+    badge.totalCacheReadTokens ?? 'na',
     badge.peakContextTokens,
     badge.over200kCalls,
     badge.cacheHitRate ?? 'na',
@@ -810,6 +811,64 @@ export function createPanelController(options) {
   const launchingChatByPipelineKey = {}
   /** @type {Record<string, { ok: boolean; msg: string }>} */
   const optFeedbackByPipelineKey = {}
+
+  // REQ-34 Worker Pod focus loading, inline feedback & viewport-fixed floating toast state
+  /** @type {Set<string>} */
+  const focusingWorkerKeys = new Set()
+  /** @type {Record<string, { tone: 'success' | 'warning'; message: string }>} */
+  const workerFocusFeedbackByKey = {}
+  /** @type {{ id: number; tone: 'success' | 'warning'; message: string } | null} */
+  let viewportToast = null
+  let viewportToastSeq = 0
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let viewportToastTimer = null
+
+  /**
+   * @param {{ podId?: string | null; terminalHandle?: string | null; worktreeId?: string | null; workspaceKind?: string | null } | null | undefined} input
+   * @returns {string}
+   */
+  function resolvePodFocusKey(input) {
+    const podId = typeof input?.podId === 'string' ? input.podId.trim() : ''
+    if (podId) {
+      return `pod:${podId}`
+    }
+    const th = typeof input?.terminalHandle === 'string' ? input.terminalHandle.trim() : ''
+    const wt = typeof input?.worktreeId === 'string' ? input.worktreeId.trim() : ''
+    const wk = typeof input?.workspaceKind === 'string' ? input.workspaceKind.trim() : ''
+    return `target:${th}|${wt}|${wk}`
+  }
+
+  /**
+   * @param {'success' | 'warning'} tone
+   * @param {string} message
+   */
+  function showViewportToast(tone, message) {
+    if (viewportToastTimer !== null) {
+      clearTimeout(viewportToastTimer)
+      viewportToastTimer = null
+    }
+    viewportToast = {
+      id: ++viewportToastSeq,
+      tone,
+      message
+    }
+    viewportToastTimer = setTimeout(() => {
+      viewportToastTimer = null
+      if (!disposed && viewportToast) {
+        viewportToast = null
+        notifyRender()
+      }
+    }, 5200)
+    const rawTimer = /** @type {unknown} */ (viewportToastTimer)
+    if (
+      rawTimer &&
+      typeof rawTimer === 'object' &&
+      'unref' in rawTimer &&
+      typeof (/** @type {{ unref?: unknown }} */ (rawTimer)).unref === 'function'
+    ) {
+      ;(/** @type {{ unref: () => void }} */ (rawTimer)).unref()
+    }
+  }
 
   // AGENTS.md Dynamic Attribution Rule Crystallization UI state (isolated from approval drafts)
   /** @type {{ scopeKey: string; pipelineKey: string } | null} */
@@ -1657,16 +1716,53 @@ export function createPanelController(options) {
         ? `<span class="mono-badge">${escapeHtml(pod.branch)}</span>`
         : ''
       const timeStampMs = isSettled && pod.settledAt ? pod.settledAt : pod.startedAt
-      const canFocus = !isSettled || Boolean(pod.terminalHandle || pod.worktreeId)
-      const focusBtnHtml = canFocus
-        ? `<button
+      const hasTerminalHandle = Boolean(
+        typeof pod.terminalHandle === 'string' && pod.terminalHandle.trim()
+      )
+      const hasActivatableWorktree = Boolean(
+        typeof pod.worktreeId === 'string' &&
+          pod.worktreeId.trim() &&
+          pod.workspaceKind === 'worktree'
+      )
+      const hasFocusableTarget = hasTerminalHandle || hasActivatableWorktree
+      const focusKey = resolvePodFocusKey(pod)
+      const isFocusing = focusingWorkerKeys.has(focusKey)
+      const focusFeedback = workerFocusFeedbackByKey[focusKey] ?? null
+
+      let focusReasonTitle = ''
+      if (isFocusing) {
+        focusReasonTitle = `正在聚焦到 Worker · ${pod.agentName}…`
+      } else if (!hasFocusableTarget) {
+        focusReasonTitle =
+          pod.workspaceKind === 'folder-workspace'
+            ? '不可聚焦：当前 Worker 运行在文件夹工作区（folder-workspace）且无绑定终端句柄，请在 Orca 侧边栏手动打开'
+            : '不可聚焦：当前 Worker 暂无关联终端句柄或可激活的 Worktree'
+      } else if (hasTerminalHandle) {
+        focusReasonTitle = `聚焦到 Worker · ${pod.agentName} 的终端`
+      } else {
+        focusReasonTitle = `该 Worker 无绑定终端句柄，点击回退激活所在 Worktree`
+      }
+
+      const focusDisabledAttr =
+        !hasFocusableTarget || isFocusing ? 'disabled aria-disabled="true"' : ''
+      const focusBtnStateCls = `${!hasFocusableTarget ? ' is-disabled' : ''}${isFocusing ? ' is-loading' : ''}`
+      const focusBtnContent = isFocusing
+        ? '<span class="pod-focus-spinner spin-ring" aria-hidden="true"></span><span>聚焦中…</span>'
+        : '聚焦'
+      const focusBtnHtml = `<button
                 type="button"
-                class="btn btn-xs btn-outline"
+                class="btn btn-xs btn-outline pod-focus-btn${focusBtnStateCls}"
                 data-action="focus-worker"
+                data-pod-id="${escapeHtml(pod.podId ?? '')}"
+                data-agent-name="${escapeHtml(pod.agentName ?? '')}"
                 data-terminal-handle="${escapeHtml(pod.terminalHandle ?? '')}"
                 data-worktree-id="${escapeHtml(pod.worktreeId ?? '')}"
                 data-workspace-kind="${escapeHtml(pod.workspaceKind)}"
-              >聚焦</button>`
+                title="${escapeHtml(focusReasonTitle)}"
+                ${focusDisabledAttr}
+              >${focusBtnContent}</button>`
+      const podFeedbackHtml = focusFeedback
+        ? `<div class="pod-focus-feedback is-${focusFeedback.tone}" role="status">${escapeHtml(focusFeedback.message)}</div>`
         : ''
 
       return `
@@ -1686,6 +1782,7 @@ export function createPanelController(options) {
               </div>
             </div>
             <div class="worker-pod-summary">${escapeHtml(pod.taskSummary)}</div>
+            ${podFeedbackHtml}
           </div>
         </div>
       `
@@ -1885,6 +1982,232 @@ export function createPanelController(options) {
   }
 
   /**
+   * Resolves per-node Token summary for Node Inspector synchronously from loaded detail or lightweight badge.
+   * @param {RelayNode} node
+   * @param {readonly RelayNode[]} chain
+   * @param {string | null | undefined} pipelineKey
+   * @param {PipelineTokenBadgeSummary | null | undefined} tokenBadge
+   * @returns {(import('../src/protocol.ts').TokenRelayNodeSummary & { isSharedSessionAggregate?: boolean }) | null}
+   */
+  function resolveInspectorNodeTokenSummary(node, chain, pipelineKey, tokenBadge) {
+    if (!node || node.roleKind !== 'bot') {
+      return null
+    }
+    const detail = pipelineKey ? tokenDetailByPipelineKey[pipelineKey] : null
+    if (detail && Array.isArray(detail.relayNodeSummaries) && detail.relayNodeSummaries.length > 0) {
+      const exact = detail.relayNodeSummaries.find((s) => s.nodeId === node.nodeId)
+      if (exact) {
+        return exact
+      }
+    }
+    const badge = detail?.badge || tokenBadge
+    if (badge && Array.isArray(badge.nodeSummaries) && badge.nodeSummaries.length > 0) {
+      const exactFromBadge = badge.nodeSummaries.find((s) => s.nodeId === node.nodeId)
+      if (exactFromBadge) {
+        const sharedChatSiblings =
+          node.chatId
+            ? (chain ?? []).filter(
+                (n) => n.roleKind === 'bot' && n.chatId === node.chatId && n.nodeId !== node.nodeId
+              )
+            : []
+        return sharedChatSiblings.length > 0
+          ? { ...exactFromBadge, isSharedSessionAggregate: true }
+          : exactFromBadge
+      }
+      if (node.chatId) {
+        const sharedAnchor = (chain ?? []).find(
+          (n) => n.roleKind === 'bot' && n.chatId === node.chatId && n.nodeId !== node.nodeId
+        )
+        if (sharedAnchor) {
+          const sharedSummary = badge.nodeSummaries.find((s) => s.nodeId === sharedAnchor.nodeId)
+          if (sharedSummary) {
+            return { ...sharedSummary, nodeId: node.nodeId, round: node.round || 1, isSharedSessionAggregate: true }
+          }
+        }
+      }
+    }
+    if (detail && Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
+      const byBot = detail.botSummaries.find(
+        (bs) => (node.botId && bs.botId === node.botId) || bs.displayName === node.displayName
+      )
+      if (byBot) {
+        return {
+          nodeId: node.nodeId,
+          botId: node.botId ?? null,
+          displayName: node.displayName,
+          round: node.round || 1,
+          llmCalls: byBot.llmCalls,
+          totalInputTokens: byBot.totalInputTokens,
+          totalOutputTokens: byBot.totalOutputTokens,
+          cacheReadTokens: byBot.cacheReadTokens,
+          cacheHitRate: byBot.cacheHitRate,
+          totalTokens: byBot.totalTokens,
+          peakContextTokens: 0,
+          over200kCalls: 0,
+          quality: byBot.quality,
+          models: byBot.models.map((m) => m.model).filter((m) => m && m !== 'Unknown'),
+          isSharedSessionAggregate: byBot.rounds.length > 1
+        }
+      }
+    }
+    if (detail && Array.isArray(detail.nodeModels) && detail.nodeModels.length > 0) {
+      const matchedModels = detail.nodeModels.filter((nm) => {
+        if (Array.isArray(nm.nodeIds) && nm.nodeIds.length > 0) {
+          return nm.nodeIds.includes(node.nodeId)
+        }
+        const baseName = (nm.botDisplayName || nm.nodeLabel || '').split('/')[0]
+        return baseName === node.displayName
+      })
+      const sameBotHops = (chain ?? []).filter(
+        (n) =>
+          n.roleKind === 'bot' &&
+          ((node.botId && n.botId === node.botId) || n.displayName === node.displayName)
+      )
+      if (matchedModels.length > 0 && sameBotHops.length <= 1) {
+        let llmCalls = 0
+        let totalInputTokens = 0
+        let totalOutputTokens = 0
+        let cacheReadSum = 0
+        let hasCacheNum = false
+        let isEst = false
+        const models = new Set()
+        for (const nm of matchedModels) {
+          llmCalls += nm.llmCalls ?? 0
+          totalInputTokens += nm.totalInputTokens ?? 0
+          totalOutputTokens += nm.totalOutputTokens ?? 0
+          if (typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)) {
+            cacheReadSum += nm.cacheReadTokens
+            hasCacheNum = true
+          }
+          if (nm.quality === 'estimated') {
+            isEst = true
+          }
+          if (nm.model && nm.model !== 'Unknown') {
+            models.add(nm.model)
+          }
+        }
+        const cacheReadTokens = hasCacheNum ? cacheReadSum : null
+        const cacheHitRate =
+          cacheReadTokens !== null && totalInputTokens > 0
+            ? Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
+            : null
+        return {
+          nodeId: node.nodeId,
+          botId: node.botId ?? null,
+          displayName: node.displayName,
+          round: node.round || 1,
+          llmCalls,
+          totalInputTokens,
+          totalOutputTokens,
+          cacheReadTokens,
+          cacheHitRate,
+          totalTokens: totalInputTokens + totalOutputTokens,
+          peakContextTokens: 0,
+          over200kCalls: 0,
+          quality: isEst ? 'estimated' : 'exact',
+          models: Array.from(models)
+        }
+      }
+    }
+    const botNodes = (chain ?? []).filter((n) => n.roleKind === 'bot')
+    if (
+      botNodes.length === 1 &&
+      botNodes[0].nodeId === node.nodeId &&
+      badge &&
+      badge.tone !== 'unavailable' &&
+      (badge.llmCalls ?? 0) > 0
+    ) {
+      const totalInputTokens = badge.totalInputTokens ?? 0
+      const totalOutputTokens = badge.totalOutputTokens ?? 0
+      const cacheReadTokens =
+        typeof badge.totalCacheReadTokens === 'number' && Number.isFinite(badge.totalCacheReadTokens)
+          ? badge.totalCacheReadTokens
+          : null
+      const cacheHitRate =
+        cacheReadTokens !== null && totalInputTokens > 0
+          ? Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
+          : normalizeFiniteCacheHitRate(badge.overallCacheHitRate ?? badge.cacheHitRate)
+      return {
+        nodeId: node.nodeId,
+        botId: node.botId ?? null,
+        displayName: node.displayName,
+        round: node.round || 1,
+        llmCalls: badge.llmCalls ?? 0,
+        totalInputTokens,
+        totalOutputTokens,
+        cacheReadTokens,
+        cacheHitRate,
+        totalTokens: totalInputTokens + totalOutputTokens,
+        peakContextTokens: badge.peakContextTokens ?? 0,
+        over200kCalls: badge.over200kCalls ?? 0,
+        quality: badge.isEstimated ? 'estimated' : 'exact',
+        models: []
+      }
+    }
+    return null
+  }
+
+  /**
+   * @param {(import('../src/protocol.ts').TokenRelayNodeSummary & { isSharedSessionAggregate?: boolean }) | null} nodeToken
+   * @param {RelayNode} node
+   * @returns {string}
+   */
+  function renderNodeInspectorTokenSummaryHtml(nodeToken, node) {
+    if (!nodeToken || (nodeToken.llmCalls ?? 0) <= 0) {
+      return ''
+    }
+    const approx = nodeToken.quality === 'estimated' ? '≈ ' : ''
+    const totalVal = nodeToken.totalTokens ?? (nodeToken.totalInputTokens ?? 0) + (nodeToken.totalOutputTokens ?? 0)
+    const inputVal = nodeToken.totalInputTokens ?? 0
+    const outputVal = nodeToken.totalOutputTokens ?? 0
+    const nodeCacheVal =
+      typeof nodeToken.cacheReadTokens === 'number' && Number.isFinite(nodeToken.cacheReadTokens)
+        ? nodeToken.cacheReadTokens
+        : null
+    const cacheRate = normalizeFiniteCacheHitRate(nodeToken.cacheHitRate)
+    const cacheText =
+      nodeCacheVal !== null
+        ? `${approx}${formatCompactTokens(nodeCacheVal)}${cacheRate !== null ? ` (${cacheRate}%)` : ''}`
+        : cacheRate !== null
+          ? `${approx}${cacheRate}%`
+          : 'N/A'
+    const isShared = Boolean(nodeToken.isSharedSessionAggregate)
+    const roundBadge = isShared
+      ? ' · 跨轮共用会话累计'
+      : (node.round ?? 1) > 1
+        ? ` · R${node.round}`
+        : ''
+    const scopeTitle = isShared
+      ? '当前 Bot 多轮共用同一会话，此处展示本链路该会话切片累计 Token 消耗（不双计、不做费用换算）'
+      : '当前选中 Bot 节点在本棒（含挂载子 Worker）中的 Token 消耗摘要，不做费用换算'
+    const modelsHint =
+      Array.isArray(nodeToken.models) && nodeToken.models.length > 0
+        ? `<span class="inspector-token-models" title="本棒会话及旗下子 Worker 涉及模型：${escapeHtml(nodeToken.models.join(' / '))}">${escapeHtml(nodeToken.models.join(' / '))}</span>`
+        : ''
+    const qualityTag =
+      nodeToken.quality === 'estimated'
+        ? '<span class="inspector-token-est" title="底层精确账单缺失，当前采用 contextUsage 估算口径">≈ 估算</span>'
+        : ''
+
+    return `
+      <div class="inspector-token-summary" role="group" aria-label="当前节点 Token 消耗摘要">
+        <div class="inspector-token-head">
+          <span class="inspector-label" title="${escapeHtml(scopeTitle)}">⚡ 本棒 Token${escapeHtml(roundBadge)}</span>
+          ${qualityTag}
+          ${modelsHint}
+        </div>
+        <div class="inspector-token-metrics">
+          <span class="inspector-token-pill is-total" title="合计 Token = 本棒累计输入 + 累计输出（共 ${escapeHtml(String(totalVal))} tokens，含旗下挂载子 Worker，不做费用换算）">合计 <strong>${escapeHtml(approx + formatCompactTokens(totalVal))}</strong></span>
+          <span class="inspector-token-pill" title="输入 Token：本棒发送给模型的全部上下文输入（共 ${escapeHtml(String(inputVal))} tokens，含冷输入、缓存写入与缓存命中读取）">输入 <strong>${escapeHtml(approx + formatCompactTokens(inputVal))}</strong></span>
+          <span class="inspector-token-pill" title="缓存命中（cacheRead）：本棒直接命中 Prompt Cache 复用的输入 Token 绝对值与占总输入比例，命中率越高代表前缀复用越充分">缓存命中 <strong>${escapeHtml(cacheText)}</strong></span>
+          <span class="inspector-token-pill" title="输出 Token：本棒模型生成的总输出（共 ${escapeHtml(String(outputVal))} tokens，含可见回复与 Thinking 推理 Token）">输出 <strong>${escapeHtml(approx + formatCompactTokens(outputVal))}</strong></span>
+          <span class="inspector-token-pill" title="LLM 调用次数：本棒累计发起的模型请求轮次（常规节点单会话健康基线 ≤25 次，实测类 ≤40 次）">调用 <strong>${escapeHtml(String(nodeToken.llmCalls ?? 0))} 次</strong></span>
+        </div>
+      </div>
+    `
+  }
+
+  /**
    * @param {{
    *   node: RelayNode
    *   chain: readonly RelayNode[]
@@ -1894,11 +2217,13 @@ export function createPanelController(options) {
    *   approvalItem?: InboxItem | null
    *   fallbackLinks?: readonly { label: string; url: string }[]
    *   fallbackPods?: readonly WorkerPod[]
+   *   pipelineKey?: string | null
+   *   tokenBadge?: PipelineTokenBadgeSummary | null
    * }} params
    * @returns {string}
    */
   function renderNodeInspectorHtml(params) {
-    const { node, chain, hopIndex, nowMs, approvalItem } = params
+    const { node, chain, hopIndex, nowMs, approvalItem, pipelineKey, tokenBadge } = params
     const isApprovalNode = Boolean(
       approvalItem &&
       normalizeVisualState(node.visualState) === 'waiting_owner' &&
@@ -1988,6 +2313,8 @@ export function createPanelController(options) {
 
     const approvalHtml =
       isApprovalNode && approvalItem ? renderApprovalFormHtml(approvalItem) : ''
+    const nodeTokenSummary = resolveInspectorNodeTokenSummary(node, chain, pipelineKey, tokenBadge)
+    const nodeTokenHtml = renderNodeInspectorTokenSummaryHtml(nodeTokenSummary, node)
 
     return `
       <div class="node-inspector">
@@ -2001,6 +2328,7 @@ export function createPanelController(options) {
           </div>
           ${openChatBtnHtml}
         </div>
+        ${nodeTokenHtml}
         ${assignmentHtml}
         ${delegationHtml}
         ${waitingHtml}
@@ -2873,6 +3201,16 @@ export function createPanelController(options) {
             .map((nm) => {
               const tierInfo = describeModelTier(nm.tier)
               const thinkStr = nm.thinkingRatioPct !== null ? `${nm.thinkingRatioPct}%` : 'N/A'
+              const mApprox = nm.quality === 'estimated' ? '≈' : ''
+              const nmCacheVal =
+                typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)
+                  ? nm.cacheReadTokens
+                  : null
+              const modelCacheRate = normalizeFiniteCacheHitRate(nm.cacheHitRate)
+              const modelCacheSegment =
+                nmCacheVal !== null
+                  ? ` · 缓存命中 ${mApprox}${escapeHtml(formatCompactTokens(nmCacheVal))}${modelCacheRate !== null ? ` (${modelCacheRate}%)` : ''}`
+                  : ''
               return `
                 <div class="detail-chip-row">
                   <div class="detail-row-head">
@@ -2880,7 +3218,7 @@ export function createPanelController(options) {
                     <span class="tier-badge ${tierInfo.cls}">${tierInfo.label}</span>
                   </div>
                   <div class="detail-row-head">
-                    <span class="arg-snippet">总输出 ${nm.quality === 'estimated' ? '≈' : ''}${escapeHtml(formatCompactTokens(nm.totalOutputTokens))}</span>
+                    <span class="arg-snippet">总输入 ${mApprox}${escapeHtml(formatCompactTokens(nm.totalInputTokens ?? 0))} · 总输出 ${mApprox}${escapeHtml(formatCompactTokens(nm.totalOutputTokens ?? 0))}${modelCacheSegment}</span>
                     <span class="arg-snippet">Thinking 占比 ${escapeHtml(thinkStr)}</span>
                   </div>
                   ${
@@ -2897,6 +3235,245 @@ export function createPanelController(options) {
               `
             })
             .join('')}</div>`
+        : ''
+
+    /** @type {import('../src/protocol.ts').TokenBotSummary[]} */
+    const resolvedBotSummaries = (() => {
+      if (Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
+        return detail.botSummaries
+      }
+      if (!Array.isArray(detail.nodeModels) || detail.nodeModels.length === 0) {
+        return []
+      }
+      /** @type {Map<string, any>} */
+      const byBot = new Map()
+      for (const nm of detail.nodeModels) {
+        const displayName =
+          (typeof nm.botDisplayName === 'string' && nm.botDisplayName.trim()) ||
+          String(nm.nodeLabel || '').split('/')[0] ||
+          String(nm.nodeLabel || 'Unknown')
+        const botKey = nm.botKey || `name:${displayName}`
+        let acc = byBot.get(botKey)
+        if (!acc) {
+          acc = {
+            botKey,
+            botId: null,
+            displayName,
+            rounds: new Set(Array.isArray(nm.rounds) ? nm.rounds : [1]),
+            nodeIds: new Set(Array.isArray(nm.nodeIds) ? nm.nodeIds : []),
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            cacheReadSum: 0,
+            hasCacheRead: false,
+            quality: 'exact',
+            models: []
+          }
+          byBot.set(botKey, acc)
+        } else {
+          for (const r of Array.isArray(nm.rounds) ? nm.rounds : []) acc.rounds.add(r)
+          for (const nid of Array.isArray(nm.nodeIds) ? nm.nodeIds : []) acc.nodeIds.add(nid)
+        }
+        acc.llmCalls += nm.llmCalls ?? 0
+        acc.totalInputTokens += nm.totalInputTokens ?? 0
+        acc.totalOutputTokens += nm.totalOutputTokens ?? 0
+        if (typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)) {
+          acc.cacheReadSum += nm.cacheReadTokens
+          acc.hasCacheRead = true
+        }
+        if (nm.quality === 'estimated') {
+          acc.quality = 'estimated'
+        }
+        const subScope =
+          nm.nodeLabel && nm.nodeLabel.includes('/')
+            ? [`Worker: ${nm.nodeLabel.split('/').slice(1).join('/')}`]
+            : []
+        const mInput = nm.totalInputTokens ?? 0
+        const mOutput = nm.totalOutputTokens ?? 0
+        const mCache =
+          typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)
+            ? nm.cacheReadTokens
+            : null
+        acc.models.push({
+          model: nm.model,
+          provider: nm.provider,
+          tier: nm.tier,
+          scopeLabels: subScope,
+          llmCalls: nm.llmCalls ?? 0,
+          totalInputTokens: mInput,
+          totalOutputTokens: mOutput,
+          cacheReadTokens: mCache,
+          cacheHitRate:
+            mCache !== null && mInput > 0 ? Math.round((mCache / mInput) * 1000) / 10 : null,
+          totalTokens: mInput + mOutput,
+          thinkingTokens: nm.thinkingTokens ?? null,
+          thinkingRatioPct: nm.thinkingRatioPct ?? null,
+          quality: nm.quality
+        })
+      }
+      return Array.from(byBot.values()).map((acc) => {
+        const cacheReadTokens = acc.hasCacheRead ? acc.cacheReadSum : null
+        return {
+          botKey: acc.botKey,
+          botId: acc.botId,
+          displayName: acc.displayName,
+          rounds: Array.from(acc.rounds).sort((x, y) => x - y),
+          nodeIds: Array.from(acc.nodeIds),
+          llmCalls: acc.llmCalls,
+          totalInputTokens: acc.totalInputTokens,
+          totalOutputTokens: acc.totalOutputTokens,
+          cacheReadTokens,
+          cacheHitRate:
+            cacheReadTokens !== null && acc.totalInputTokens > 0
+              ? Math.round((cacheReadTokens / acc.totalInputTokens) * 1000) / 10
+              : null,
+          totalTokens: acc.totalInputTokens + acc.totalOutputTokens,
+          quality: acc.quality,
+          models: acc.models
+        }
+      })
+    })()
+
+    const totalInputVal = b?.totalInputTokens ?? 0
+    const totalOutputVal = b?.totalOutputTokens ?? 0
+    const chainGrandTotalVal = totalInputVal + totalOutputVal
+    const resolvedChainCacheRead = (() => {
+      if (typeof b?.totalCacheReadTokens === 'number' && Number.isFinite(b.totalCacheReadTokens)) {
+        return b.totalCacheReadTokens
+      }
+      if (b?.totalCacheReadTokens === null) {
+        return null
+      }
+      if (resolvedBotSummaries.some((bs) => typeof bs.cacheReadTokens === 'number')) {
+        return resolvedBotSummaries.reduce(
+          (sum, bs) => sum + (typeof bs.cacheReadTokens === 'number' ? bs.cacheReadTokens : 0),
+          0
+        )
+      }
+      return null
+    })()
+    const chainCacheReadDisplay =
+      resolvedChainCacheRead !== null
+        ? `${approx}${formatCompactTokens(resolvedChainCacheRead)}${overallCacheRate !== null ? ` (${approx}${overallCacheRate}%)` : ''}`
+        : overallCacheRate !== null
+          ? `${approx}${overallCacheRate}%`
+          : 'N/A'
+
+    const chainTotalsBarHtml = `
+      <div class="drawer-chain-totals" role="group" aria-label="整链 Token 累计总览">
+        <div class="chain-total-cell is-primary" title="整链总计 = 整链总输入 + 整链总输出（共 ${escapeHtml(String(chainGrandTotalVal))} tokens，不做任何费用或货币换算）">
+          <span class="chain-total-label">总计（输入+输出）</span>
+          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(chainGrandTotalVal))}</span>
+        </div>
+        <div class="chain-total-cell" title="整链累计发送给模型的输入 Token（共 ${escapeHtml(String(totalInputVal))} tokens，含未缓存冷输入、缓存写入与缓存读取）">
+          <span class="chain-total-label">整链总输入</span>
+          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(totalInputVal))}</span>
+        </div>
+        <div class="chain-total-cell" title="整链累计命中 Prompt Cache 直接复用的输入 Token 绝对值（cacheRead）">
+          <span class="chain-total-label">整链缓存命中 (cacheRead)</span>
+          <span class="chain-total-val">${escapeHtml(chainCacheReadDisplay)}</span>
+        </div>
+        <div class="chain-total-cell" title="整链累计模型生成输出 Token（共 ${escapeHtml(String(totalOutputVal))} tokens，含可见输出与推理思考 Token）">
+          <span class="chain-total-label">整链总输出</span>
+          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(totalOutputVal))}</span>
+        </div>
+      </div>
+    `
+
+    const botBreakdownHtml =
+      resolvedBotSummaries.length > 0
+        ? `
+          <div class="bot-token-breakdown" role="region" aria-label="按 Bot 节点聚合 Token 消耗表">
+            <div class="bot-breakdown-head">
+              <span class="bot-breakdown-title">🤖 按 Bot 节点聚合 Token 消耗明细</span>
+              <span class="bot-breakdown-sub">同一 Bot 多轮返修或子 Worker 自动汇总并保留模型明细</span>
+            </div>
+            <div class="bot-breakdown-table">
+              <div class="bot-breakdown-row is-header">
+                <span class="bot-col-name">Bot 节点</span>
+                <span class="bot-col-num" title="累计输入 Token">输入</span>
+                <span class="bot-col-num" title="累计输出 Token">输出</span>
+                <span class="bot-col-cache" title="Prompt Cache 命中绝对值及命中率（cacheRead / 输入）">缓存命中</span>
+                <span class="bot-col-num" title="合计 Token（输入 + 输出）">合计</span>
+              </div>
+              ${resolvedBotSummaries
+                .map((bs) => {
+                  const bApprox = bs.quality === 'estimated' ? '≈' : ''
+                  const bsTotal = bs.totalTokens ?? (bs.totalInputTokens ?? 0) + (bs.totalOutputTokens ?? 0)
+                  const bsCacheVal =
+                    typeof bs.cacheReadTokens === 'number' && Number.isFinite(bs.cacheReadTokens)
+                      ? bs.cacheReadTokens
+                      : null
+                  const bsRate = normalizeFiniteCacheHitRate(bs.cacheHitRate)
+                  const bsCacheStr =
+                    bsCacheVal !== null
+                      ? `${bApprox}${formatCompactTokens(bsCacheVal)}${bsRate !== null ? ` (${bsRate}%)` : ''}`
+                      : 'N/A'
+                  const roundsTag =
+                    Array.isArray(bs.rounds) && bs.rounds.length > 1
+                      ? `<span class="mono-tag" title="该 Bot 在本链路参与多轮接力/返修：${escapeHtml(bs.rounds.map((r) => `R${r}`).join(' + '))}">${escapeHtml(bs.rounds.map((r) => `R${r}`).join('·'))}</span>`
+                      : ''
+                  const showModelDetails =
+                    Array.isArray(bs.models) &&
+                    (bs.models.length > 1 ||
+                      (bs.rounds && bs.rounds.length > 1) ||
+                      (bs.models.length === 1 && bs.models[0].model))
+                  const modelSubRowsHtml = showModelDetails
+                    ? `<div class="bot-model-sublist">${bs.models
+                        .map((bm) => {
+                          const bmApprox = bm.quality === 'estimated' ? '≈' : ''
+                          const bmTier = describeModelTier(bm.tier)
+                          const bmTotal =
+                            bm.totalTokens ?? (bm.totalInputTokens ?? 0) + (bm.totalOutputTokens ?? 0)
+                          const bmCacheVal =
+                            typeof bm.cacheReadTokens === 'number' &&
+                            Number.isFinite(bm.cacheReadTokens)
+                              ? bm.cacheReadTokens
+                              : null
+                          const bmRate = normalizeFiniteCacheHitRate(bm.cacheHitRate)
+                          const bmCacheStr =
+                            bmCacheVal !== null
+                              ? `${bmApprox}${formatCompactTokens(bmCacheVal)}${bmRate !== null ? ` (${bmRate}%)` : ''}`
+                              : 'N/A'
+                          const scopes =
+                            Array.isArray(bm.scopeLabels) && bm.scopeLabels.length > 0
+                              ? `<span class="bot-model-scope">${escapeHtml(bm.scopeLabels.join(' · '))}</span>`
+                              : ''
+                          return `
+                            <div class="bot-model-subrow">
+                              <span class="bot-model-id">
+                                <span class="mono-tag">${escapeHtml(bm.model)}</span>
+                                <span class="tier-badge ${bmTier.cls}">${bmTier.label}</span>
+                                ${scopes}
+                              </span>
+                              <span class="bot-model-stats">输入 ${escapeHtml(bmApprox + formatCompactTokens(bm.totalInputTokens ?? 0))} · 输出 ${escapeHtml(bmApprox + formatCompactTokens(bm.totalOutputTokens ?? 0))} · 缓存 ${escapeHtml(bmCacheStr)} · 合计 ${escapeHtml(bmApprox + formatCompactTokens(bmTotal))}</span>
+                            </div>
+                          `
+                        })
+                        .join('')}</div>`
+                    : ''
+
+                  return `
+                    <div class="bot-breakdown-group">
+                      <div class="bot-breakdown-row">
+                        <span class="bot-col-name">
+                          <strong>${escapeHtml(bs.displayName)}</strong>
+                          ${roundsTag}
+                          <span class="bot-calls-hint">${escapeHtml(String(bs.llmCalls ?? 0))} 次</span>
+                        </span>
+                        <span class="bot-col-num">${escapeHtml(bApprox + formatCompactTokens(bs.totalInputTokens ?? 0))}</span>
+                        <span class="bot-col-num">${escapeHtml(bApprox + formatCompactTokens(bs.totalOutputTokens ?? 0))}</span>
+                        <span class="bot-col-cache">${escapeHtml(bsCacheStr)}</span>
+                        <span class="bot-col-num is-total">${escapeHtml(bApprox + formatCompactTokens(bsTotal))}</span>
+                      </div>
+                      ${modelSubRowsHtml}
+                    </div>
+                  `
+                })
+                .join('')}
+            </div>
+          </div>
+        `
         : ''
 
     const degradeBannerHtml =
@@ -2979,7 +3556,7 @@ export function createPanelController(options) {
           <div class="drawer-title-group">
             <div class="drawer-title">
               <span>🔬 Token 健康度全景归因</span>
-              <span class="mono-tag">输入 ${escapeHtml(approx + formatCompactTokens(b?.totalInputTokens ?? 0))} · 输出 ${escapeHtml(approx + formatCompactTokens(b?.totalOutputTokens ?? 0))}</span>
+              <span class="mono-tag">总计 ${escapeHtml(approx + formatCompactTokens(chainGrandTotalVal))} · 输入 ${escapeHtml(approx + formatCompactTokens(totalInputVal))}${resolvedChainCacheRead !== null ? `（缓存命中 ${escapeHtml(approx + formatCompactTokens(resolvedChainCacheRead))}）` : ''} · 输出 ${escapeHtml(approx + formatCompactTokens(totalOutputVal))}</span>
             </div>
             <div class="source-pills">
               ${(detail.sources ?? []).map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join('')}
@@ -2998,6 +3575,8 @@ export function createPanelController(options) {
         </div>
 
         ${degradeBannerHtml}
+        ${chainTotalsBarHtml}
+        ${botBreakdownHtml}
 
         <div class="metrics-list">
           ${metricRows
@@ -3127,7 +3706,9 @@ export function createPanelController(options) {
                 nowMs,
                 approvalItem: item,
                 fallbackLinks: item.externalLinks,
-                fallbackPods: item.workerPods
+                fallbackPods: item.workerPods,
+                pipelineKey,
+                tokenBadge: item.tokenBadge
               })
             : ''
         }
@@ -3184,7 +3765,9 @@ export function createPanelController(options) {
                 chain,
                 hopIndex: selectedIdx,
                 totalHops: chain.length,
-                nowMs
+                nowMs,
+                pipelineKey: pipe.pipelineKey,
+                tokenBadge: pipe.tokenBadge
               })
             : ''
         }
@@ -3236,7 +3819,9 @@ export function createPanelController(options) {
                 chain,
                 hopIndex: selectedIdx,
                 totalHops: chain.length,
-                nowMs
+                nowMs,
+                pipelineKey: pipe.pipelineKey,
+                tokenBadge: pipe.tokenBadge
               })
             : ''
         }
@@ -3454,6 +4039,22 @@ export function createPanelController(options) {
         ${needsSection}
         ${activeSection}
         ${completedSection}
+        ${
+          viewportToast
+            ? `
+              <div class="focus-toast is-${viewportToast.tone}" role="status" aria-live="polite">
+                <span class="focus-toast-text">${escapeHtml(viewportToast.message)}</span>
+                <button
+                  type="button"
+                  class="focus-toast-close"
+                  data-action="dismiss-toast"
+                  aria-label="关闭提示"
+                  title="关闭提示"
+                >×</button>
+              </div>
+            `
+            : ''
+        }
         ${renderAgentsMdModalHtml()}
         ${renderAgentsMdPreviewModalHtml()}
       </div>
@@ -4447,13 +5048,58 @@ export function createPanelController(options) {
      * @param {FocusWorkerInput} input
      */
     async focusWorker(input) {
-      actionNotice = null
-      try {
-        await orcaApi.plugin.request('inbox.focusWorker', input)
-      } catch (err) {
-        actionNotice = { tone: 'warning', message: toPanelError(err).message }
-        notifyRender()
+      const focusKey = resolvePodFocusKey(input)
+      if (focusingWorkerKeys.has(focusKey)) {
+        return
       }
+      focusingWorkerKeys.add(focusKey)
+      delete workerFocusFeedbackByKey[focusKey]
+      actionNotice = null
+      notifyRender()
+
+      /** @type {FocusWorkerInput} */
+      const rpcPayload = {
+        terminalHandle: input?.terminalHandle ?? null,
+        worktreeId: input?.worktreeId ?? null,
+        ...(input?.workspaceKind !== undefined ? { workspaceKind: input.workspaceKind } : {})
+      }
+      const agentTag =
+        typeof input?.agentName === 'string' && input.agentName.trim()
+          ? ` Worker · ${input.agentName.trim()}`
+          : ' Worker'
+
+      try {
+        const res = await orcaApi.plugin.request('inbox.focusWorker', rpcPayload)
+        const successMsg =
+          res?.method === 'worktree'
+            ? `✓ 已激活${agentTag} 所在 Worktree`
+            : `✓ 已聚焦到${agentTag} 终端`
+        workerFocusFeedbackByKey[focusKey] = { tone: 'success', message: successMsg }
+        showViewportToast('success', successMsg)
+      } catch (err) {
+        const rawErrMsg = toPanelError(err).message
+        const failMsg = rawErrMsg.startsWith('聚焦失败') ? rawErrMsg : `聚焦失败：${rawErrMsg}`
+        workerFocusFeedbackByKey[focusKey] = { tone: 'warning', message: failMsg }
+        actionNotice = { tone: 'warning', message: rawErrMsg }
+        showViewportToast('warning', failMsg)
+      } finally {
+        focusingWorkerKeys.delete(focusKey)
+        if (!disposed) {
+          notifyRender()
+        }
+      }
+    },
+
+    dismissToast() {
+      if (viewportToastTimer !== null) {
+        clearTimeout(viewportToastTimer)
+        viewportToastTimer = null
+      }
+      if (!viewportToast) {
+        return
+      }
+      viewportToast = null
+      notifyRender()
     },
 
     /**
@@ -4509,6 +5155,10 @@ export function createPanelController(options) {
 
     dispose() {
       disposed = true
+      if (viewportToastTimer !== null) {
+        clearTimeout(viewportToastTimer)
+        viewportToastTimer = null
+      }
       while (subscriptions.length > 0) {
         const sub = subscriptions.pop()
         try {

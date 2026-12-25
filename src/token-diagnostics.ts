@@ -16,12 +16,15 @@ import {
   type RelayNode,
   type TokenAlertCode,
   type TokenBillQuality,
+  type TokenBotModelBreakdown,
+  type TokenBotSummary,
   type TokenCacheBreakCategory,
   type TokenCacheBreakpoint,
   type TokenContextSpike,
   type TokenHealthTone,
   type TokenNodeModelSummary,
   type TokenNodeOver200kSummary,
+  type TokenRelayNodeSummary,
   type WorkerPod
 } from './protocol.ts'
 
@@ -116,6 +119,7 @@ export function buildTokenBadgeSignature(
     badge.callAlertTone ?? '',
     badge.totalInputTokens,
     badge.totalOutputTokens,
+    badge.totalCacheReadTokens ?? 'na',
     badge.peakContextTokens,
     badge.over200kCalls,
     badge.cacheHitRate ?? 'na',
@@ -203,11 +207,22 @@ type TimeWindow = {
   stableKey: string
 }
 
+type CandidateNodeAffiliation = {
+  nodeId: string | null
+  botId: string | null
+  botDisplayName: string
+  round: number
+  hopOrder: number
+  scopeHint: string | null
+}
+
 type SessionCandidate = {
   sessionId: string
   nodeLabel: string
   isHomeChat: boolean
   timeWindows: TimeWindow[]
+  affiliation?: CandidateNodeAffiliation
+  allAffiliations?: CandidateNodeAffiliation[]
 }
 
 type SessionRecordMeta = {
@@ -1348,6 +1363,14 @@ function formatCompactTokens(n: number): string {
 type SessionSummaryWithNode = {
   summary: TokenSummaryCacheEntry
   nodeLabel: string
+  affiliation?: CandidateNodeAffiliation
+}
+
+function computeCacheHitPct(cacheReadTokens: number | null, totalInputTokens: number): number | null {
+  if (cacheReadTokens === null || totalInputTokens <= 0) {
+    return null
+  }
+  return Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
 }
 
 function aggregateBadgeFromSummaries(
@@ -1367,6 +1390,7 @@ function aggregateBadgeFromSummaries(
       callAlertTone: 'healthy',
       totalInputTokens: 0,
       totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
       peakContextTokens: 0,
       over200kCalls: 0,
       cacheHitRate: null,
@@ -1376,7 +1400,8 @@ function aggregateBadgeFromSummaries(
       hotCacheBreakCount: 0,
       spikeCount: 0,
       isEstimated: false,
-      alerts: []
+      alerts: [],
+      nodeSummaries: []
     }
   }
 
@@ -1405,8 +1430,73 @@ function aggregateBadgeFromSummaries(
   let maxSpikeDelta = 0
   let hasContinuousCalls = false
   let isEstimated = false
+  let hasExactBill = false
 
-  for (const { summary: s, nodeLabel } of valid) {
+  type RelayNodeAccum = {
+    nodeId: string
+    botId: string | null
+    displayName: string
+    round: number
+    hopOrder: number
+    llmCalls: number
+    totalInputTokens: number
+    totalOutputTokens: number
+    cacheReadSum: number
+    hasExactBill: boolean
+    hasEstimatedBill: boolean
+    peakContextTokens: number
+    over200kCalls: number
+    models: Set<string>
+  }
+  const byRelayNodeId = new Map<string, RelayNodeAccum>()
+
+  for (const { summary: s, nodeLabel, affiliation } of valid) {
+    if (s.quality === 'exact') {
+      hasExactBill = true
+    }
+    if (affiliation?.nodeId) {
+      const existingNode = byRelayNodeId.get(affiliation.nodeId)
+      if (!existingNode) {
+        const models = new Set<string>()
+        if (s.model && s.model !== 'Unknown') {
+          models.add(s.model)
+        }
+        byRelayNodeId.set(affiliation.nodeId, {
+          nodeId: affiliation.nodeId,
+          botId: affiliation.botId,
+          displayName: affiliation.botDisplayName || nodeLabel,
+          round: affiliation.round || 1,
+          hopOrder: affiliation.hopOrder,
+          llmCalls: s.llmCalls,
+          totalInputTokens: s.totalInputTokens,
+          totalOutputTokens: s.totalOutputTokens,
+          cacheReadSum: s.totalCacheReadTokens,
+          hasExactBill: s.quality === 'exact',
+          hasEstimatedBill: s.quality === 'estimated',
+          peakContextTokens: s.peakContextTokens,
+          over200kCalls: s.over200kCalls,
+          models
+        })
+      } else {
+        existingNode.llmCalls += s.llmCalls
+        existingNode.totalInputTokens += s.totalInputTokens
+        existingNode.totalOutputTokens += s.totalOutputTokens
+        existingNode.cacheReadSum += s.totalCacheReadTokens
+        if (s.quality === 'exact') {
+          existingNode.hasExactBill = true
+        }
+        if (s.quality === 'estimated') {
+          existingNode.hasEstimatedBill = true
+        }
+        if (s.peakContextTokens > existingNode.peakContextTokens) {
+          existingNode.peakContextTokens = s.peakContextTokens
+        }
+        existingNode.over200kCalls += s.over200kCalls
+        if (s.model && s.model !== 'Unknown') {
+          existingNode.models.add(s.model)
+        }
+      }
+    }
     llmCalls += s.llmCalls
     const callEval = evaluateNodeCallSeverity(nodeLabel, s.llmCalls)
     if (callEval.severity > maxCallSeverity) {
@@ -1498,6 +1588,34 @@ function aggregateBadgeFromSummaries(
     tone = 'warning'
   }
 
+  const resolvedTotalCacheReadTokens =
+    !hasExactBill && isEstimated && totalCacheReadTokens === 0 ? null : totalCacheReadTokens
+
+  const nodeSummaries: TokenRelayNodeSummary[] = Array.from(byRelayNodeId.values())
+    .sort((a, b) => a.hopOrder - b.hopOrder)
+    .map((acc) => {
+      const cacheReadTokens =
+        !acc.hasExactBill && acc.hasEstimatedBill && acc.cacheReadSum === 0
+          ? null
+          : acc.cacheReadSum
+      return {
+        nodeId: acc.nodeId,
+        botId: acc.botId,
+        displayName: acc.displayName,
+        round: acc.round,
+        llmCalls: acc.llmCalls,
+        totalInputTokens: acc.totalInputTokens,
+        totalOutputTokens: acc.totalOutputTokens,
+        cacheReadTokens,
+        cacheHitRate: computeCacheHitPct(cacheReadTokens, acc.totalInputTokens),
+        totalTokens: acc.totalInputTokens + acc.totalOutputTokens,
+        peakContextTokens: acc.peakContextTokens,
+        over200kCalls: acc.over200kCalls,
+        quality: acc.hasEstimatedBill ? 'estimated' : 'exact',
+        models: Array.from(acc.models)
+      }
+    })
+
   return {
     pipelineKey,
     tone,
@@ -1507,6 +1625,7 @@ function aggregateBadgeFromSummaries(
     callAlertTone,
     totalInputTokens,
     totalOutputTokens,
+    totalCacheReadTokens: resolvedTotalCacheReadTokens,
     peakContextTokens,
     over200kCalls,
     cacheHitRate,
@@ -1516,7 +1635,8 @@ function aggregateBadgeFromSummaries(
     hotCacheBreakCount,
     spikeCount,
     isEstimated,
-    alerts
+    alerts,
+    nodeSummaries
   }
 }
 
@@ -1763,6 +1883,8 @@ export function createTokenDiagnosticsEngine(deps: {
       nodeLabel: string
       hasNonHomeRef: boolean
       timeWindows: TimeWindow[]
+      affiliation?: CandidateNodeAffiliation
+      allAffiliations: CandidateNodeAffiliation[]
     }
     const bySessionId = new Map<string, CandidateAccum>()
     const worktreeSelectorSet = new Set<string>(target.worktreeSelectors ?? [])
@@ -1772,7 +1894,8 @@ export function createTokenDiagnosticsEngine(deps: {
       rawSessionId: string | null | undefined,
       nodeLabel: string,
       isHome: boolean,
-      window: TimeWindow | null
+      window: TimeWindow | null,
+      affiliation?: CandidateNodeAffiliation
     ): void => {
       const sessionId = stripSessionPrefix(rawSessionId)
       if (!sessionId) {
@@ -1784,7 +1907,9 @@ export function createTokenDiagnosticsEngine(deps: {
           sessionId,
           nodeLabel,
           hasNonHomeRef: !isHome,
-          timeWindows: window ? [window] : []
+          timeWindows: window ? [window] : [],
+          affiliation,
+          allAffiliations: affiliation ? [affiliation] : []
         })
         return
       }
@@ -1794,33 +1919,73 @@ export function createTokenDiagnosticsEngine(deps: {
       if (window) {
         existing.timeWindows.push(window)
       }
+      if (affiliation) {
+        if (!existing.affiliation || (!existing.affiliation.nodeId && affiliation.nodeId)) {
+          existing.affiliation = affiliation
+        }
+        const dup = existing.allAffiliations.some(
+          (a) => a.nodeId === affiliation.nodeId && a.round === affiliation.round && a.scopeHint === affiliation.scopeHint
+        )
+        if (!dup) {
+          existing.allAffiliations.push(affiliation)
+        }
+      }
     }
 
     const itemUidsToQuery = new Set<string>()
-    const dispatchRefsToQuery: Array<{ dispatchId: string; ownerLabel: string }> = []
+    type DispatchQueryEntry = {
+      dispatchId: string
+      ownerLabel: string
+      affiliation?: CandidateNodeAffiliation
+    }
+    const dispatchRefsToQuery: DispatchQueryEntry[] = []
 
-    const addDispatchRef = (rawRef: string | null | undefined, ownerLabel: string): void => {
+    const addDispatchRef = (
+      rawRef: string | null | undefined,
+      ownerLabel: string,
+      affiliation?: CandidateNodeAffiliation
+    ): void => {
       if (typeof rawRef !== 'string' || !rawRef.trim()) {
         return
       }
       const clean = rawRef.trim().replace(/^dispatch:/i, '')
       if (clean) {
-        dispatchRefsToQuery.push({ dispatchId: clean, ownerLabel })
+        dispatchRefsToQuery.push({ dispatchId: clean, ownerLabel, affiliation })
       }
     }
 
-    const collectPods = (pods: readonly WorkerPod[] | undefined, ownerLabel: string): void => {
+    const collectPods = (
+      pods: readonly WorkerPod[] | undefined,
+      ownerLabel: string,
+      parentNode?: { nodeId: string; botId: string | null; displayName: string; round: number; hopOrder: number }
+    ): void => {
       for (let i = 0; i < (pods ?? []).length; i++) {
         const pod = pods![i]
-        const podLabel = `${ownerLabel}/${pod.agentName || `worker-${i + 1}`}`
-        addDispatchRef(pod.dispatchRef, podLabel)
+        const workerName = pod.agentName || `worker-${i + 1}`
+        const podLabel = `${ownerLabel}/${workerName}`
+        const affiliation: CandidateNodeAffiliation = parentNode
+          ? {
+              nodeId: parentNode.nodeId,
+              botId: parentNode.botId,
+              botDisplayName: parentNode.displayName,
+              round: parentNode.round,
+              hopOrder: parentNode.hopOrder,
+              scopeHint: `Worker: ${workerName}`
+            }
+          : {
+              nodeId: null,
+              botId: null,
+              botDisplayName: podLabel,
+              round: 1,
+              hopOrder: 9999 + i,
+              scopeHint: `Worker: ${workerName}`
+            }
+        addDispatchRef(pod.dispatchRef, podLabel, affiliation)
         if (pod.worktreeId) {
           worktreeSelectorSet.add(pod.worktreeId)
         }
       }
     }
-
-    collectPods(target.workerPods, 'worker')
 
     const chain = target.relayChain ?? []
     type DbChatSiblingItem = {
@@ -2062,7 +2227,13 @@ export function createTokenDiagnosticsEngine(deps: {
       if (node.roleKind !== 'bot') {
         continue
       }
-      collectPods(node.workerPods, node.displayName)
+      collectPods(node.workerPods, node.displayName, {
+        nodeId: node.nodeId,
+        botId: node.botId ?? null,
+        displayName: node.displayName,
+        round: node.round || 1,
+        hopOrder: i
+      })
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) {
@@ -2254,8 +2425,17 @@ export function createTokenDiagnosticsEngine(deps: {
           }
         }
       }
-      addCandidate(chatId, node.displayName, isHome, window)
+      addCandidate(chatId, node.displayName, isHome, window, {
+        nodeId: node.nodeId,
+        botId: node.botId ?? null,
+        botDisplayName: node.displayName,
+        round: node.round || 1,
+        hopOrder: i,
+        scopeHint: `R${node.round || 1}`
+      })
     }
+
+    collectPods(target.workerPods, 'worker')
 
     if (orchDbExists && dispatchRefsToQuery.length > 0) {
       withReadOnlySqlite(orchDbPath, (db) => {
@@ -2273,9 +2453,9 @@ export function createTokenDiagnosticsEngine(deps: {
           : null
 
         const visitedDispatches = new Set<string>()
-        const queue: Array<{ dispatchId: string; ownerLabel: string }> = [...dispatchRefsToQuery]
+        const queue: DispatchQueryEntry[] = [...dispatchRefsToQuery]
         while (queue.length > 0) {
-          const { dispatchId, ownerLabel } = queue.shift()!
+          const { dispatchId, ownerLabel, affiliation } = queue.shift()!
           if (visitedDispatches.has(dispatchId)) {
             continue
           }
@@ -2307,17 +2487,17 @@ export function createTokenDiagnosticsEngine(deps: {
             }
             if (sessId) {
               const isHome = Boolean(target.homeChatIds?.has(sessId))
-              addCandidate(sessId, ownerLabel, isHome, isHome ? win : null)
+              addCandidate(sessId, ownerLabel, isHome, isHome ? win : null, affiliation)
             }
             if (typeof row.follow_up_of_dispatch_id === 'string' && row.follow_up_of_dispatch_id.trim()) {
-              queue.push({ dispatchId: row.follow_up_of_dispatch_id.trim(), ownerLabel })
+              queue.push({ dispatchId: row.follow_up_of_dispatch_id.trim(), ownerLabel, affiliation })
             }
           }
           if (followUpsStmt) {
             const children = followUpsStmt.all(dispatchId)
             for (const ch of children) {
               if (typeof ch.id === 'string' && ch.id.trim()) {
-                queue.push({ dispatchId: ch.id.trim(), ownerLabel })
+                queue.push({ dispatchId: ch.id.trim(), ownerLabel, affiliation })
               }
             }
           }
@@ -2329,7 +2509,9 @@ export function createTokenDiagnosticsEngine(deps: {
       sessionId: c.sessionId,
       nodeLabel: c.nodeLabel,
       isHomeChat: !c.hasNonHomeRef,
-      timeWindows: c.timeWindows
+      timeWindows: c.timeWindows,
+      affiliation: c.affiliation,
+      allAffiliations: c.allAffiliations
     }))
 
     return {
@@ -3332,7 +3514,8 @@ export function createTokenDiagnosticsEngine(deps: {
             )
             summaryItems.push({
               summary: evaluation.summary,
-              nodeLabel: candidate.nodeLabel
+              nodeLabel: candidate.nodeLabel,
+              affiliation: candidate.affiliation
             })
             if (cacheUpdatedEntry) {
               const prev = nextPersistedCache[cacheUpdatedEntry.cacheKey]
@@ -3389,7 +3572,8 @@ export function createTokenDiagnosticsEngine(deps: {
         target.pipelineKey,
         evaluations.map((e) => ({
           summary: e.summary,
-          nodeLabel: e.candidate.nodeLabel
+          nodeLabel: e.candidate.nodeLabel,
+          affiliation: e.candidate.affiliation
         }))
       )
 
@@ -3409,12 +3593,49 @@ export function createTokenDiagnosticsEngine(deps: {
         llmCalls: number
         totalInputTokens: number
         totalOutputTokens: number
+        cacheReadSum: number
+        hasExactBill: boolean
         thinkingSum: number
         hasNullThinking: boolean
         quality: TokenBillQuality
         sourceHint: string | null
+        botKey: string
+        botDisplayName: string
+        nodeIds: Set<string>
+        rounds: Set<number>
       }
       const nodeModelsMap = new Map<string, NodeModelAccum>()
+
+      type BotModelAccum = {
+        model: string
+        provider: string
+        tier: ModelTier
+        scopeLabels: Set<string>
+        llmCalls: number
+        totalInputTokens: number
+        totalOutputTokens: number
+        cacheReadSum: number
+        hasExactBill: boolean
+        thinkingSum: number
+        hasNullThinking: boolean
+        quality: TokenBillQuality
+      }
+      type BotSummaryAccum = {
+        botKey: string
+        botId: string | null
+        displayName: string
+        firstHopOrder: number
+        rounds: Set<number>
+        nodeIds: Set<string>
+        llmCalls: number
+        totalInputTokens: number
+        totalOutputTokens: number
+        cacheReadSum: number
+        hasExactBill: boolean
+        quality: TokenBillQuality
+        modelsMap: Map<string, BotModelAccum>
+      }
+      const botSummariesMap = new Map<string, BotSummaryAccum>()
       const validEvaluations: SessionEvaluation[] = []
       let cacheHitCount = 0
 
@@ -3469,9 +3690,30 @@ export function createTokenDiagnosticsEngine(deps: {
           ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel)
         )
 
+        const aff = ev.candidate.affiliation
+        const allAffs =
+          ev.candidate.allAffiliations && ev.candidate.allAffiliations.length > 0
+            ? ev.candidate.allAffiliations
+            : aff
+              ? [aff]
+              : []
+        const baseBotName =
+          aff?.botDisplayName || ev.candidate.nodeLabel.split('/')[0] || ev.candidate.nodeLabel
+        const botId = aff?.botId ?? null
+        const botKey = botId ? `bot:${botId}` : `name:${baseBotName}`
+        const roundNum = aff?.round ?? 1
+        const hopOrder = aff?.hopOrder ?? 9999
+        const allRounds = allAffs.length > 0 ? allAffs.map((a) => a.round || 1) : [roundNum]
+        const allNodeIds = allAffs.map((a) => a.nodeId).filter((id): id is string => Boolean(id))
+        const allScopeHints = allAffs
+          .map((a) => a.scopeHint)
+          .filter((sh): sh is string => Boolean(sh))
+
         const modelGroupKey = `${ev.candidate.nodeLabel}\0${ev.summary.provider}\0${ev.summary.model}`
         const existingModel = nodeModelsMap.get(modelGroupKey)
         if (!existingModel) {
+          const nodeIds = new Set<string>(allNodeIds)
+          const rounds = new Set<number>(allRounds)
           nodeModelsMap.set(modelGroupKey, {
             nodeLabel: ev.candidate.nodeLabel,
             provider: ev.summary.provider,
@@ -3480,11 +3722,17 @@ export function createTokenDiagnosticsEngine(deps: {
             llmCalls: ev.summary.llmCalls,
             totalInputTokens: ev.summary.totalInputTokens,
             totalOutputTokens: ev.summary.totalOutputTokens,
+            cacheReadSum: ev.summary.totalCacheReadTokens,
+            hasExactBill: ev.summary.quality === 'exact',
             thinkingSum: ev.summary.thinkingTokens ?? 0,
             hasNullThinking:
               ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated',
             quality: ev.summary.quality,
-            sourceHint: ev.summary.sourceHint
+            sourceHint: ev.summary.sourceHint,
+            botKey,
+            botDisplayName: baseBotName,
+            nodeIds,
+            rounds
           })
         } else {
           if (MODEL_TIER_RANK[ev.summary.tier] > MODEL_TIER_RANK[existingModel.tier]) {
@@ -3493,6 +3741,10 @@ export function createTokenDiagnosticsEngine(deps: {
           existingModel.llmCalls += ev.summary.llmCalls
           existingModel.totalInputTokens += ev.summary.totalInputTokens
           existingModel.totalOutputTokens += ev.summary.totalOutputTokens
+          existingModel.cacheReadSum += ev.summary.totalCacheReadTokens
+          if (ev.summary.quality === 'exact') {
+            existingModel.hasExactBill = true
+          }
           if (ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated') {
             existingModel.hasNullThinking = true
           } else {
@@ -3504,6 +3756,95 @@ export function createTokenDiagnosticsEngine(deps: {
           if (!existingModel.sourceHint && ev.summary.sourceHint) {
             existingModel.sourceHint = ev.summary.sourceHint
           }
+          for (const nid of allNodeIds) {
+            existingModel.nodeIds.add(nid)
+          }
+          for (const r of allRounds) {
+            existingModel.rounds.add(r)
+          }
+        }
+
+        let botAccum = botSummariesMap.get(botKey)
+        if (!botAccum) {
+          botAccum = {
+            botKey,
+            botId,
+            displayName: baseBotName,
+            firstHopOrder: hopOrder,
+            rounds: new Set<number>(allRounds),
+            nodeIds: new Set<string>(allNodeIds),
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            cacheReadSum: 0,
+            hasExactBill: false,
+            quality: 'exact',
+            modelsMap: new Map<string, BotModelAccum>()
+          }
+          botSummariesMap.set(botKey, botAccum)
+        } else {
+          if (hopOrder < botAccum.firstHopOrder) {
+            botAccum.firstHopOrder = hopOrder
+          }
+          for (const r of allRounds) {
+            botAccum.rounds.add(r)
+          }
+          for (const nid of allNodeIds) {
+            botAccum.nodeIds.add(nid)
+          }
+        }
+        botAccum.llmCalls += ev.summary.llmCalls
+        botAccum.totalInputTokens += ev.summary.totalInputTokens
+        botAccum.totalOutputTokens += ev.summary.totalOutputTokens
+        botAccum.cacheReadSum += ev.summary.totalCacheReadTokens
+        if (ev.summary.quality === 'exact') {
+          botAccum.hasExactBill = true
+        }
+        if (ev.summary.quality === 'estimated') {
+          botAccum.quality = 'estimated'
+        }
+
+        const botModelKey = `${ev.summary.provider}\0${ev.summary.model}`
+        const existingBotModel = botAccum.modelsMap.get(botModelKey)
+        if (!existingBotModel) {
+          const scopeLabels = new Set<string>(allScopeHints)
+          botAccum.modelsMap.set(botModelKey, {
+            model: ev.summary.model,
+            provider: ev.summary.provider,
+            tier: ev.summary.tier,
+            scopeLabels,
+            llmCalls: ev.summary.llmCalls,
+            totalInputTokens: ev.summary.totalInputTokens,
+            totalOutputTokens: ev.summary.totalOutputTokens,
+            cacheReadSum: ev.summary.totalCacheReadTokens,
+            hasExactBill: ev.summary.quality === 'exact',
+            thinkingSum: ev.summary.thinkingTokens ?? 0,
+            hasNullThinking:
+              ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated',
+            quality: ev.summary.quality
+          })
+        } else {
+          if (MODEL_TIER_RANK[ev.summary.tier] > MODEL_TIER_RANK[existingBotModel.tier]) {
+            existingBotModel.tier = ev.summary.tier
+          }
+          for (const sh of allScopeHints) {
+            existingBotModel.scopeLabels.add(sh)
+          }
+          existingBotModel.llmCalls += ev.summary.llmCalls
+          existingBotModel.totalInputTokens += ev.summary.totalInputTokens
+          existingBotModel.totalOutputTokens += ev.summary.totalOutputTokens
+          existingBotModel.cacheReadSum += ev.summary.totalCacheReadTokens
+          if (ev.summary.quality === 'exact') {
+            existingBotModel.hasExactBill = true
+          }
+          if (ev.summary.thinkingTokens === null || ev.summary.quality === 'estimated') {
+            existingBotModel.hasNullThinking = true
+          } else {
+            existingBotModel.thinkingSum += ev.summary.thinkingTokens
+          }
+          if (ev.summary.quality === 'estimated') {
+            existingBotModel.quality = 'estimated'
+          }
         }
       }
 
@@ -3513,6 +3854,10 @@ export function createTokenDiagnosticsEngine(deps: {
           thinkingTokens !== null && acc.totalOutputTokens > 0
             ? Math.round((thinkingTokens / acc.totalOutputTokens) * 100)
             : null
+        const cacheReadTokens =
+          !acc.hasExactBill && acc.quality === 'estimated' && acc.cacheReadSum === 0
+            ? null
+            : acc.cacheReadSum
         return {
           nodeLabel: acc.nodeLabel,
           provider: acc.provider,
@@ -3521,6 +3866,9 @@ export function createTokenDiagnosticsEngine(deps: {
           llmCalls: acc.llmCalls,
           totalInputTokens: acc.totalInputTokens,
           totalOutputTokens: acc.totalOutputTokens,
+          cacheReadTokens,
+          cacheHitRate: computeCacheHitPct(cacheReadTokens, acc.totalInputTokens),
+          totalTokens: acc.totalInputTokens + acc.totalOutputTokens,
           thinkingTokens,
           thinkingRatioPct,
           quality: acc.quality,
@@ -3530,9 +3878,73 @@ export function createTokenDiagnosticsEngine(deps: {
             acc.llmCalls,
             acc.totalOutputTokens,
             thinkingRatioPct
-          )
+          ),
+          botKey: acc.botKey,
+          botDisplayName: acc.botDisplayName,
+          nodeIds: Array.from(acc.nodeIds),
+          rounds: Array.from(acc.rounds).sort((a, b) => a - b)
         }
       })
+
+      const botSummaries: TokenBotSummary[] = Array.from(botSummariesMap.values())
+        .sort(
+          (a, b) =>
+            a.firstHopOrder - b.firstHopOrder || a.displayName.localeCompare(b.displayName)
+        )
+        .map((botAcc) => {
+          const cacheReadTokens =
+            !botAcc.hasExactBill && botAcc.quality === 'estimated' && botAcc.cacheReadSum === 0
+              ? null
+              : botAcc.cacheReadSum
+          const models: TokenBotModelBreakdown[] = Array.from(botAcc.modelsMap.values())
+            .map((mAcc) => {
+              const thinkingTokens = mAcc.hasNullThinking ? null : mAcc.thinkingSum
+              const thinkingRatioPct =
+                thinkingTokens !== null && mAcc.totalOutputTokens > 0
+                  ? Math.round((thinkingTokens / mAcc.totalOutputTokens) * 100)
+                  : null
+              const mCacheRead =
+                !mAcc.hasExactBill && mAcc.quality === 'estimated' && mAcc.cacheReadSum === 0
+                  ? null
+                  : mAcc.cacheReadSum
+              return {
+                model: mAcc.model,
+                provider: mAcc.provider,
+                tier: mAcc.tier,
+                scopeLabels: Array.from(mAcc.scopeLabels),
+                llmCalls: mAcc.llmCalls,
+                totalInputTokens: mAcc.totalInputTokens,
+                totalOutputTokens: mAcc.totalOutputTokens,
+                cacheReadTokens: mCacheRead,
+                cacheHitRate: computeCacheHitPct(mCacheRead, mAcc.totalInputTokens),
+                totalTokens: mAcc.totalInputTokens + mAcc.totalOutputTokens,
+                thinkingTokens,
+                thinkingRatioPct,
+                quality: mAcc.quality
+              }
+            })
+            .sort(
+              (a, b) =>
+                b.totalTokens - a.totalTokens ||
+                b.llmCalls - a.llmCalls ||
+                a.model.localeCompare(b.model)
+            )
+          return {
+            botKey: botAcc.botKey,
+            botId: botAcc.botId,
+            displayName: botAcc.displayName,
+            rounds: Array.from(botAcc.rounds).sort((a, b) => a - b),
+            nodeIds: Array.from(botAcc.nodeIds),
+            llmCalls: botAcc.llmCalls,
+            totalInputTokens: botAcc.totalInputTokens,
+            totalOutputTokens: botAcc.totalOutputTokens,
+            cacheReadTokens,
+            cacheHitRate: computeCacheHitPct(cacheReadTokens, botAcc.totalInputTokens),
+            totalTokens: botAcc.totalInputTokens + botAcc.totalOutputTokens,
+            quality: botAcc.quality,
+            models
+          }
+        })
 
       const degradedNodes = Array.from(degradedNodesSet)
       const spikes = await queryJournalToolCallSpikes(validEvaluations)
@@ -3586,7 +3998,9 @@ export function createTokenDiagnosticsEngine(deps: {
         nodeCallsBreakdown,
         cacheBreakpoints,
         spikes,
-        nodeModels
+        nodeModels,
+        botSummaries,
+        relayNodeSummaries: badge.nodeSummaries ?? []
       }
 
       return {
@@ -3751,17 +4165,22 @@ export function buildOptimizationPrompt(
       ? detail.nodeModels
           .map(
             (m) =>
-              `  - ${m.nodeLabel}: ${m.model} [${tierLabel(m.tier)}] | 输出 ${formatCompactTokens(m.totalOutputTokens)} (Thinking ${m.thinkingRatioPct !== null ? `${m.thinkingRatioPct}%` : 'N/A'})`
+              `  - ${m.nodeLabel}: ${m.model} [${tierLabel(m.tier)}] | 输入 ${formatCompactTokens(m.totalInputTokens)} · 输出 ${formatCompactTokens(m.totalOutputTokens)} (Thinking ${m.thinkingRatioPct !== null ? `${m.thinkingRatioPct}%` : 'N/A'})`
           )
           .join('\n')
       : '  - 暂无节点模型明细'
 
   const idLabel = detail.taskKey ? `${detail.taskKey} (${detail.title})` : detail.title
+  const chainGrandTotal = (b.totalInputTokens ?? 0) + (b.totalOutputTokens ?? 0)
+  const chainCacheReadSegment =
+    typeof b.totalCacheReadTokens === 'number'
+      ? ` | 缓存命中: ${prefix}${formatCompactTokens(b.totalCacheReadTokens)} tokens`
+      : ''
   const lines = [
     '# 任务链 Token 健康度冷启动复盘与工作流优化请求',
     `- 任务标识: ${idLabel}`,
     `- 数据源覆盖: ${detail.sources.length > 0 ? detail.sources.join(' / ') : '暂无'}（已按 session_id 去重 + Home Chat 时间窗切片）`,
-    `- 整链总输入: ${prefix}${formatCompactTokens(b.totalInputTokens)} tokens | 总输出: ${prefix}${formatCompactTokens(b.totalOutputTokens)} tokens`,
+    `- 整链总计: ${prefix}${formatCompactTokens(chainGrandTotal)} tokens | 总输入: ${prefix}${formatCompactTokens(b.totalInputTokens)} tokens${chainCacheReadSegment} | 总输出: ${prefix}${formatCompactTokens(b.totalOutputTokens)} tokens`,
     '',
     '## 5 项核心诊断指标实测 vs 健康基线',
     `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}（理想阈值: 0 次）`,

@@ -261,11 +261,22 @@ function bootstrapPanel() {
 
     if (action === 'focus-worker') {
       ev.preventDefault()
+      if (actionEl.hasAttribute('disabled') || actionEl.getAttribute('aria-disabled') === 'true') {
+        return
+      }
+      const podId = actionEl.dataset.podId || null
+      const agentName = actionEl.dataset.agentName || null
       const terminalHandle = actionEl.dataset.terminalHandle || null
       const worktreeId = actionEl.dataset.worktreeId || null
       const workspaceKind =
         actionEl.dataset.workspaceKind === 'folder-workspace' ? 'folder-workspace' : 'worktree'
-      void ctrl.focusWorker({ terminalHandle, worktreeId, workspaceKind })
+      void ctrl.focusWorker({ podId, agentName, terminalHandle, worktreeId, workspaceKind })
+      return
+    }
+
+    if (action === 'dismiss-toast') {
+      ev.preventDefault()
+      ctrl.dismissToast()
       return
     }
 

@@ -12,6 +12,7 @@ import type {
   CompletedPipelineItem,
   InboxItem,
   InboxSnapshot,
+  PipelineTokenDiagnosisDetail,
   RelayNode,
   SubmitReplyInput
 } from './protocol.ts'
@@ -4075,5 +4076,585 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       }
       ctrl.dispose()
     }
+  })
+
+  test('REQ-34 AC-01, AC-02, AC-03, AC-04 & AC-05: disables non-focusable pods with reason tooltip, shows focus loading & viewport toast feedback, renders chain total + cacheRead + per-bot multi-model/rework table + totalInputTokens, and syncs Node Inspector token summary with tooltips', async () => {
+    const NOW = 1_700_001_000_000
+    let resolveFocus!: (res: { ok: true; method: 'terminal' | 'worktree' }) => void
+    let rejectFocus!: (err: Error) => void
+    let focusMode: 'deferred_ok' | 'deferred_err' = 'deferred_ok'
+    const focusCalls: unknown[] = []
+
+    const activePipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-34',
+      taskKey: 'PROJ-34',
+      title: '[PROJ-34] 聚焦反馈与分节点 Token 明细升级',
+      status: 'worker_running',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-dev-r2',
+      itemNumber: 34,
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 10_000,
+      workerPods: [],
+      relayChain: [
+        {
+          nodeId: 'bot-pm:1',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: 'pm-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-pm-1',
+          chatAvailable: true,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '已拆解验收标准',
+          outputMarkdown: '完成 AC-01..06 规格定义',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-dev-r1',
+          chatAvailable: true,
+          handedOffAt: NOW - 80_000,
+          handoffSummary: '首轮提交',
+          outputMarkdown: '完成首轮开发',
+          links: []
+        },
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-qa-1',
+          chatAvailable: true,
+          handedOffAt: NOW - 40_000,
+          handoffSummary: '打回补充分节点摘要',
+          outputMarkdown: '请补齐单节点 Token 摘要',
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:2',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 2,
+          chatId: 'chat-dev-r2',
+          chatAvailable: true,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: null,
+          outputMarkdown: '正在返修 R2',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-folder-unfocusable',
+              status: 'running',
+              agentName: 'folder-agent',
+              branch: null,
+              taskSummary: '文件夹工作区无终端句柄任务',
+              startedAt: NOW - 14_000,
+              terminalHandle: null,
+              worktreeId: 'id:folder-ws-1',
+              workspaceKind: 'folder-workspace',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-orphan-unfocusable',
+              status: 'running',
+              agentName: 'orphan-agent',
+              branch: 'feat/orphan',
+              taskSummary: '既无终端也无 Worktree 标识',
+              startedAt: NOW - 13_000,
+              terminalHandle: null,
+              worktreeId: null,
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-term-focusable',
+              status: 'running',
+              agentName: 'codex-worker',
+              branch: 'feat/proj-34',
+              taskSummary: '可聚焦终端子任务',
+              startedAt: NOW - 12_000,
+              terminalHandle: 'term_proj_34',
+              worktreeId: 'id:repo::/wt/proj-34',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-wt-focusable',
+              status: 'completed',
+              agentName: 'review-worker',
+              branch: 'feat/proj-34',
+              taskSummary: '可回退激活 Worktree 的已完成子任务',
+              startedAt: NOW - 25_000,
+              settledAt: NOW - 11_000,
+              terminalHandle: null,
+              worktreeId: 'id:repo::/wt/proj-34',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-34',
+        tone: 'healthy',
+        llmCalls: 10,
+        totalInputTokens: 150_000,
+        totalOutputTokens: 8_000,
+        totalCacheReadTokens: 114_000,
+        peakContextTokens: 42_000,
+        over200kCalls: 0,
+        cacheHitRate: 82.5,
+        overallCacheHitRate: 76,
+        warmLlmCalls: 6,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        nodeSummaries: [
+          {
+            nodeId: 'bot-pm:1',
+            botId: 'bot-pm',
+            displayName: 'pm-bot',
+            round: 1,
+            llmCalls: 2,
+            totalInputTokens: 20_000,
+            totalOutputTokens: 1_000,
+            cacheReadTokens: 15_000,
+            cacheHitRate: 75,
+            totalTokens: 21_000,
+            peakContextTokens: 15_000,
+            over200kCalls: 0,
+            quality: 'exact',
+            models: ['claude-sonnet-4-6']
+          },
+          {
+            nodeId: 'bot-dev:1',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            round: 1,
+            llmCalls: 4,
+            totalInputTokens: 60_000,
+            totalOutputTokens: 3_500,
+            cacheReadTokens: 45_000,
+            cacheHitRate: 75,
+            totalTokens: 63_500,
+            peakContextTokens: 42_000,
+            over200kCalls: 0,
+            quality: 'exact',
+            models: ['claude-opus-4-6', 'claude-haiku-4-5']
+          },
+          {
+            nodeId: 'bot-qa:1',
+            botId: 'bot-qa',
+            displayName: 'qa-bot',
+            round: 1,
+            llmCalls: 2,
+            totalInputTokens: 30_000,
+            totalOutputTokens: 1_500,
+            cacheReadTokens: 24_000,
+            cacheHitRate: 80,
+            totalTokens: 31_500,
+            peakContextTokens: 24_000,
+            over200kCalls: 0,
+            quality: 'exact',
+            models: ['claude-sonnet-4-6']
+          },
+          {
+            nodeId: 'bot-dev:2',
+            botId: 'bot-dev',
+            displayName: 'dev-bot',
+            round: 2,
+            llmCalls: 2,
+            totalInputTokens: 40_000,
+            totalOutputTokens: 2_000,
+            cacheReadTokens: 30_000,
+            cacheHitRate: 75,
+            totalTokens: 42_000,
+            peakContextTokens: 30_000,
+            over200kCalls: 0,
+            quality: 'exact',
+            models: ['claude-sonnet-4-6']
+          }
+        ]
+      }
+    }
+
+    const diagDetail: PipelineTokenDiagnosisDetail = {
+      pipelineKey: 'task:PROJ-34',
+      taskKey: 'PROJ-34',
+      title: activePipe.title,
+      badge: activePipe.tokenBadge!,
+      sources: ['Claude Code'],
+      cacheHitCount: 4,
+      totalSessionsCount: 5,
+      degradedNodes: [],
+      nodeCallsBreakdown: [
+        { nodeLabel: 'dev-bot', llmCalls: 6, peakSessionCalls: 2, baselineLimit: 25, tone: 'healthy' },
+        { nodeLabel: 'qa-bot', llmCalls: 2, peakSessionCalls: 2, baselineLimit: 25, tone: 'healthy' },
+        { nodeLabel: 'pm-bot', llmCalls: 2, peakSessionCalls: 2, baselineLimit: 25, tone: 'healthy' }
+      ],
+      cacheBreakpoints: [],
+      spikes: [],
+      nodeModels: [
+        {
+          nodeLabel: 'dev-bot',
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          tier: 'heavy',
+          llmCalls: 2,
+          totalInputTokens: 50_000,
+          totalOutputTokens: 3_000,
+          cacheReadTokens: 40_000,
+          cacheHitRate: 80,
+          totalTokens: 53_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'dev-bot/codex-worker',
+          provider: 'claude',
+          model: 'claude-haiku-4-5',
+          tier: 'light',
+          llmCalls: 2,
+          totalInputTokens: 10_000,
+          totalOutputTokens: 500,
+          cacheReadTokens: 5_000,
+          cacheHitRate: 50,
+          totalTokens: 10_500,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'dev-bot',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          tier: 'standard',
+          llmCalls: 2,
+          totalInputTokens: 40_000,
+          totalOutputTokens: 2_000,
+          cacheReadTokens: 30_000,
+          cacheHitRate: 75,
+          totalTokens: 42_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'qa-bot',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          tier: 'standard',
+          llmCalls: 2,
+          totalInputTokens: 30_000,
+          totalOutputTokens: 1_500,
+          cacheReadTokens: 24_000,
+          cacheHitRate: 80,
+          totalTokens: 31_500,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'pm-bot',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          tier: 'standard',
+          llmCalls: 2,
+          totalInputTokens: 20_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 15_000,
+          cacheHitRate: 75,
+          totalTokens: 21_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        }
+      ],
+      botSummaries: [
+        {
+          botKey: 'bot:bot-dev',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          rounds: [1, 2],
+          nodeIds: ['bot-dev:1', 'bot-dev:2'],
+          llmCalls: 6,
+          totalInputTokens: 100_000,
+          totalOutputTokens: 5_500,
+          cacheReadTokens: 75_000,
+          cacheHitRate: 75,
+          totalTokens: 105_500,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-opus-4-6',
+              provider: 'claude',
+              tier: 'heavy',
+              scopeLabels: ['R1'],
+              llmCalls: 2,
+              totalInputTokens: 50_000,
+              totalOutputTokens: 3_000,
+              cacheReadTokens: 40_000,
+              cacheHitRate: 80,
+              totalTokens: 53_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            },
+            {
+              model: 'claude-sonnet-4-6',
+              provider: 'claude',
+              tier: 'standard',
+              scopeLabels: ['R2'],
+              llmCalls: 2,
+              totalInputTokens: 40_000,
+              totalOutputTokens: 2_000,
+              cacheReadTokens: 30_000,
+              cacheHitRate: 75,
+              totalTokens: 42_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            },
+            {
+              model: 'claude-haiku-4-5',
+              provider: 'claude',
+              tier: 'light',
+              scopeLabels: ['Worker: codex-worker'],
+              llmCalls: 2,
+              totalInputTokens: 10_000,
+              totalOutputTokens: 500,
+              cacheReadTokens: 5_000,
+              cacheHitRate: 50,
+              totalTokens: 10_500,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'bot:bot-qa',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          rounds: [1],
+          nodeIds: ['bot-qa:1'],
+          llmCalls: 2,
+          totalInputTokens: 30_000,
+          totalOutputTokens: 1_500,
+          cacheReadTokens: 24_000,
+          cacheHitRate: 80,
+          totalTokens: 31_500,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-sonnet-4-6',
+              provider: 'claude',
+              tier: 'standard',
+              llmCalls: 2,
+              totalInputTokens: 30_000,
+              totalOutputTokens: 1_500,
+              cacheReadTokens: 24_000,
+              cacheHitRate: 80,
+              totalTokens: 31_500,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'bot:bot-pm',
+          botId: 'bot-pm',
+          displayName: 'pm-bot',
+          rounds: [1],
+          nodeIds: ['bot-pm:1'],
+          llmCalls: 2,
+          totalInputTokens: 20_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 15_000,
+          cacheHitRate: 75,
+          totalTokens: 21_000,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-sonnet-4-6',
+              provider: 'claude',
+              tier: 'standard',
+              llmCalls: 2,
+              totalInputTokens: 20_000,
+              totalOutputTokens: 1_000,
+              cacheReadTokens: 15_000,
+              cacheHitRate: 75,
+              totalTokens: 21_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        }
+      ],
+      relayNodeSummaries: activePipe.tokenBadge!.nodeSummaries,
+      optimizationPrompt: '# PROJ-34 Optimization'
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            activePipelines: [activePipe]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.focusWorker': (input) => {
+          focusCalls.push(input)
+          return new Promise((resolve, reject) => {
+            if (focusMode === 'deferred_ok') {
+              resolveFocus = resolve
+            } else {
+              rejectFocus = reject
+            }
+          })
+        },
+        'inbox.getTokenDiagnosis': () => diagDetail,
+        'inbox.getAgentsMdContext': () => ({
+          repos: [],
+          defaultRepoId: null,
+          diagnosticRules: []
+        })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // AC-01: Default selected active front-line node is bot-dev:2 (working) with 4 workerPods:
+    // - pod-folder-unfocusable (folder-workspace, no terminalHandle) -> disabled button + folder-workspace reason tooltip
+    // - pod-orphan-unfocusable (worktree, null terminalHandle & null worktreeId) -> disabled button + missing target tooltip
+    // - pod-term-focusable & pod-wt-focusable -> enabled focus buttons
+    assert.match(
+      html,
+      /data-pod-id="pod-folder-unfocusable"[^>]*title="[^"]*文件夹工作区[^"]*"[^>]*disabled/s,
+      'folder-workspace pod without terminalHandle must render disabled focus button with folder-workspace reason title'
+    )
+    assert.match(
+      html,
+      /data-pod-id="pod-orphan-unfocusable"[^>]*title="[^"]*暂无[^"]*"[^>]*disabled/s,
+      'worktree pod without terminalHandle or worktreeId must render disabled focus button with clear reason title'
+    )
+    assert.equal(
+      /data-pod-id="pod-term-focusable"[^>]*disabled/.test(html),
+      false,
+      'pod with terminalHandle must remain enabled'
+    )
+    assert.equal(
+      /data-pod-id="pod-wt-focusable"[^>]*disabled/.test(html),
+      false,
+      'settled pod with activatable worktreeId must remain enabled'
+    )
+
+    // AC-05: Node Inspector synchronously displays selected node (bot-dev:2, R2) Token summary + explanatory tooltips BEFORE opening drawer!
+    assert.ok(html.includes('inspector-token-summary'), 'Node Inspector must synchronously render per-node token summary')
+    assert.ok(html.includes('42.0k'), 'bot-dev:2 R2 total tokens (40k + 2k = 42.0k) rendered in Node Inspector')
+    assert.ok(html.includes('30.0k'), 'bot-dev:2 R2 cacheRead tokens (30.0k) rendered in Node Inspector')
+    assert.match(html, /inspector-token-summary[\s\S]*?title="[^"]*缓存命中[^"]*"/, 'Node Inspector token metrics must provide explanatory tooltips')
+
+    // Switching to bot-dev:1 (R1) updates Node Inspector token summary to R1 + attached child worker (63.5k total, 45.0k cacheRead)
+    ctrl.selectNode('active:task:PROJ-34', 'bot-dev:1')
+    assert.ok(html.includes('63.5k'), 'bot-dev:1 R1 total tokens (63.5k) rendered when switching node')
+    assert.ok(html.includes('45.0k'), 'bot-dev:1 R1 cacheRead tokens (45.0k) rendered when switching node')
+
+    // Switch back to bot-dev:2 to test AC-02 focus loading & viewport floating toast
+    ctrl.selectNode('active:task:PROJ-34', 'bot-dev:2')
+
+    // AC-02 (success): Click focus on pod-term-focusable -> enters immediate loading state, then shows viewport floating toast
+    focusMode = 'deferred_ok'
+    const focusPromise1 = ctrl.focusWorker({
+      podId: 'pod-term-focusable',
+      agentName: 'codex-worker',
+      terminalHandle: 'term_proj_34',
+      worktreeId: 'id:repo::/wt/proj-34',
+      workspaceKind: 'worktree'
+    })
+    assert.ok(html.includes('聚焦中'), 'focus button must enter immediate loading state while RPC is in-flight')
+    assert.match(html, /data-pod-id="pod-term-focusable"[^>]*disabled/s, 'in-flight focus button must be disabled')
+
+    resolveFocus({ ok: true, method: 'terminal' })
+    await focusPromise1
+    await flushMicrotasks()
+
+    assert.equal(html.includes('聚焦中'), false, 'loading state cleared after focus resolves')
+    assert.ok(html.includes('focus-toast'), 'viewport-fixed floating toast must render on focus success')
+    assert.ok(html.includes('codex-worker'), 'floating toast identifies the focused worker')
+
+    // AC-02 (failure): Click focus when backend fails -> immediate loading state, then viewport floating toast shows concrete error reason
+    focusMode = 'deferred_err'
+    const focusPromise2 = ctrl.focusWorker({
+      podId: 'pod-wt-focusable',
+      agentName: 'review-worker',
+      terminalHandle: null,
+      worktreeId: 'id:repo::/wt/proj-34',
+      workspaceKind: 'worktree'
+    })
+    assert.ok(html.includes('聚焦中'))
+    rejectFocus(hostError('unavailable', '目标 Worktree 已被清理，无法激活'))
+    await focusPromise2
+    await flushMicrotasks()
+
+    assert.ok(html.includes('focus-toast'), 'floating toast must render on focus failure')
+    assert.ok(html.includes('目标 Worktree 已被清理，无法激活'), 'floating toast must display concrete failure reason')
+    ctrl.dismissToast()
+    assert.equal(html.includes('class="focus-toast'), false, 'dismissToast closes viewport floating toast')
+
+    // AC-03 & AC-04: Open Token diagnosis drawer and verify chain grand total, chain cacheRead absolute tokens, per-bot table with rework/multi-model breakdown, and totalInputTokens in model cards
+    await ctrl.toggleTokenDrawer('active:task:PROJ-34', 'task:PROJ-34')
+    await flushMicrotasks()
+
+    // AC-03: Grand total (150k + 8k = 158.0k) & chain cacheRead (114.0k) rendered; ZERO currency symbols
+    assert.ok(html.includes('158.0k'), 'chain grand total (input + output = 158.0k) must render in drawer')
+    assert.ok(html.includes('114.0k'), 'chain cacheRead absolute value (114.0k) must render in drawer')
+    assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, 'drawer must contain zero currency or fee symbols')
+
+    // AC-04: Per-bot aggregated table (dev-bot aggregated 100.0k input / 5.5k output / 75.0k cacheRead (75%) / 105.5k total + R1/R2 + 3 models)
+    assert.ok(html.includes('bot-token-breakdown'), 'per-bot token breakdown table/section must render')
+    assert.ok(html.includes('100.0k'), 'dev-bot aggregated input (100.0k) rendered')
+    assert.ok(html.includes('105.5k'), 'dev-bot aggregated total (105.5k) rendered')
+    assert.ok(html.includes('75.0k'), 'dev-bot aggregated cacheRead (75.0k) rendered')
+    assert.ok(html.includes('claude-opus-4-6'))
+    assert.ok(html.includes('claude-haiku-4-5'))
+    // AC-04: Metric 5 nodeModels renders totalInputTokens (50.0k for opus) instead of omitting input tokens
+    assert.ok(html.includes('总输入 50.0k') || html.includes('输入 50.0k'), 'nodeModels must render totalInputTokens (50.0k)')
+
+    ctrl.dispose()
   })
 })
