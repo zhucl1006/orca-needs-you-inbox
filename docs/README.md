@@ -25,12 +25,12 @@
   - [012 — v0.7.2 移除「导入最佳实践」并修复一键写入 AGENTS.md 弹窗背景透明](./plans/012-orca-needs-you-inbox-req-29.md)
   - [013 — v0.7.3 修复 Windows 误命中桌面版 orca.exe / ELECTRON_RUN_AS_NODE 污染及 72+ 多 Bot 轮询预算截断](./plans/013-orca-needs-you-inbox-bug-30.md)
   - [014 — 更新 README 及插件市场展示描述与元数据（截至 v0.7.3 四大核心能力与社区目录同步机制）](./plans/014-orca-needs-you-inbox-req-31.md)
-  - [015 — 修复 Worker 聚焦按钮反馈并补全链路与分 Bot Token 明细](./plans/015-orca-needs-you-inbox-req-34.md)
+  - [015 — v0.7.5 修复 Worker 聚焦按钮反馈并补全链路与分 Bot Token 明细](./plans/015-orca-needs-you-inbox-req-34.md)
 
 ## 模块职责速查
 | 模块路径 | 职责边界 |
 | --- | --- |
-| `orca-plugin.json` | 插件元数据（`v0.7.4`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
+| `orca-plugin.json` | 插件元数据（`v0.7.5`）、`panel/index.html` 面板与状态栏贡献点、配置项（`5s~60s`）及 3 项最小权限声明 |
 | `src/protocol.ts` | Worker ↔ Panel 类型化请求/事件协议（含 Token 诊断懒加载、`AGENTS.md` 动态归因规则沉淀与安全预览直写、剪贴板复制、独立分析 Chat 拉起、`inbox.getBotAvatars`、`inbox.focusWorker`、`inbox.setPollInterval`）、三区快照结构与存储键常量 |
 | `src/domain.ts` | 无副作用纯函数：JSON 安全清洗、规范化业务单 URL 提取、跨 Bot 冲突安全连通分量合流、节点级 Item 与 `dispatch` 子 Worker 1:1 去重挂载、前线焦点选举、防假 `R2` 拓扑归并、孤儿单收拢、提问前缀去重与 Pending-Ack 对账 |
 | `src/token-diagnostics.ts` | 三源（Antigravity `transcript.jsonl` 精确对账 + `.db` `>100KB` 快照 Blob 过滤 / Claude Code / Codex）纯只读 Token 账单采集、单会话角色动态呼叫基线、热轮次缓存命中率与 `5m` TTL 二分类、按节点 `>200k` 归因、Turn 感知 Home Chat 互斥时间窗切片、含 `.db-wal` 与伴生日志的 `v4` 增量指纹缓存及脱敏优化 Prompt 组装 |
