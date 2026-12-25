@@ -10871,4 +10871,338 @@ if (args[0] === 'bot' && args[1] === 'list') {
     assert.equal(manual888Pipe!.workerPods.length, 1)
     assert.equal(manual888Pipe!.workerPods[0].branch, 'dev/task-manual-888')
   })
+
+  test('BUG-47: item_links dispatches and same-name multi-round/botId-less hops consolidate into a single Bot row without splitting bot:id vs name:displayName', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const baseTime = 1_700_600_000_000
+      const leadMainNativeId = '11111111-2222-4333-8444-555555555541'
+      const leadDispatchOnlyNativeId = '11111111-2222-4333-8444-555555555542'
+      const leadPodSharedNativeId = '11111111-2222-4333-8444-555555555543'
+      const leadR2NoBotIdNativeId = '11111111-2222-4333-8444-555555555544'
+
+      const makeClaudeLine = (
+        id: string,
+        tsMs: number,
+        model: string,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model,
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+
+      // 1) lead-bot R1 main session (claude-opus-4-6): input = 40_000, cacheRead = 32_000, output = 2_000 (2 calls)
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${leadMainNativeId}.jsonl`),
+        [
+          makeClaudeLine('lm-1', baseTime + 100, 'claude-opus-4-6', 8_000, 0, 800),
+          makeClaudeLine('lm-2', baseTime + 200, 'claude-opus-4-6', 0, 32_000, 1_200)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // 2) lead-bot item_links-only historical dispatch (claude-sonnet-4-6): input = 60_000, cacheRead = 50_000, output = 3_000 (2 calls)
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${leadDispatchOnlyNativeId}.jsonl`),
+        [
+          makeClaudeLine('ld-1', baseTime + 400, 'claude-sonnet-4-6', 10_000, 0, 1_000),
+          makeClaudeLine('ld-2', baseTime + 500, 'claude-sonnet-4-6', 0, 50_000, 2_000)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // 3) lead-bot dispatch present in BOTH item_links AND node.workerPods (claude-sonnet-4-6): input = 30_000, cacheRead = 25_000, output = 1_500 (2 calls)
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${leadPodSharedNativeId}.jsonl`),
+        [
+          makeClaudeLine('lp-1', baseTime + 700, 'claude-sonnet-4-6', 5_000, 0, 500),
+          makeClaudeLine('lp-2', baseTime + 800, 'claude-sonnet-4-6', 0, 25_000, 1_000)
+        ].join('\n'),
+        'utf8'
+      )
+
+      // 4) lead-bot R2 rework hop where botId happens to be null (claude-haiku-4-5): input = 20_000, cacheRead = 15_000, output = 1_000 (1 call)
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${leadR2NoBotIdNativeId}.jsonl`),
+        [makeClaudeLine('lr2-1', baseTime + 1_100, 'claude-haiku-4-5', 5_000, 15_000, 1_000)].join('\n'),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run('uid-lead-42', 42, 'bot-lead', 'sess-lead-main-47', '[PROJ-47] Token 明细聚合', 'working', baseTime, baseTime + 900)
+      botDb
+        .prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+        .run('uid-lead-42', 'dispatch', 'ctx-lead-link-only-47')
+      botDb
+        .prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+        .run('uid-lead-42', 'dispatch', 'ctx-lead-shared-47')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insertDispatch = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      insertDispatch.run('ctx-lead-link-only-47', 'orca_session_id:sess-lead-link-only-47', String(baseTime + 350), String(baseTime + 350), String(baseTime + 600))
+      insertDispatch.run('ctx-lead-shared-47', 'orca_session_id:sess-lead-shared-47', String(baseTime + 650), String(baseTime + 650), String(baseTime + 900))
+      orchDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insertSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['sess-lead-main-47', leadMainNativeId],
+        ['sess-lead-link-only-47', leadDispatchOnlyNativeId],
+        ['sess-lead-shared-47', leadPodSharedNativeId],
+        ['sess-lead-r2-47', leadR2NoBotIdNativeId]
+      ] as const) {
+        insertSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => baseTime + 5_000
+      })
+
+      const target = {
+        pipelineKey: 'task:PROJ-47',
+        taskKey: 'PROJ-47',
+        title: 'Token 明细聚合',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'lead:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-lead',
+            displayName: 'lead-bot',
+            itemNumber: 42,
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-main-47',
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: [],
+            workerPods: [
+              {
+                podId: 'pod-lead-shared-47',
+                status: 'completed' as const,
+                agentName: 'code-worker',
+                branch: 'fix/proj-47',
+                taskSummary: '执行修复',
+                startedAt: baseTime + 650,
+                settledAt: baseTime + 900,
+                dispatchRef: 'dispatch:ctx-lead-shared-47',
+                terminalHandle: null,
+                worktreeId: null,
+                workspaceKind: 'worktree' as const,
+                hostId: 'local'
+              }
+            ]
+          },
+          {
+            nodeId: 'lead:2',
+            roleKind: 'bot' as const,
+            botId: null,
+            displayName: 'lead-bot',
+            visualState: 'working' as const,
+            round: 2,
+            chatId: 'sess-lead-r2-47',
+            chatAvailable: true,
+            handedOffAt: baseTime + 1_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 1_500
+      }
+
+      const detail = await engine.diagnosePipeline(target)
+      assert.ok(Array.isArray(detail.botSummaries))
+      assert.equal(
+        detail.botSummaries!.length,
+        1,
+        'all lead-bot sessions (main + item_links dispatch + pod dispatch + botId-less R2) must consolidate into 1 Bot row'
+      )
+
+      const leadRow = detail.botSummaries![0]
+      assert.equal(leadRow.displayName, 'lead-bot')
+      assert.equal(leadRow.botId, 'bot-lead')
+      assert.deepEqual(leadRow.rounds, [1, 2])
+      assert.equal(leadRow.llmCalls, 7)
+      assert.equal(leadRow.totalInputTokens, 150_000)
+      assert.equal(leadRow.totalOutputTokens, 7_500)
+      assert.equal(leadRow.cacheReadTokens, 122_000)
+      assert.equal(leadRow.totalTokens, 157_500)
+
+      // 3 distinct models under lead-bot whose stats sum strictly to parent row without duplication
+      assert.equal(leadRow.models.length, 3)
+      const sumModelCalls = leadRow.models.reduce((acc, m) => acc + m.llmCalls, 0)
+      const sumModelInput = leadRow.models.reduce((acc, m) => acc + m.totalInputTokens, 0)
+      const sumModelOutput = leadRow.models.reduce((acc, m) => acc + m.totalOutputTokens, 0)
+      const sumModelCache = leadRow.models.reduce((acc, m) => acc + (m.cacheReadTokens ?? 0), 0)
+      const sumModelTotal = leadRow.models.reduce((acc, m) => acc + m.totalTokens, 0)
+      assert.equal(sumModelCalls, leadRow.llmCalls)
+      assert.equal(sumModelInput, leadRow.totalInputTokens)
+      assert.equal(sumModelOutput, leadRow.totalOutputTokens)
+      assert.equal(sumModelCache, leadRow.cacheReadTokens)
+      assert.equal(sumModelTotal, leadRow.totalTokens)
+
+      const sonnetModel = leadRow.models.find((m) => m.model === 'claude-sonnet-4-6')
+      assert.ok(sonnetModel)
+      assert.equal(sonnetModel!.totalInputTokens, 90_000, 'two sonnet dispatches combine cleanly under sonnet')
+      assert.ok(
+        sonnetModel!.scopeLabels?.includes('Worker: code-worker'),
+        'collectPods rich worker scopeHint must not be shadowed by item_links dispatch'
+      )
+
+      // QA-Round-1 Regression (B1-a): reverse-order unambiguous merge (botId: null arrives BEFORE botId: 'bot-lead')
+      // must still consolidate into 1 row with botKey 'bot:bot-lead' and leave ZERO 'name:lead-bot' residue in nodeModels!
+      const reverseDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-47-REV',
+        taskKey: 'PROJ-47-REV',
+        title: '逆序无 botId 先到归并校验',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'lead:r1-null',
+            roleKind: 'bot' as const,
+            botId: null,
+            displayName: 'lead-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-r2-47',
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'lead:r2-real',
+            roleKind: 'bot' as const,
+            botId: 'bot-lead',
+            displayName: 'lead-bot',
+            visualState: 'working' as const,
+            round: 2,
+            chatId: 'sess-lead-main-47',
+            chatAvailable: true,
+            handedOffAt: baseTime + 500,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 1_500
+      })
+      assert.equal(reverseDetail.botSummaries?.length, 1, 'reverse-order null->bot-lead must still merge into 1 row')
+      assert.equal(reverseDetail.botSummaries![0].botId, 'bot-lead')
+      assert.equal(reverseDetail.botSummaries![0].botKey, 'bot:bot-lead')
+      assert.equal(
+        reverseDetail.nodeModels.every((nm) => nm.botKey === 'bot:bot-lead'),
+        true,
+        'nodeModels must also carry canonical bot:bot-lead when botId:null node precedes botId:bot-lead node'
+      )
+
+      // QA-Round-1 Regression (B1-b): two DIFFERENT real botIds sharing the same displayName ('review-bot')
+      // + an ambiguous botId:null ('review-bot') MUST stay strictly isolated as 3 distinct rows!
+      const distinctSameNameDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-47-DISTINCT',
+        taskKey: 'PROJ-47-DISTINCT',
+        title: '同名异 botId 强隔离与歧义项不误并校验',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'revA:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-real-alpha',
+            displayName: 'review-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-link-only-47', // 60k input (standalone session without item_links)
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'revB:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-real-beta',
+            displayName: 'review-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-shared-47', // 30k input
+            chatAvailable: true,
+            handedOffAt: baseTime + 500,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'revNull:1',
+            roleKind: 'bot' as const,
+            botId: null,
+            displayName: 'review-bot',
+            visualState: 'working' as const,
+            round: 1,
+            chatId: 'sess-lead-r2-47', // 20k input
+            chatAvailable: true,
+            handedOffAt: baseTime + 900,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 1_500
+      })
+      assert.equal(
+        distinctSameNameDetail.botSummaries?.length,
+        3,
+        'bot-real-alpha, bot-real-beta, and ambiguous null-botId review-bot must remain 3 separate rows'
+      )
+      const alphaSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === 'bot-real-alpha')
+      const betaSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === 'bot-real-beta')
+      const nullSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === null)
+      assert.ok(alphaSummary && betaSummary && nullSummary)
+      assert.equal(alphaSummary!.botKey, 'bot:bot-real-alpha')
+      assert.equal(alphaSummary!.totalInputTokens, 60_000)
+      assert.deepEqual(alphaSummary!.nodeIds, ['revA:1'])
+      assert.equal(betaSummary!.botKey, 'bot:bot-real-beta')
+      assert.equal(betaSummary!.totalInputTokens, 30_000)
+      assert.deepEqual(betaSummary!.nodeIds, ['revB:1'])
+      assert.equal(nullSummary!.botKey, 'name:review-bot')
+      assert.equal(nullSummary!.totalInputTokens, 20_000)
+      assert.deepEqual(nullSummary!.nodeIds, ['revNull:1'])
+    } finally {
+      await env.cleanup()
+    }
+  })
 })

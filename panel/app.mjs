@@ -2,17 +2,31 @@
 
 import { createPanelController } from './controller.mjs'
 
-function bootstrapPanel() {
+export function bootstrapPanel() {
+  if (typeof document === 'undefined') {
+    return
+  }
   const root = document.getElementById('app')
   if (!root || typeof globalThis.orca === 'undefined') {
     return
   }
 
   let isComposing = false
+  /** @type {{ cardKey: string; metricKey: string } | null} */
+  let pendingExplainerFocus = null
 
   /**
-   * Updates the DOM while preserving active `<textarea>` focus, selection range, and scroll offset
-   * across background 15-second `inbox.updated` broadcasts.
+   * @param {string} raw
+   * @returns {string}
+   */
+  const escapeCssAttr = (raw) =>
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(raw)
+      : String(raw).replace(/["\\]/g, '\\$&')
+
+  /**
+   * Updates the DOM while preserving active `<textarea>` or explainer-trigger focus, selection range,
+   * and scroll offset across interactive toggles and background 15-second `inbox.updated` broadcasts.
    * @param {string} html
    */
   const renderToDom = (html) => {
@@ -23,6 +37,9 @@ function bootstrapPanel() {
     const activeEl = document.activeElement
     /** @type {{ uid: string; start: number | null; end: number | null; scrollTop: number } | null} */
     let activeDraftState = null
+    /** @type {{ cardKey: string; metricKey: string } | null} */
+    let explainerFocusTarget = pendingExplainerFocus
+    pendingExplainerFocus = null
 
     if (activeEl instanceof HTMLTextAreaElement && activeEl.dataset.draftUid) {
       activeDraftState = {
@@ -31,12 +48,23 @@ function bootstrapPanel() {
         end: activeEl.selectionEnd,
         scrollTop: activeEl.scrollTop
       }
+    } else if (
+      !explainerFocusTarget &&
+      activeEl instanceof HTMLElement &&
+      activeEl.dataset?.action === 'toggle-metric-explainer' &&
+      activeEl.dataset.cardKey &&
+      activeEl.dataset.metricKey
+    ) {
+      explainerFocusTarget = {
+        cardKey: activeEl.dataset.cardKey,
+        metricKey: activeEl.dataset.metricKey
+      }
     }
 
     root.innerHTML = html
 
     if (activeDraftState) {
-      const selector = `textarea[data-draft-uid="${CSS.escape(activeDraftState.uid)}"]`
+      const selector = `textarea[data-draft-uid="${escapeCssAttr(activeDraftState.uid)}"]`
       const restored = root.querySelector(selector)
       if (restored instanceof HTMLTextAreaElement && !restored.disabled) {
         restored.focus({ preventScroll: true })
@@ -48,6 +76,12 @@ function bootstrapPanel() {
           }
         }
         restored.scrollTop = activeDraftState.scrollTop
+      }
+    } else if (explainerFocusTarget) {
+      const btnSelector = `button[data-action="toggle-metric-explainer"][data-card-key="${escapeCssAttr(explainerFocusTarget.cardKey)}"][data-metric-key="${escapeCssAttr(explainerFocusTarget.metricKey)}"]`
+      const restoredBtn = root.querySelector(btnSelector)
+      if (restoredBtn instanceof HTMLElement && !(/** @type {any} */ (restoredBtn).disabled)) {
+        restoredBtn.focus({ preventScroll: true })
       }
     }
 
@@ -96,6 +130,16 @@ function bootstrapPanel() {
     }
   })
 
+  const captureOpenExplainerFocusTarget = () => {
+    const openMap = ctrl.getState().openExplainerByCardKey ?? {}
+    for (const [cardKey, metricKey] of Object.entries(openMap)) {
+      if (cardKey && typeof metricKey === 'string' && metricKey) {
+        return { cardKey, metricKey }
+      }
+    }
+    return null
+  }
+
   const onDocumentKeyDown = (/** @type {KeyboardEvent} */ ev) => {
     if (ev.key === 'Escape') {
       if (ctrl.getState().hasAgentsMdPreviewModal) {
@@ -111,6 +155,12 @@ function bootstrapPanel() {
       if (ctrl.getState().isIntervalMenuOpen) {
         ev.preventDefault()
         ctrl.toggleIntervalMenu(false)
+        return
+      }
+      if (ctrl.getState().hasOpenMetricExplainer) {
+        ev.preventDefault()
+        pendingExplainerFocus = captureOpenExplainerFocusTarget()
+        ctrl.closeMetricExplainer()
       }
     }
   }
@@ -181,14 +231,29 @@ function bootstrapPanel() {
   })
 
   document.addEventListener('click', (ev) => {
-    if (!ctrl.getState().isIntervalMenuOpen) {
-      return
-    }
+    const state = ctrl.getState()
     const rawTarget = ev.target
-    if (rawTarget instanceof Element && rawTarget.closest('.interval-control')) {
-      return
+    if (state.isIntervalMenuOpen) {
+      if (!(rawTarget instanceof Element && rawTarget.closest('.interval-control'))) {
+        ctrl.toggleIntervalMenu(false)
+      }
     }
-    ctrl.toggleIntervalMenu(false)
+    if (
+      state.hasOpenMetricExplainer &&
+      !state.isAgentsMdModalOpen &&
+      !state.hasAgentsMdPreviewModal
+    ) {
+      const clickedInsideExplainerOrTrigger =
+        rawTarget instanceof Element &&
+        Boolean(
+          rawTarget.closest('.explainer-popover') ||
+            rawTarget.closest('[data-action="toggle-metric-explainer"]') ||
+            rawTarget.closest('[data-action="close-metric-explainer"]')
+        )
+      if (!clickedInsideExplainerOrTrigger) {
+        ctrl.closeMetricExplainer()
+      }
+    }
   })
 
   root.addEventListener('click', (ev) => {
@@ -349,6 +414,7 @@ function bootstrapPanel() {
 
     if (action === 'close-metric-explainer') {
       ev.preventDefault()
+      pendingExplainerFocus = captureOpenExplainerFocusTarget()
       ctrl.closeMetricExplainer()
       return
     }
