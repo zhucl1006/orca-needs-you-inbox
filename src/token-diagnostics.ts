@@ -1920,8 +1920,28 @@ export function createTokenDiagnosticsEngine(deps: {
         existing.timeWindows.push(window)
       }
       if (affiliation) {
-        if (!existing.affiliation || (!existing.affiliation.nodeId && affiliation.nodeId)) {
+        if (!existing.affiliation) {
           existing.affiliation = affiliation
+        } else {
+          const nextNodeId = existing.affiliation.nodeId ?? affiliation.nodeId
+          const nextBotId = existing.affiliation.botId ?? affiliation.botId
+          const nextDisplayName =
+            existing.affiliation.nodeId || !affiliation.nodeId
+              ? existing.affiliation.botDisplayName
+              : affiliation.botDisplayName
+          const nextScopeHint =
+            existing.affiliation.scopeHint === 'Worker' &&
+            affiliation.scopeHint &&
+            affiliation.scopeHint.startsWith('Worker: ')
+              ? affiliation.scopeHint
+              : existing.affiliation.scopeHint ?? affiliation.scopeHint
+          existing.affiliation = {
+            ...existing.affiliation,
+            nodeId: nextNodeId,
+            botId: nextBotId,
+            botDisplayName: nextDisplayName,
+            scopeHint: nextScopeHint
+          }
         }
         const dup = existing.allAffiliations.some(
           (a) => a.nodeId === affiliation.nodeId && a.round === affiliation.round && a.scopeHint === affiliation.scopeHint
@@ -1938,7 +1958,7 @@ export function createTokenDiagnosticsEngine(deps: {
       ownerLabel: string
       affiliation?: CandidateNodeAffiliation
     }
-    const dispatchRefsToQuery: DispatchQueryEntry[] = []
+    const dispatchRefsById = new Map<string, DispatchQueryEntry>()
 
     const addDispatchRef = (
       rawRef: string | null | undefined,
@@ -1949,8 +1969,54 @@ export function createTokenDiagnosticsEngine(deps: {
         return
       }
       const clean = rawRef.trim().replace(/^dispatch:/i, '')
-      if (clean) {
-        dispatchRefsToQuery.push({ dispatchId: clean, ownerLabel, affiliation })
+      if (!clean) {
+        return
+      }
+      const existing = dispatchRefsById.get(clean)
+      if (!existing) {
+        dispatchRefsById.set(clean, { dispatchId: clean, ownerLabel, affiliation })
+        return
+      }
+      if (affiliation) {
+        if (!existing.affiliation) {
+          existing.affiliation = affiliation
+          existing.ownerLabel = ownerLabel
+        } else {
+          const incomingHasNode = Boolean(affiliation.nodeId || affiliation.botId)
+          const existingHasNode = Boolean(existing.affiliation.nodeId || existing.affiliation.botId)
+          const richerScope =
+            affiliation.scopeHint &&
+            affiliation.scopeHint.startsWith('Worker: ') &&
+            (!existing.affiliation.scopeHint || existing.affiliation.scopeHint === 'Worker')
+              ? affiliation.scopeHint
+              : existing.affiliation.scopeHint ?? affiliation.scopeHint
+          if (incomingHasNode && !existingHasNode) {
+            existing.affiliation = {
+              ...affiliation,
+              scopeHint: richerScope
+            }
+          } else {
+            existing.affiliation = {
+              ...existing.affiliation,
+              nodeId: existing.affiliation.nodeId ?? affiliation.nodeId,
+              botId: existing.affiliation.botId ?? affiliation.botId,
+              scopeHint: richerScope
+            }
+          }
+          if (ownerLabel.includes('/') && !existing.ownerLabel.includes('/')) {
+            const workerSuffix = ownerLabel.split('/').slice(1).join('/')
+            const baseOwner = existing.affiliation.botDisplayName || ownerLabel.split('/')[0]
+            existing.ownerLabel =
+              ownerLabel.startsWith('worker/') && existingHasNode
+                ? `${baseOwner}/${workerSuffix}`
+                : ownerLabel
+          } else if (incomingHasNode && existing.ownerLabel.startsWith('worker/')) {
+            const workerSuffix = existing.ownerLabel.split('/').slice(1).join('/')
+            existing.ownerLabel = workerSuffix
+              ? `${affiliation.botDisplayName}/${workerSuffix}`
+              : ownerLabel
+          }
+        }
       }
     }
 
@@ -2029,7 +2095,8 @@ export function createTokenDiagnosticsEngine(deps: {
           "SELECT ref FROM item_links WHERE item_uid = ? AND kind = 'dispatch'"
         )
 
-        for (const node of chain) {
+        for (let chainIdx = 0; chainIdx < chain.length; chainIdx++) {
+          const node = chain[chainIdx]
           if (node.roleKind !== 'bot') {
             continue
           }
@@ -2138,7 +2205,14 @@ export function createTokenDiagnosticsEngine(deps: {
             itemUidsToQuery.add(uid)
             const links = linksStmt.all(uid)
             for (const l of links) {
-              addDispatchRef(l.ref as string | undefined, node.displayName)
+              addDispatchRef(l.ref as string | undefined, node.displayName, {
+                nodeId: node.nodeId,
+                botId: node.botId ?? null,
+                botDisplayName: node.displayName,
+                round: node.round || 1,
+                hopOrder: chainIdx,
+                scopeHint: 'Worker'
+              })
             }
           }
 
@@ -2437,7 +2511,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
     collectPods(target.workerPods, 'worker')
 
-    if (orchDbExists && dispatchRefsToQuery.length > 0) {
+    if (orchDbExists && dispatchRefsById.size > 0) {
       withReadOnlySqlite(orchDbPath, (db) => {
         const cols = getTableColumns(db, 'dispatch_contexts')
         if (!cols.has('id') || !cols.has('assignee_orca_session_id')) {
@@ -2453,7 +2527,7 @@ export function createTokenDiagnosticsEngine(deps: {
           : null
 
         const visitedDispatches = new Set<string>()
-        const queue: DispatchQueryEntry[] = [...dispatchRefsToQuery]
+        const queue: DispatchQueryEntry[] = Array.from(dispatchRefsById.values())
         while (queue.length > 0) {
           const { dispatchId, ownerLabel, affiliation } = queue.shift()!
           if (visitedDispatches.has(dispatchId)) {
@@ -3636,6 +3710,8 @@ export function createTokenDiagnosticsEngine(deps: {
         modelsMap: Map<string, BotModelAccum>
       }
       const botSummariesMap = new Map<string, BotSummaryAccum>()
+      const canonicalBotKeyByBotId = new Map<string, string>()
+      const canonicalBotKeyByName = new Map<string, string>()
       const validEvaluations: SessionEvaluation[] = []
       let cacheHitCount = 0
 
@@ -3697,10 +3773,22 @@ export function createTokenDiagnosticsEngine(deps: {
             : aff
               ? [aff]
               : []
-        const baseBotName =
-          aff?.botDisplayName || ev.candidate.nodeLabel.split('/')[0] || ev.candidate.nodeLabel
+        const baseBotName = (
+          aff?.botDisplayName ||
+          ev.candidate.nodeLabel.split('/')[0] ||
+          ev.candidate.nodeLabel
+        ).trim() || 'Unknown'
         const botId = aff?.botId ?? null
-        const botKey = botId ? `bot:${botId}` : `name:${baseBotName}`
+        let botKey =
+          (botId ? canonicalBotKeyByBotId.get(botId) : undefined) ??
+          canonicalBotKeyByName.get(baseBotName)
+        if (!botKey) {
+          botKey = botId ? `bot:${botId}` : `name:${baseBotName}`
+        }
+        if (botId) {
+          canonicalBotKeyByBotId.set(botId, botKey)
+        }
+        canonicalBotKeyByName.set(baseBotName, botKey)
         const roundNum = aff?.round ?? 1
         const hopOrder = aff?.hopOrder ?? 9999
         const allRounds = allAffs.length > 0 ? allAffs.map((a) => a.round || 1) : [roundNum]
@@ -3783,6 +3871,10 @@ export function createTokenDiagnosticsEngine(deps: {
           }
           botSummariesMap.set(botKey, botAccum)
         } else {
+          if (!botAccum.botId && botId) {
+            botAccum.botId = botId
+            botAccum.botKey = `bot:${botId}`
+          }
           if (hopOrder < botAccum.firstHopOrder) {
             botAccum.firstHopOrder = hopOrder
           }

@@ -5075,4 +5075,510 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('BUG-47: deduplicates same-name multi-model Bot rows, omits redundant single-model subrow stats, removes expanded drawer header token duplication, and wires clickable top KPI/badge explainers with outside-click & Esc close', async () => {
+    const NOW = 1_700_600_000_000
+    const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+
+    // Zero misleading cursor: help anywhere in styles.css
+    assert.equal(
+      /cursor:\s*help\b/.test(cssText),
+      false,
+      'panel/styles.css must not set cursor: help on non-clickable static elements'
+    )
+
+    const needsItem = makeItem({
+      uid: 'uid-bug-47',
+      number: 42,
+      taskKey: 'PROJ-47',
+      pipelineKey: 'task:PROJ-47',
+      title: '[PROJ-47] 优化 Token 面板明细去重与指标释义',
+      botId: 'bot-lead',
+      botName: 'lead-bot',
+      questions: [
+        {
+          prompt: '是否确认发版？',
+          recommended: 0,
+          multi: false,
+          options: [{ label: '确认推进' }, { label: '暂缓' }]
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'lead:1',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          itemNumber: 42,
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'sess-lead-47',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          links: []
+        },
+        {
+          nodeId: 'qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'sess-qa-47',
+          chatAvailable: true,
+          handedOffAt: NOW - 5_000,
+          handoffSummary: null,
+          links: []
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-47',
+        tone: 'warning',
+        isEstimated: false,
+        llmCalls: 140,
+        peakNodeCalls: 101,
+        peakNodeLabel: 'lead-bot',
+        totalInputTokens: 11_760_000,
+        totalOutputTokens: 163_200,
+        totalCacheReadTokens: 10_744_000,
+        peakContextTokens: 179_200,
+        over200kCalls: 0,
+        cacheHitRate: 91.9,
+        overallCacheHitRate: 91.4,
+        ttlCacheDropCount: 2,
+        hotCacheBreakCount: 0,
+        spikeCount: 0,
+        alerts: ['high_calls']
+      }
+    })
+
+    // Simulate split same-name lead-bot rows (bot:bot-lead + name:lead-bot) PLUS a single-model qa-bot row
+    const diagDetail: PipelineTokenDiagnosisDetail = {
+      pipelineKey: 'task:PROJ-47',
+      taskKey: 'PROJ-47',
+      title: '[PROJ-47] 优化 Token 面板明细去重与指标释义',
+      badge: needsItem.tokenBadge!,
+      sources: ['Antigravity'],
+      cacheHitCount: 3,
+      totalSessionsCount: 3,
+      degradedNodes: [],
+      nodeCallsBreakdown: [
+        {
+          nodeLabel: 'lead-bot',
+          llmCalls: 135,
+          peakSessionCalls: 56,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'danger'
+        },
+        {
+          nodeLabel: 'qa-bot',
+          llmCalls: 5,
+          peakSessionCalls: 5,
+          baselineLimit: 25,
+          isExperiential: false,
+          tone: 'healthy'
+        }
+      ],
+      nodeOver200kBreakdown: [],
+      cacheBreakpoints: [],
+      spikes: [],
+      nodeModels: [],
+      botSummaries: [
+        {
+          botKey: 'bot:bot-lead',
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          rounds: [1],
+          nodeIds: ['lead:1'],
+          llmCalls: 34,
+          totalInputTokens: 1_960_000,
+          totalOutputTokens: 23_700,
+          cacheReadTokens: 1_810_000,
+          cacheHitRate: 92.3,
+          totalTokens: 1_983_700,
+          quality: 'exact',
+          models: [
+            {
+              model: 'gemini-4-neon',
+              provider: 'antigravity',
+              tier: 'heavy',
+              scopeLabels: ['R1'],
+              llmCalls: 34,
+              totalInputTokens: 1_960_000,
+              totalOutputTokens: 23_700,
+              cacheReadTokens: 1_810_000,
+              cacheHitRate: 92.3,
+              totalTokens: 1_983_700,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'name:lead-bot',
+          botId: null,
+          displayName: 'lead-bot',
+          rounds: [1],
+          nodeIds: [],
+          llmCalls: 101,
+          totalInputTokens: 9_770_000,
+          totalOutputTokens: 138_000,
+          cacheReadTokens: 8_910_000,
+          cacheHitRate: 91.2,
+          totalTokens: 9_908_000,
+          quality: 'exact',
+          models: [
+            {
+              model: 'gemini-4-carbon',
+              provider: 'antigravity',
+              tier: 'standard',
+              scopeLabels: ['Worker: code-worker'],
+              llmCalls: 101,
+              totalInputTokens: 9_770_000,
+              totalOutputTokens: 138_000,
+              cacheReadTokens: 8_910_000,
+              cacheHitRate: 91.2,
+              totalTokens: 9_908_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'bot:bot-qa',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          rounds: [1],
+          nodeIds: ['qa:1'],
+          llmCalls: 5,
+          totalInputTokens: 30_000,
+          totalOutputTokens: 1_500,
+          cacheReadTokens: 24_000,
+          cacheHitRate: 80,
+          totalTokens: 31_500,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-sonnet-4-6',
+              provider: 'claude',
+              tier: 'standard',
+              scopeLabels: ['R1'],
+              llmCalls: 5,
+              totalInputTokens: 30_000,
+              totalOutputTokens: 1_500,
+              cacheReadTokens: 24_000,
+              cacheHitRate: 80,
+              totalTokens: 31_500,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        }
+      ],
+      optimizationPrompt: '# PROJ-47 Optimization'
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => makeSnapshot({ items: [needsItem] }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': () => diagDetail,
+        'inbox.getAgentsMdContext': () => ({
+          repos: [],
+          defaultRepoId: null,
+          diagnosticRules: []
+        })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Save draft & selection before opening drawer / toggling top KPI explainers
+    ctrl.setDraft('uid-bug-47', '保持我的批复草稿不丢失')
+    ctrl.selectSingleOptionByIndex('uid-bug-47', 0, 0)
+
+    await ctrl.toggleTokenDrawer('needs:uid-bug-47', 'task:PROJ-47')
+    await flushMicrotasks()
+
+    // 1) Expanded drawer top header does NOT repeat input/output/cache numbers already shown in the 4 KPI cards
+    const drawerTitleMatch = html.match(/<div class="drawer-title">([\s\S]*?)<\/div>/)
+    assert.ok(drawerTitleMatch, 'drawer-title must render')
+    assert.equal(
+      drawerTitleMatch![1].includes('输入 11.76M'),
+      false,
+      'expanded drawer-title must not duplicate input token total already displayed in KPI cards'
+    )
+
+    // 2) Same-name lead-bot rows are merged into 1 bot-breakdown-group (2 groups total: lead-bot + qa-bot)
+    const groups = html.split('<div class="bot-breakdown-group">').slice(1)
+    assert.equal(groups.length, 2, 'split lead-bot entries must merge into 1 row alongside qa-bot')
+
+    const leadGroupHtml = groups[0]
+    const qaGroupHtml = groups[1]
+
+    // Multi-model lead-bot parent shows summed 135 calls & 11.73M input, plus 2 model subrows
+    assert.ok(leadGroupHtml.includes('lead-bot'))
+    assert.ok(leadGroupHtml.includes('135 次'), 'lead-bot parent row must display summed 135 calls')
+    assert.ok(leadGroupHtml.includes('11.73M'), 'lead-bot parent row must display summed 11.73M input')
+    assert.equal(
+      (leadGroupHtml.match(/class="bot-model-subrow"/g) ?? []).length,
+      2,
+      'multi-model lead-bot must render 2 distinct model subrows (gemini-4-carbon + gemini-4-neon)'
+    )
+    assert.ok(leadGroupHtml.includes('gemini-4-carbon') && leadGroupHtml.includes('gemini-4-neon'))
+
+    // Single-model qa-bot renders inline model badge and ZERO duplicate numeric subrow!
+    assert.ok(qaGroupHtml.includes('qa-bot'))
+    assert.ok(qaGroupHtml.includes('claude-sonnet-4-6'), 'single-model qa-bot still shows model tag inline')
+    assert.ok(qaGroupHtml.includes('bot-inline-model'), 'single-model qa-bot uses inline model badge')
+    assert.equal(
+      qaGroupHtml.includes('bot-model-subrow'),
+      false,
+      'single-model qa-bot must NOT render duplicate numeric bot-model-subrow'
+    )
+    assert.equal(
+      (qaGroupHtml.match(/30\.0k/g) ?? []).length,
+      1,
+      'single-model qa-bot input token value (30.0k) must appear only once in its row'
+    )
+
+    // 3) Top 4 KPI cards + fingerprintCache pill render as clickable explainer triggers with ? icon
+    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput', 'fingerprintCache']) {
+      assert.match(
+        html,
+        new RegExp(`data-action="toggle-metric-explainer"[\\s\\S]*?data-metric-key="${key}"`),
+        `top metric ${key} must render as a toggle-metric-explainer trigger`
+      )
+    }
+    assert.ok(html.includes('kpi-help-icon'), 'top KPI cards must show visual ? help icon')
+
+    // Click each top explainer to open, verify content & zero currency symbols, and click same key to toggle close
+    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput', 'fingerprintCache']) {
+      ctrl.toggleMetricExplainer('needs:uid-bug-47', key)
+      assert.equal(ctrl.getState().hasOpenMetricExplainer, true)
+      assert.ok(html.includes('explainer-popover'), `clicking ${key} must open explainer-popover`)
+      assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, `${key} explainer must contain zero currency symbols`)
+    }
+
+    // Clicking the currently active metric toggles it closed
+    ctrl.toggleMetricExplainer('needs:uid-bug-47', 'fingerprintCache')
+    assert.equal(ctrl.getState().hasOpenMetricExplainer, false)
+    assert.equal(html.includes('class="explainer-popover"'), false)
+
+    // Re-open kpiInput and close via closeMetricExplainer (used by Esc / outside click / close button)
+    ctrl.toggleMetricExplainer('needs:uid-bug-47', 'kpiInput')
+    assert.equal(ctrl.getState().hasOpenMetricExplainer, true)
+    ctrl.closeMetricExplainer()
+    assert.equal(ctrl.getState().hasOpenMetricExplainer, false)
+    assert.equal(html.includes('class="explainer-popover"'), false)
+
+    // Draft & single-select option remain 100% intact across all explainer toggles
+    assert.equal(ctrl.getState().draftsByUid['uid-bug-47'], '保持我的批复草稿不丢失')
+    assert.deepEqual(ctrl.getState().selectionsByUid['uid-bug-47'], { 0: ['确认推进'] })
+
+    ctrl.dispose()
+
+    // 4) Real app.mjs DOM event delegation test: click KPI card -> inside click stays open -> outside click closes -> Esc key closes
+    class MockElement {
+      tagName: string
+      dataset: Record<string, string>
+      parent: MockElement | null
+      private _selectorMap: Map<string, MockElement | null>
+
+      constructor(
+        tagName = 'DIV',
+        dataset: Record<string, string> = {},
+        selectorMap: Record<string, MockElement | null> = {}
+      ) {
+        this.tagName = tagName
+        this.dataset = dataset
+        this.parent = null
+        this._selectorMap = new Map(Object.entries(selectorMap))
+      }
+
+      closest(selector: string): MockElement | null {
+        if (this._selectorMap.has(selector)) {
+          return this._selectorMap.get(selector) ?? null
+        }
+        if (selector === '[data-action]' && this.dataset.action) {
+          return this
+        }
+        if (
+          selector === '[data-action="toggle-metric-explainer"]' &&
+          this.dataset.action === 'toggle-metric-explainer'
+        ) {
+          return this
+        }
+        if (
+          selector === '[data-action="close-metric-explainer"]' &&
+          this.dataset.action === 'close-metric-explainer'
+        ) {
+          return this
+        }
+        return this.parent ? this.parent.closest(selector) : null
+      }
+    }
+
+    const rootListeners = new Map<string, Array<(ev: any) => void>>()
+    const docListeners = new Map<string, Array<(ev: any) => void>>()
+    const winListeners = new Map<string, Array<(ev: any) => void>>()
+
+    const mockRoot = Object.assign(new MockElement('DIV'), {
+      innerHTML: '',
+      style: { setProperty() {} },
+      querySelector() {
+        return null
+      },
+      querySelectorAll() {
+        return []
+      },
+      addEventListener(type: string, cb: (ev: any) => void) {
+        const arr = rootListeners.get(type) ?? []
+        arr.push(cb)
+        rootListeners.set(type, arr)
+      }
+    })
+
+    const g = globalThis as Record<string, any>
+    const prevDoc = g.document
+    const prevWin = g.window
+    const prevElem = g.Element
+    const prevHtmlElem = g.HTMLElement
+    const prevTextArea = g.HTMLTextAreaElement
+    const prevInput = g.HTMLInputElement
+    const prevSelect = g.HTMLSelectElement
+    const prevBtn = g.HTMLButtonElement
+    const prevOrca = g.orca
+
+    try {
+      g.Element = MockElement
+      g.HTMLElement = MockElement
+      g.HTMLTextAreaElement = class extends MockElement {}
+      g.HTMLInputElement = class extends MockElement {}
+      g.HTMLSelectElement = class extends MockElement {}
+      g.HTMLButtonElement = class extends MockElement {}
+      g.orca = bridge.orcaApi
+      g.window = {
+        scrollY: 0,
+        scrollTo() {},
+        addEventListener(type: string, cb: (ev: any) => void) {
+          const arr = winListeners.get(type) ?? []
+          arr.push(cb)
+          winListeners.set(type, arr)
+        }
+      }
+      g.document = {
+        visibilityState: 'visible',
+        activeElement: null,
+        getElementById(id: string) {
+          return id === 'app' ? mockRoot : null
+        },
+        addEventListener(type: string, cb: (ev: any) => void) {
+          const arr = docListeners.get(type) ?? []
+          arr.push(cb)
+          docListeners.set(type, arr)
+        },
+        removeEventListener(type: string, cb: (ev: any) => void) {
+          const arr = docListeners.get(type) ?? []
+          docListeners.set(
+            type,
+            arr.filter((fn) => fn !== cb)
+          )
+        }
+      }
+
+      const { bootstrapPanel } = await import('../panel/app.mjs')
+      bootstrapPanel()
+      await flushMicrotasks()
+
+      const fireRootAndDocClick = (target: MockElement) => {
+        const ev = { target, preventDefault() {} }
+        for (const cb of rootListeners.get('click') ?? []) cb(ev)
+        for (const cb of docListeners.get('click') ?? []) cb(ev)
+      }
+
+      // Open Token drawer via badge click
+      fireRootAndDocClick(
+        new MockElement('BUTTON', {
+          action: 'toggle-token-drawer',
+          cardKey: 'needs:uid-bug-47',
+          pipelineKey: 'task:PROJ-47'
+        })
+      )
+      await flushMicrotasks()
+      assert.ok(mockRoot.innerHTML.includes('token-diag-drawer'), 'app.mjs click opens Token drawer')
+
+      // Click top KPI card (kpiTotal) -> bubbles through root then document -> must stay open!
+      const kpiBtn = new MockElement('BUTTON', {
+        action: 'toggle-metric-explainer',
+        cardKey: 'needs:uid-bug-47',
+        metricKey: 'kpiTotal'
+      })
+      fireRootAndDocClick(kpiBtn)
+      assert.ok(
+        mockRoot.innerHTML.includes('总计（输入+输出）口径说明'),
+        'clicking top KPI card opens explainer and does not self-close on document bubble'
+      )
+
+      // Click inside .explainer-popover -> stays open!
+      const insidePopoverSpan = new MockElement('SPAN', {}, { '.explainer-popover': new MockElement('DIV') })
+      fireRootAndDocClick(insidePopoverSpan)
+      assert.ok(
+        mockRoot.innerHTML.includes('总计（输入+输出）口径说明'),
+        'clicking inside explainer-popover keeps it open for text selection'
+      )
+
+      // Click outside .explainer-popover -> closes explainer!
+      fireRootAndDocClick(new MockElement('DIV'))
+      assert.equal(
+        mockRoot.innerHTML.includes('class="explainer-popover"'),
+        false,
+        'outside click closes active KPI explainer'
+      )
+
+      // Re-open kpiCacheRead, then press Escape -> closes explainer!
+      fireRootAndDocClick(
+        new MockElement('BUTTON', {
+          action: 'toggle-metric-explainer',
+          cardKey: 'needs:uid-bug-47',
+          metricKey: 'kpiCacheRead'
+        })
+      )
+      assert.ok(mockRoot.innerHTML.includes('整链缓存命中 (cacheRead) 口径说明'))
+      for (const cb of docListeners.get('keydown') ?? []) {
+        cb({ key: 'Escape', preventDefault() {} })
+      }
+      assert.equal(
+        mockRoot.innerHTML.includes('class="explainer-popover"'),
+        false,
+        'pressing Escape closes active KPI explainer'
+      )
+
+      for (const cb of winListeners.get('pagehide') ?? []) cb({})
+    } finally {
+      g.document = prevDoc
+      g.window = prevWin
+      g.Element = prevElem
+      g.HTMLElement = prevHtmlElem
+      g.HTMLTextAreaElement = prevTextArea
+      g.HTMLInputElement = prevInput
+      g.HTMLSelectElement = prevSelect
+      g.HTMLButtonElement = prevBtn
+      g.orca = prevOrca
+    }
+  })
 })

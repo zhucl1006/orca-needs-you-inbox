@@ -2,7 +2,10 @@
 
 import { createPanelController } from './controller.mjs'
 
-function bootstrapPanel() {
+export function bootstrapPanel() {
+  if (typeof document === 'undefined') {
+    return
+  }
   const root = document.getElementById('app')
   if (!root || typeof globalThis.orca === 'undefined') {
     return
@@ -111,6 +114,11 @@ function bootstrapPanel() {
       if (ctrl.getState().isIntervalMenuOpen) {
         ev.preventDefault()
         ctrl.toggleIntervalMenu(false)
+        return
+      }
+      if (ctrl.getState().hasOpenMetricExplainer) {
+        ev.preventDefault()
+        ctrl.closeMetricExplainer()
       }
     }
   }
@@ -181,14 +189,29 @@ function bootstrapPanel() {
   })
 
   document.addEventListener('click', (ev) => {
-    if (!ctrl.getState().isIntervalMenuOpen) {
-      return
-    }
+    const state = ctrl.getState()
     const rawTarget = ev.target
-    if (rawTarget instanceof Element && rawTarget.closest('.interval-control')) {
-      return
+    if (state.isIntervalMenuOpen) {
+      if (!(rawTarget instanceof Element && rawTarget.closest('.interval-control'))) {
+        ctrl.toggleIntervalMenu(false)
+      }
     }
-    ctrl.toggleIntervalMenu(false)
+    if (
+      state.hasOpenMetricExplainer &&
+      !state.isAgentsMdModalOpen &&
+      !state.hasAgentsMdPreviewModal
+    ) {
+      const clickedInsideExplainerOrTrigger =
+        rawTarget instanceof Element &&
+        Boolean(
+          rawTarget.closest('.explainer-popover') ||
+            rawTarget.closest('[data-action="toggle-metric-explainer"]') ||
+            rawTarget.closest('[data-action="close-metric-explainer"]')
+        )
+      if (!clickedInsideExplainerOrTrigger) {
+        ctrl.closeMetricExplainer()
+      }
+    }
   })
 
   root.addEventListener('click', (ev) => {

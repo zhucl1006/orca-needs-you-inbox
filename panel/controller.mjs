@@ -64,16 +64,108 @@ const DEFAULT_GET_STATE_RETRY_DELAYS_MS = [80, 200, 450]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
 
 /**
- * @type {Record<string, {
- *   title: string
- *   what: string
- *   threshold: string
- *   whyAmplify: string
- *   causes: string
- *   howToFix: string
- * }>}
+ * @typedef {{ key: string; desc: string; strong: boolean }} ExplainerRow
+ * @typedef {{ title: string; rows: ExplainerRow[] } | { title: string; what: string; threshold: string; whyAmplify: string; causes: string; howToFix: string }} MetricExplainerEntry
+ */
+/**
+ * @type {Record<string, MetricExplainerEntry>}
  */
 const METRIC_EXPLAINERS = {
+  kpiTotal: {
+    title: '总计（输入+输出）口径说明',
+    rows: [
+      {
+        key: '统计口径',
+        desc: '整条任务链全部关联会话（含同一 Bot 多轮返修与旗下子 Worker）累计消耗的输入 Token 与输出 Token 之和。',
+        strong: false
+      },
+      {
+        key: '构成关系',
+        desc: '总计 = 整链总输入 + 整链总输出（整链总输入已包含缓存命中复用的 cacheRead 部分，绝不重复累加）。',
+        strong: true
+      },
+      {
+        key: '阅读提示',
+        desc: '仅按原始 Token 数量衡量技术上下文规模，不做任何厂商价格表或货币金额换算；带 ≈ 前缀代表部分节点采用估算口径。',
+        strong: false
+      }
+    ]
+  },
+  kpiInput: {
+    title: '整链总输入 Token 口径说明',
+    rows: [
+      {
+        key: '统计口径',
+        desc: '整条任务链各轮请求累计发送给模型的全部上下文输入（含系统提示词、历史对话、工具输出与当轮指令）。',
+        strong: false
+      },
+      {
+        key: '构成关系',
+        desc: '整链总输入 = 未命中缓存的新增/冷输入（含缓存写入） + 整链缓存命中（cacheRead），每轮输入只统计一次。',
+        strong: true
+      },
+      {
+        key: '优化方向',
+        desc: '同一会话每多一轮工具调用都会重传既有历史；改用按行切片读取、合并串行命令并适时拆棒交接可显著压降总输入。',
+        strong: false
+      }
+    ]
+  },
+  kpiCacheRead: {
+    title: '整链缓存命中 (cacheRead) 口径说明',
+    rows: [
+      {
+        key: '统计口径',
+        desc: '整链总输入中直接命中大模型 Prompt Cache 前缀复用、无需重算的输入 Token 绝对值与占总输入百分比。',
+        strong: false
+      },
+      {
+        key: '计算口径',
+        desc: '括号内全量命中率 = 整链缓存命中 (cacheRead) ÷ 整链总输入（含各会话首呼冷启动；下方指标 ③ 另单独展示剔除首呼的热轮次命中率）。',
+        strong: true
+      },
+      {
+        key: '阅读提示',
+        desc: '该数值是「整链总输入」的子集而非额外增量；命中率越高代表上下文前缀越稳定、历史复用越充分。',
+        strong: false
+      }
+    ]
+  },
+  kpiOutput: {
+    title: '整链总输出 Token 口径说明',
+    rows: [
+      {
+        key: '统计口径',
+        desc: '整条任务链各节点模型累计生成的全部输出 Token 总量。',
+        strong: false
+      },
+      {
+        key: '构成关系',
+        desc: '整链总输出 = 可见回复/工具调用参数 Token + 推理模型内部产生的 Thinking（隐藏思考链）Token。',
+        strong: true
+      },
+      {
+        key: '优化方向',
+        desc: '纯代码检索、文件扫描与结构化归档等确定性子任务优先选用轻量模型或调低推理强度，减少不必要的隐藏思考输出。',
+        strong: false
+      }
+    ]
+  },
+  fingerprintCache: {
+    title: '诊断引擎指纹缓存命中说明',
+    rows: [
+      {
+        key: '徽标含义',
+        desc: '本次展开诊断面板时，因底层账单文件（mtime + size 内容指纹）未发生变化而直接命中插件内存增量缓存的会话数。',
+        strong: false
+      },
+      {
+        key: '口径区分',
+        desc: '该指标仅代表「插件诊断面板自身免重复解析本地日志的加速命中数」，与下方大模型上下文的「整链缓存命中 (cacheRead)」互不混算。',
+        strong: true
+      }
+    ]
+  },
   over200k: {
     title: '指标 ①：>200k tokens 超长上下文调用',
     what: '单次请求发给模型的总输入（含历史对话与缓存读取）跨过 200,000 tokens 水位线的调用次数与最高峰值。',
@@ -2878,6 +2970,18 @@ export function createPanelController(options) {
     if (!info) {
       return ''
     }
+    const rows =
+      'rows' in info && Array.isArray(info.rows)
+        ? info.rows
+        : 'what' in info
+          ? [
+              { key: '① 指标含义', desc: info.what, strong: false },
+              { key: '② 理想阈值', desc: info.threshold, strong: true },
+              { key: '③ 放大原理', desc: info.whyAmplify, strong: false },
+              { key: '④ 常见诱因', desc: info.causes, strong: false },
+              { key: '⑤ 优化方法', desc: info.howToFix, strong: true }
+            ]
+          : []
     return `
       <div class="explainer-popover" role="region" aria-label="${escapeHtml(info.title)}">
         <div class="explainer-head">
@@ -2889,11 +2993,12 @@ export function createPanelController(options) {
             data-card-key="${escapeHtml(cardKey)}"
           >收起 ✕</button>
         </div>
-        <div class="explainer-item"><span class="explainer-key">① 指标含义</span><span class="explainer-desc">${escapeHtml(info.what)}</span></div>
-        <div class="explainer-item"><span class="explainer-key">② 理想阈值</span><span class="explainer-desc"><strong>${escapeHtml(info.threshold)}</strong></span></div>
-        <div class="explainer-item"><span class="explainer-key">③ 放大原理</span><span class="explainer-desc">${escapeHtml(info.whyAmplify)}</span></div>
-        <div class="explainer-item"><span class="explainer-key">④ 常见诱因</span><span class="explainer-desc">${escapeHtml(info.causes)}</span></div>
-        <div class="explainer-item"><span class="explainer-key">⑤ 优化方法</span><span class="explainer-desc"><strong>${escapeHtml(info.howToFix)}</strong></span></div>
+        ${rows
+          .map(
+            (/** @type {ExplainerRow} */ r) =>
+              `<div class="explainer-item"><span class="explainer-key">${escapeHtml(r.key)}</span><span class="explainer-desc">${r.strong ? `<strong>${escapeHtml(r.desc)}</strong>` : escapeHtml(r.desc)}</span></div>`
+          )
+          .join('')}
       </div>
     `
   }
@@ -3262,82 +3367,163 @@ export function createPanelController(options) {
             .join('')}</div>`
         : ''
 
-    /** @type {import('../src/protocol.ts').TokenBotSummary[]} */
-    const resolvedBotSummaries = (() => {
-      if (Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
-        return detail.botSummaries
-      }
-      if (!Array.isArray(detail.nodeModels) || detail.nodeModels.length === 0) {
-        return []
-      }
+    /** @type {Record<string, number>} */
+    const TIER_RANK = { unknown: 0, light: 1, standard: 2, heavy: 3 }
+
+    /**
+     * Consolidates split same-Bot rows (e.g. `bot:<id>` + `name:<displayName>` or multi-round/worker entries sharing
+     * `botId` or trimmed `displayName`) and merges identical models within each Bot so per-model figures never overlap
+     * and always sum strictly to the parent Bot row.
+     * @param {import('../src/protocol.ts').TokenBotSummary[]} rawSummaries
+     * @returns {import('../src/protocol.ts').TokenBotSummary[]}
+     */
+    const consolidateBotSummaries = (rawSummaries) => {
       /** @type {Map<string, any>} */
       const byBot = new Map()
-      for (const nm of detail.nodeModels) {
+      /** @type {Map<string, string>} */
+      const keyByBotId = new Map()
+      /** @type {Map<string, string>} */
+      const keyByName = new Map()
+
+      for (const raw of rawSummaries) {
+        if (!raw) continue
         const displayName =
-          (typeof nm.botDisplayName === 'string' && nm.botDisplayName.trim()) ||
-          String(nm.nodeLabel || '').split('/')[0] ||
-          String(nm.nodeLabel || 'Unknown')
-        const botKey = nm.botKey || `name:${displayName}`
-        let acc = byBot.get(botKey)
+          (typeof raw.displayName === 'string' && raw.displayName.trim()) || 'Unknown'
+        const botId = typeof raw.botId === 'string' && raw.botId.trim() ? raw.botId.trim() : null
+        let canonicalKey =
+          (botId ? keyByBotId.get(botId) : undefined) ?? keyByName.get(displayName)
+        if (!canonicalKey) {
+          canonicalKey = botId ? `bot:${botId}` : raw.botKey || `name:${displayName}`
+        }
+        if (botId) {
+          keyByBotId.set(botId, canonicalKey)
+        }
+        keyByName.set(displayName, canonicalKey)
+
+        let acc = byBot.get(canonicalKey)
         if (!acc) {
           acc = {
-            botKey,
-            botId: null,
+            botKey: botId ? `bot:${botId}` : canonicalKey,
+            botId,
             displayName,
-            rounds: new Set(Array.isArray(nm.rounds) ? nm.rounds : [1]),
-            nodeIds: new Set(Array.isArray(nm.nodeIds) ? nm.nodeIds : []),
+            rounds: new Set(Array.isArray(raw.rounds) ? raw.rounds : []),
+            nodeIds: new Set(Array.isArray(raw.nodeIds) ? raw.nodeIds : []),
             llmCalls: 0,
             totalInputTokens: 0,
             totalOutputTokens: 0,
             cacheReadSum: 0,
             hasCacheRead: false,
             quality: 'exact',
-            models: []
+            modelsMap: new Map()
           }
-          byBot.set(botKey, acc)
+          byBot.set(canonicalKey, acc)
         } else {
-          for (const r of Array.isArray(nm.rounds) ? nm.rounds : []) acc.rounds.add(r)
-          for (const nid of Array.isArray(nm.nodeIds) ? nm.nodeIds : []) acc.nodeIds.add(nid)
+          if (!acc.botId && botId) {
+            acc.botId = botId
+            acc.botKey = `bot:${botId}`
+          }
+          for (const r of Array.isArray(raw.rounds) ? raw.rounds : []) acc.rounds.add(r)
+          for (const nid of Array.isArray(raw.nodeIds) ? raw.nodeIds : []) acc.nodeIds.add(nid)
         }
-        acc.llmCalls += nm.llmCalls ?? 0
-        acc.totalInputTokens += nm.totalInputTokens ?? 0
-        acc.totalOutputTokens += nm.totalOutputTokens ?? 0
-        if (typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)) {
-          acc.cacheReadSum += nm.cacheReadTokens
+
+        acc.llmCalls += raw.llmCalls ?? 0
+        acc.totalInputTokens += raw.totalInputTokens ?? 0
+        acc.totalOutputTokens += raw.totalOutputTokens ?? 0
+        if (typeof raw.cacheReadTokens === 'number' && Number.isFinite(raw.cacheReadTokens)) {
+          acc.cacheReadSum += raw.cacheReadTokens
           acc.hasCacheRead = true
         }
-        if (nm.quality === 'estimated') {
+        if (raw.quality === 'estimated') {
           acc.quality = 'estimated'
         }
-        const subScope =
-          nm.nodeLabel && nm.nodeLabel.includes('/')
-            ? [`Worker: ${nm.nodeLabel.split('/').slice(1).join('/')}`]
-            : []
-        const mInput = nm.totalInputTokens ?? 0
-        const mOutput = nm.totalOutputTokens ?? 0
-        const mCache =
-          typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)
-            ? nm.cacheReadTokens
-            : null
-        acc.models.push({
-          model: nm.model,
-          provider: nm.provider,
-          tier: nm.tier,
-          scopeLabels: subScope,
-          llmCalls: nm.llmCalls ?? 0,
-          totalInputTokens: mInput,
-          totalOutputTokens: mOutput,
-          cacheReadTokens: mCache,
-          cacheHitRate:
-            mCache !== null && mInput > 0 ? Math.round((mCache / mInput) * 1000) / 10 : null,
-          totalTokens: mInput + mOutput,
-          thinkingTokens: nm.thinkingTokens ?? null,
-          thinkingRatioPct: nm.thinkingRatioPct ?? null,
-          quality: nm.quality
-        })
+
+        for (const bm of Array.isArray(raw.models) ? raw.models : []) {
+          if (!bm || !bm.model) continue
+          const mKey = `${String(bm.provider || '').toLowerCase()}\0${bm.model}`
+          const mInput = bm.totalInputTokens ?? 0
+          const mOutput = bm.totalOutputTokens ?? 0
+          const mCache =
+            typeof bm.cacheReadTokens === 'number' && Number.isFinite(bm.cacheReadTokens)
+              ? bm.cacheReadTokens
+              : null
+          const existingM = acc.modelsMap.get(mKey)
+          if (!existingM) {
+            acc.modelsMap.set(mKey, {
+              model: bm.model,
+              provider: bm.provider,
+              tier: bm.tier || 'unknown',
+              scopeSet: new Set(Array.isArray(bm.scopeLabels) ? bm.scopeLabels.filter(Boolean) : []),
+              llmCalls: bm.llmCalls ?? 0,
+              totalInputTokens: mInput,
+              totalOutputTokens: mOutput,
+              cacheReadSum: mCache ?? 0,
+              hasCacheRead: mCache !== null,
+              thinkingSum: typeof bm.thinkingTokens === 'number' ? bm.thinkingTokens : 0,
+              hasNullThinking:
+                typeof bm.thinkingTokens !== 'number' || bm.quality === 'estimated',
+              quality: bm.quality || 'exact'
+            })
+          } else {
+            if ((TIER_RANK[bm.tier] ?? 0) > (TIER_RANK[existingM.tier] ?? 0)) {
+              existingM.tier = bm.tier
+            }
+            for (const sc of Array.isArray(bm.scopeLabels) ? bm.scopeLabels : []) {
+              if (sc) existingM.scopeSet.add(sc)
+            }
+            existingM.llmCalls += bm.llmCalls ?? 0
+            existingM.totalInputTokens += mInput
+            existingM.totalOutputTokens += mOutput
+            if (mCache !== null) {
+              existingM.cacheReadSum += mCache
+              existingM.hasCacheRead = true
+            }
+            if (typeof bm.thinkingTokens !== 'number' || bm.quality === 'estimated') {
+              existingM.hasNullThinking = true
+            } else {
+              existingM.thinkingSum += bm.thinkingTokens
+            }
+            if (bm.quality === 'estimated') {
+              existingM.quality = 'estimated'
+            }
+          }
+        }
       }
+
       return Array.from(byBot.values()).map((acc) => {
         const cacheReadTokens = acc.hasCacheRead ? acc.cacheReadSum : null
+        const models = Array.from(acc.modelsMap.values())
+          .map((mAcc) => {
+            const mCacheRead = mAcc.hasCacheRead ? mAcc.cacheReadSum : null
+            const thinkingTokens = mAcc.hasNullThinking ? null : mAcc.thinkingSum
+            return {
+              model: mAcc.model,
+              provider: mAcc.provider,
+              tier: mAcc.tier,
+              scopeLabels: Array.from(mAcc.scopeSet),
+              llmCalls: mAcc.llmCalls,
+              totalInputTokens: mAcc.totalInputTokens,
+              totalOutputTokens: mAcc.totalOutputTokens,
+              cacheReadTokens: mCacheRead,
+              cacheHitRate:
+                mCacheRead !== null && mAcc.totalInputTokens > 0
+                  ? Math.round((mCacheRead / mAcc.totalInputTokens) * 1000) / 10
+                  : null,
+              totalTokens: mAcc.totalInputTokens + mAcc.totalOutputTokens,
+              thinkingTokens,
+              thinkingRatioPct:
+                thinkingTokens !== null && mAcc.totalOutputTokens > 0
+                  ? Math.round((thinkingTokens / mAcc.totalOutputTokens) * 100)
+                  : null,
+              quality: mAcc.quality
+            }
+          })
+          .sort(
+            (x, y) =>
+              y.totalTokens - x.totalTokens ||
+              y.llmCalls - x.llmCalls ||
+              String(x.model).localeCompare(String(y.model))
+          )
+
         return {
           botKey: acc.botKey,
           botId: acc.botId,
@@ -3354,9 +3540,69 @@ export function createPanelController(options) {
               : null,
           totalTokens: acc.totalInputTokens + acc.totalOutputTokens,
           quality: acc.quality,
-          models: acc.models
+          models
         }
       })
+    }
+
+    /** @type {import('../src/protocol.ts').TokenBotSummary[]} */
+    const resolvedBotSummaries = (() => {
+      if (Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
+        return consolidateBotSummaries(detail.botSummaries)
+      }
+      if (!Array.isArray(detail.nodeModels) || detail.nodeModels.length === 0) {
+        return []
+      }
+      const rawFromModels = detail.nodeModels.map((nm) => {
+        const displayName =
+          (typeof nm.botDisplayName === 'string' && nm.botDisplayName.trim()) ||
+          String(nm.nodeLabel || '').split('/')[0] ||
+          String(nm.nodeLabel || 'Unknown')
+        const subScope =
+          nm.nodeLabel && nm.nodeLabel.includes('/')
+            ? [`Worker: ${nm.nodeLabel.split('/').slice(1).join('/')}`]
+            : []
+        const mInput = nm.totalInputTokens ?? 0
+        const mOutput = nm.totalOutputTokens ?? 0
+        const mCache =
+          typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)
+            ? nm.cacheReadTokens
+            : null
+        return {
+          botKey: nm.botKey || `name:${displayName}`,
+          botId: null,
+          displayName,
+          rounds: Array.isArray(nm.rounds) ? nm.rounds : [1],
+          nodeIds: Array.isArray(nm.nodeIds) ? nm.nodeIds : [],
+          llmCalls: nm.llmCalls ?? 0,
+          totalInputTokens: mInput,
+          totalOutputTokens: mOutput,
+          cacheReadTokens: mCache,
+          cacheHitRate:
+            mCache !== null && mInput > 0 ? Math.round((mCache / mInput) * 1000) / 10 : null,
+          totalTokens: mInput + mOutput,
+          quality: nm.quality,
+          models: [
+            {
+              model: nm.model,
+              provider: nm.provider,
+              tier: nm.tier,
+              scopeLabels: subScope,
+              llmCalls: nm.llmCalls ?? 0,
+              totalInputTokens: mInput,
+              totalOutputTokens: mOutput,
+              cacheReadTokens: mCache,
+              cacheHitRate:
+                mCache !== null && mInput > 0 ? Math.round((mCache / mInput) * 1000) / 10 : null,
+              totalTokens: mInput + mOutput,
+              thinkingTokens: nm.thinkingTokens ?? null,
+              thinkingRatioPct: nm.thinkingRatioPct ?? null,
+              quality: nm.quality
+            }
+          ]
+        }
+      })
+      return consolidateBotSummaries(rawFromModels)
     })()
 
     const totalInputVal = b?.totalInputTokens ?? 0
@@ -3384,25 +3630,66 @@ export function createPanelController(options) {
           ? `${approx}${overallCacheRate}%`
           : 'N/A'
 
+    const topKpiCells = [
+      {
+        key: 'kpiTotal',
+        isPrimary: true,
+        label: '总计（输入+输出）',
+        val: approx + formatCompactTokens(chainGrandTotalVal),
+        title: `点击查看口径说明（共 ${String(chainGrandTotalVal)} tokens）`
+      },
+      {
+        key: 'kpiInput',
+        isPrimary: false,
+        label: '整链总输入',
+        val: approx + formatCompactTokens(totalInputVal),
+        title: `点击查看口径说明（共 ${String(totalInputVal)} tokens）`
+      },
+      {
+        key: 'kpiCacheRead',
+        isPrimary: false,
+        label: '整链缓存命中 (cacheRead)',
+        val: chainCacheReadDisplay,
+        title: '点击查看 Prompt Cache 命中值与全量命中率口径说明'
+      },
+      {
+        key: 'kpiOutput',
+        isPrimary: false,
+        label: '整链总输出',
+        val: approx + formatCompactTokens(totalOutputVal),
+        title: `点击查看口径说明（共 ${String(totalOutputVal)} tokens）`
+      }
+    ]
+    const activeTopKpiExplainerHtml =
+      openMetric && topKpiCells.some((c) => c.key === openMetric)
+        ? renderExplainerPopoverHtml(cardKey, openMetric)
+        : ''
+
     const chainTotalsBarHtml = `
       <div class="drawer-chain-totals" role="group" aria-label="整链 Token 累计总览">
-        <div class="chain-total-cell is-primary" title="整链总计 = 整链总输入 + 整链总输出（共 ${escapeHtml(String(chainGrandTotalVal))} tokens，不做任何费用或货币换算）">
-          <span class="chain-total-label">总计（输入+输出）</span>
-          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(chainGrandTotalVal))}</span>
-        </div>
-        <div class="chain-total-cell" title="整链累计发送给模型的输入 Token（共 ${escapeHtml(String(totalInputVal))} tokens，含未缓存冷输入、缓存写入与缓存读取）">
-          <span class="chain-total-label">整链总输入</span>
-          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(totalInputVal))}</span>
-        </div>
-        <div class="chain-total-cell" title="整链累计命中 Prompt Cache 直接复用的输入 Token 绝对值（cacheRead）">
-          <span class="chain-total-label">整链缓存命中 (cacheRead)</span>
-          <span class="chain-total-val">${escapeHtml(chainCacheReadDisplay)}</span>
-        </div>
-        <div class="chain-total-cell" title="整链累计模型生成输出 Token（共 ${escapeHtml(String(totalOutputVal))} tokens，含可见输出与推理思考 Token）">
-          <span class="chain-total-label">整链总输出</span>
-          <span class="chain-total-val">${escapeHtml(approx + formatCompactTokens(totalOutputVal))}</span>
-        </div>
+        ${topKpiCells
+          .map(
+            (cell) => `
+          <button
+            type="button"
+            class="chain-total-cell ${cell.isPrimary ? 'is-primary' : ''} ${openMetric === cell.key ? 'is-active' : ''}"
+            data-action="toggle-metric-explainer"
+            data-card-key="${escapeHtml(cardKey)}"
+            data-metric-key="${cell.key}"
+            aria-expanded="${openMetric === cell.key ? 'true' : 'false'}"
+            title="${escapeHtml(cell.title)}"
+          >
+            <span class="chain-total-head">
+              <span class="chain-total-label">${escapeHtml(cell.label)}</span>
+              <span class="kpi-help-icon" aria-hidden="true">?</span>
+            </span>
+            <span class="chain-total-val">${escapeHtml(cell.val)}</span>
+          </button>
+        `
+          )
+          .join('')}
       </div>
+      ${activeTopKpiExplainerHtml}
     `
 
     const botBreakdownHtml =
@@ -3416,10 +3703,10 @@ export function createPanelController(options) {
             <div class="bot-breakdown-table">
               <div class="bot-breakdown-row is-header">
                 <span class="bot-col-name">Bot 节点</span>
-                <span class="bot-col-num" title="累计输入 Token">输入</span>
-                <span class="bot-col-num" title="累计输出 Token">输出</span>
-                <span class="bot-col-cache" title="Prompt Cache 命中绝对值及命中率（cacheRead / 输入）">缓存命中</span>
-                <span class="bot-col-num" title="合计 Token（输入 + 输出）">合计</span>
+                <span class="bot-col-num">输入</span>
+                <span class="bot-col-num">输出</span>
+                <span class="bot-col-cache">缓存命中</span>
+                <span class="bot-col-num">合计</span>
               </div>
               ${resolvedBotSummaries
                 .map((bs) => {
@@ -3438,13 +3725,25 @@ export function createPanelController(options) {
                     Array.isArray(bs.rounds) && bs.rounds.length > 1
                       ? `<span class="mono-tag" title="该 Bot 在本链路参与多轮接力/返修：${escapeHtml(bs.rounds.map((r) => `R${r}`).join(' + '))}">${escapeHtml(bs.rounds.map((r) => `R${r}`).join('·'))}</span>`
                       : ''
-                  const showModelDetails =
-                    Array.isArray(bs.models) &&
-                    (bs.models.length > 1 ||
-                      (bs.rounds && bs.rounds.length > 1) ||
-                      (bs.models.length === 1 && bs.models[0].model))
-                  const modelSubRowsHtml = showModelDetails
-                    ? `<div class="bot-model-sublist">${bs.models
+                  const validModels = Array.isArray(bs.models)
+                    ? bs.models.filter((m) => m && m.model)
+                    : []
+                  const isMultiModel = validModels.length > 1
+                  const singleModel = validModels.length === 1 ? validModels[0] : null
+                  const singleModelBadgeHtml = (() => {
+                    if (!singleModel) return ''
+                    const smTier = describeModelTier(singleModel.tier)
+                    const workerScopes = Array.isArray(singleModel.scopeLabels)
+                      ? singleModel.scopeLabels.filter((s) => s && !/^R\d+$/i.test(s))
+                      : []
+                    const scopeHtml =
+                      workerScopes.length > 0
+                        ? `<span class="bot-model-scope">${escapeHtml(workerScopes.join(' · '))}</span>`
+                        : ''
+                    return `<span class="bot-inline-model"><span class="mono-tag">${escapeHtml(singleModel.model)}</span><span class="tier-badge ${smTier.cls}">${smTier.label}</span>${scopeHtml}</span>`
+                  })()
+                  const modelSubRowsHtml = isMultiModel
+                    ? `<div class="bot-model-sublist">${validModels
                         .map((bm) => {
                           const bmApprox = bm.quality === 'estimated' ? '≈' : ''
                           const bmTier = describeModelTier(bm.tier)
@@ -3470,6 +3769,7 @@ export function createPanelController(options) {
                                 <span class="mono-tag">${escapeHtml(bm.model)}</span>
                                 <span class="tier-badge ${bmTier.cls}">${bmTier.label}</span>
                                 ${scopes}
+                                <span class="bot-calls-hint">${escapeHtml(String(bm.llmCalls ?? 0))} 次</span>
                               </span>
                               <span class="bot-model-stats">输入 ${escapeHtml(bmApprox + formatCompactTokens(bm.totalInputTokens ?? 0))} · 输出 ${escapeHtml(bmApprox + formatCompactTokens(bm.totalOutputTokens ?? 0))} · 缓存 ${escapeHtml(bmCacheStr)} · 合计 ${escapeHtml(bmApprox + formatCompactTokens(bmTotal))}</span>
                             </div>
@@ -3482,9 +3782,12 @@ export function createPanelController(options) {
                     <div class="bot-breakdown-group">
                       <div class="bot-breakdown-row">
                         <span class="bot-col-name">
-                          <strong>${escapeHtml(bs.displayName)}</strong>
-                          ${roundsTag}
-                          <span class="bot-calls-hint">${escapeHtml(String(bs.llmCalls ?? 0))} 次</span>
+                          <span class="bot-name-main">
+                            <strong>${escapeHtml(bs.displayName)}</strong>
+                            ${roundsTag}
+                            <span class="bot-calls-hint">${escapeHtml(String(bs.llmCalls ?? 0))} 次</span>
+                          </span>
+                          ${singleModelBadgeHtml}
                         </span>
                         <span class="bot-col-num">${escapeHtml(bApprox + formatCompactTokens(bs.totalInputTokens ?? 0))}</span>
                         <span class="bot-col-num">${escapeHtml(bApprox + formatCompactTokens(bs.totalOutputTokens ?? 0))}</span>
@@ -3572,8 +3875,20 @@ export function createPanelController(options) {
 
     const cachePillHtml =
       detail.cacheHitCount > 0
-        ? `<span class="source-pill is-cache-hit">⚡ 指纹缓存命中 (${detail.cacheHitCount})</span>`
+        ? `<button
+            type="button"
+            class="source-pill is-cache-hit is-help-trigger ${openMetric === 'fingerprintCache' ? 'is-active' : ''}"
+            data-action="toggle-metric-explainer"
+            data-card-key="${escapeHtml(cardKey)}"
+            data-metric-key="fingerprintCache"
+            aria-expanded="${openMetric === 'fingerprintCache' ? 'true' : 'false'}"
+            title="点击查看诊断引擎指纹缓存命中说明"
+          ><span>⚡ 指纹缓存命中 (${detail.cacheHitCount})</span><span class="kpi-help-icon" aria-hidden="true">?</span></button>`
         : ''
+    const headerMetaParts = [`共 ${String(b?.llmCalls ?? 0)} 次调用`]
+    if (resolvedBotSummaries.length > 0) {
+      headerMetaParts.push(`${String(resolvedBotSummaries.length)} 个 Bot 节点`)
+    }
 
     return `
       <section class="token-diag-drawer" aria-label="Token 诊断详情抽屉">
@@ -3581,7 +3896,7 @@ export function createPanelController(options) {
           <div class="drawer-title-group">
             <div class="drawer-title">
               <span>🔬 Token 健康度全景归因</span>
-              <span class="mono-tag">总计 ${escapeHtml(approx + formatCompactTokens(chainGrandTotalVal))} · 输入 ${escapeHtml(approx + formatCompactTokens(totalInputVal))}${resolvedChainCacheRead !== null ? `（缓存命中 ${escapeHtml(approx + formatCompactTokens(resolvedChainCacheRead))}）` : ''} · 输出 ${escapeHtml(approx + formatCompactTokens(totalOutputVal))}</span>
+              <span class="mono-tag">${escapeHtml(headerMetaParts.join(' · '))}</span>
             </div>
             <div class="source-pills">
               ${(detail.sources ?? []).map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join('')}
@@ -3599,6 +3914,7 @@ export function createPanelController(options) {
           </div>
         </div>
 
+        ${openMetric === 'fingerprintCache' ? renderExplainerPopoverHtml(cardKey, 'fingerprintCache') : ''}
         ${degradeBannerHtml}
         ${chainTotalsBarHtml}
         ${botBreakdownHtml}
@@ -5166,6 +5482,8 @@ export function createPanelController(options) {
         isRefreshing,
         actionNotice,
         isIntervalMenuOpen,
+        hasOpenMetricExplainer: Object.values(openExplainerByCardKey).some(Boolean),
+        openExplainerByCardKey: { ...openExplainerByCardKey },
         isAgentsMdModalOpen: Boolean(agentsMdModal),
         agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,

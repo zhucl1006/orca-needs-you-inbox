@@ -1437,6 +1437,20 @@ html.light .node-worker-badge {
   background: var(--ny-cyan-bg);
 }
 
+.source-pill.is-help-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.source-pill.is-help-trigger:hover,
+.source-pill.is-help-trigger.is-active {
+  border-color: var(--ny-cyan);
+  box-shadow: 0 0 0 1px var(--ny-cyan-border);
+}
+
 .degrade-banner {
   padding: 6px 8px;
   border-radius: 6px;
@@ -2665,7 +2679,6 @@ body.light .focus-toast {
   background: var(--ny-pill-bg);
   color: var(--ny-muted);
   border: 1px solid var(--ny-card-border);
-  cursor: help;
 }
 
 .inspector-token-pill strong {
@@ -2690,17 +2703,66 @@ body.light .focus-toast {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  width: 100%;
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--ny-card-bg);
   border: 1px solid var(--ny-card-border);
+  font: inherit;
+  text-align: left;
   min-width: 0;
-  cursor: help;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+
+.chain-total-cell:hover,
+.chain-total-cell.is-active {
+  border-color: var(--ny-cyan);
+  box-shadow: 0 0 0 1px var(--ny-cyan-border);
 }
 
 .chain-total-cell.is-primary {
   background: var(--ny-cyan-bg);
   border-color: var(--ny-cyan-border);
+}
+
+.chain-total-cell.is-primary:hover,
+.chain-total-cell.is-primary.is-active {
+  border-color: var(--ny-cyan);
+}
+
+.chain-total-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.kpi-help-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1px solid var(--ny-cyan-border);
+  background: var(--ny-cyan-bg);
+  color: var(--ny-cyan);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.chain-total-cell:hover .kpi-help-icon,
+.chain-total-cell.is-active .kpi-help-icon,
+.source-pill.is-help-trigger:hover .kpi-help-icon,
+.source-pill.is-help-trigger.is-active .kpi-help-icon {
+  background: var(--ny-cyan);
+  color: #0b1120;
 }
 
 .chain-total-label {
@@ -2784,10 +2846,19 @@ body.light .focus-toast {
 .bot-col-name {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 4px 6px;
   flex-wrap: wrap;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.bot-name-main,
+.bot-inline-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .bot-calls-hint {
