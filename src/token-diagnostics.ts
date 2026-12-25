@@ -3710,8 +3710,29 @@ export function createTokenDiagnosticsEngine(deps: {
         modelsMap: Map<string, BotModelAccum>
       }
       const botSummariesMap = new Map<string, BotSummaryAccum>()
-      const canonicalBotKeyByBotId = new Map<string, string>()
-      const canonicalBotKeyByName = new Map<string, string>()
+      const distinctBotIdsByName = new Map<string, Set<string>>()
+      for (const ev of evaluations) {
+        if (ev.summary.quality === 'unavailable' || ev.summary.llmCalls <= 0) {
+          continue
+        }
+        const aff = ev.candidate.affiliation
+        const baseName =
+          (
+            aff?.botDisplayName ||
+            ev.candidate.nodeLabel.split('/')[0] ||
+            ev.candidate.nodeLabel
+          ).trim() || 'Unknown'
+        const cleanBotId =
+          typeof aff?.botId === 'string' && aff.botId.trim() ? aff.botId.trim() : null
+        if (cleanBotId) {
+          let idSet = distinctBotIdsByName.get(baseName)
+          if (!idSet) {
+            idSet = new Set<string>()
+            distinctBotIdsByName.set(baseName, idSet)
+          }
+          idSet.add(cleanBotId)
+        }
+      }
       const validEvaluations: SessionEvaluation[] = []
       let cacheHitCount = 0
 
@@ -3778,17 +3799,15 @@ export function createTokenDiagnosticsEngine(deps: {
           ev.candidate.nodeLabel.split('/')[0] ||
           ev.candidate.nodeLabel
         ).trim() || 'Unknown'
-        const botId = aff?.botId ?? null
-        let botKey =
-          (botId ? canonicalBotKeyByBotId.get(botId) : undefined) ??
-          canonicalBotKeyByName.get(baseBotName)
-        if (!botKey) {
-          botKey = botId ? `bot:${botId}` : `name:${baseBotName}`
-        }
-        if (botId) {
-          canonicalBotKeyByBotId.set(botId, botKey)
-        }
-        canonicalBotKeyByName.set(baseBotName, botKey)
+        const rawBotId =
+          typeof aff?.botId === 'string' && aff.botId.trim() ? aff.botId.trim() : null
+        const knownBotIdsForName = distinctBotIdsByName.get(baseBotName)
+        const botId =
+          rawBotId ??
+          (knownBotIdsForName && knownBotIdsForName.size === 1
+            ? Array.from(knownBotIdsForName)[0]
+            : null)
+        const botKey = botId ? `bot:${botId}` : `name:${baseBotName}`
         const roundNum = aff?.round ?? 1
         const hopOrder = aff?.hopOrder ?? 9999
         const allRounds = allAffs.length > 0 ? allAffs.map((a) => a.round || 1) : [roundNum]

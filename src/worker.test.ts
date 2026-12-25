@@ -11084,6 +11084,123 @@ if (args[0] === 'bot' && args[1] === 'list') {
         sonnetModel!.scopeLabels?.includes('Worker: code-worker'),
         'collectPods rich worker scopeHint must not be shadowed by item_links dispatch'
       )
+
+      // QA-Round-1 Regression (B1-a): reverse-order unambiguous merge (botId: null arrives BEFORE botId: 'bot-lead')
+      // must still consolidate into 1 row with botKey 'bot:bot-lead' and leave ZERO 'name:lead-bot' residue in nodeModels!
+      const reverseDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-47-REV',
+        taskKey: 'PROJ-47-REV',
+        title: '逆序无 botId 先到归并校验',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'lead:r1-null',
+            roleKind: 'bot' as const,
+            botId: null,
+            displayName: 'lead-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-r2-47',
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'lead:r2-real',
+            roleKind: 'bot' as const,
+            botId: 'bot-lead',
+            displayName: 'lead-bot',
+            visualState: 'working' as const,
+            round: 2,
+            chatId: 'sess-lead-main-47',
+            chatAvailable: true,
+            handedOffAt: baseTime + 500,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 1_500
+      })
+      assert.equal(reverseDetail.botSummaries?.length, 1, 'reverse-order null->bot-lead must still merge into 1 row')
+      assert.equal(reverseDetail.botSummaries![0].botId, 'bot-lead')
+      assert.equal(reverseDetail.botSummaries![0].botKey, 'bot:bot-lead')
+      assert.equal(
+        reverseDetail.nodeModels.every((nm) => nm.botKey === 'bot:bot-lead'),
+        true,
+        'nodeModels must also carry canonical bot:bot-lead when botId:null node precedes botId:bot-lead node'
+      )
+
+      // QA-Round-1 Regression (B1-b): two DIFFERENT real botIds sharing the same displayName ('review-bot')
+      // + an ambiguous botId:null ('review-bot') MUST stay strictly isolated as 3 distinct rows!
+      const distinctSameNameDetail = await engine.diagnosePipeline({
+        pipelineKey: 'task:PROJ-47-DISTINCT',
+        taskKey: 'PROJ-47-DISTINCT',
+        title: '同名异 botId 强隔离与歧义项不误并校验',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'revA:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-real-alpha',
+            displayName: 'review-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-link-only-47', // 60k input (standalone session without item_links)
+            chatAvailable: true,
+            handedOffAt: baseTime,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'revB:1',
+            roleKind: 'bot' as const,
+            botId: 'bot-real-beta',
+            displayName: 'review-bot',
+            visualState: 'completed' as const,
+            round: 1,
+            chatId: 'sess-lead-shared-47', // 30k input
+            chatAvailable: true,
+            handedOffAt: baseTime + 500,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'revNull:1',
+            roleKind: 'bot' as const,
+            botId: null,
+            displayName: 'review-bot',
+            visualState: 'working' as const,
+            round: 1,
+            chatId: 'sess-lead-r2-47', // 20k input
+            chatAvailable: true,
+            handedOffAt: baseTime + 900,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTime + 1_500
+      })
+      assert.equal(
+        distinctSameNameDetail.botSummaries?.length,
+        3,
+        'bot-real-alpha, bot-real-beta, and ambiguous null-botId review-bot must remain 3 separate rows'
+      )
+      const alphaSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === 'bot-real-alpha')
+      const betaSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === 'bot-real-beta')
+      const nullSummary = distinctSameNameDetail.botSummaries!.find((b) => b.botId === null)
+      assert.ok(alphaSummary && betaSummary && nullSummary)
+      assert.equal(alphaSummary!.botKey, 'bot:bot-real-alpha')
+      assert.equal(alphaSummary!.totalInputTokens, 60_000)
+      assert.deepEqual(alphaSummary!.nodeIds, ['revA:1'])
+      assert.equal(betaSummary!.botKey, 'bot:bot-real-beta')
+      assert.equal(betaSummary!.totalInputTokens, 30_000)
+      assert.deepEqual(betaSummary!.nodeIds, ['revB:1'])
+      assert.equal(nullSummary!.botKey, 'name:review-bot')
+      assert.equal(nullSummary!.totalInputTokens, 20_000)
+      assert.deepEqual(nullSummary!.nodeIds, ['revNull:1'])
     } finally {
       await env.cleanup()
     }

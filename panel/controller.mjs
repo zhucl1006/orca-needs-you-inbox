@@ -2122,14 +2122,55 @@ export function createPanelController(options) {
       return null
     }
 
+    const cleanBotId = (/** @type {unknown} */ val) =>
+      typeof val === 'string' && val.trim() ? val.trim() : null
+    const cleanBotIdFromKey = (/** @type {unknown} */ key) =>
+      typeof key === 'string' && key.startsWith('bot:') && key.slice(4).trim()
+        ? key.slice(4).trim()
+        : null
+    const nodeCleanBotId = cleanBotId(node.botId)
+    const nodeCleanName = String(node.displayName || '').trim()
+    /** @type {Map<string, Set<string>>} */
+    const chainBotIdsByName = new Map()
+    for (const hop of chain ?? []) {
+      if (hop.roleKind !== 'bot') continue
+      const hId = cleanBotId(hop.botId)
+      const hName = String(hop.displayName || '').trim()
+      if (hId && hName) {
+        let s = chainBotIdsByName.get(hName)
+        if (!s) {
+          s = new Set()
+          chainBotIdsByName.set(hName, s)
+        }
+        s.add(hId)
+      }
+    }
+    const isNodeNameAmbiguousInChain = (chainBotIdsByName.get(nodeCleanName)?.size ?? 0) >= 2
+    const matchesSameBotWithoutConflict = (
+      /** @type {string | null} */ candBotId,
+      /** @type {string} */ candName
+    ) => {
+      if (nodeCleanBotId && candBotId) {
+        return nodeCleanBotId === candBotId
+      }
+      if (isNodeNameAmbiguousInChain) {
+        return false
+      }
+      return Boolean(nodeCleanName && candName.trim() === nodeCleanName)
+    }
+
     const sameBotHops = (chain ?? []).filter(
       (n) =>
         n.roleKind === 'bot' &&
-        ((node.botId && n.botId === node.botId) || n.displayName === node.displayName)
+        (n.nodeId === node.nodeId ||
+          matchesSameBotWithoutConflict(cleanBotId(n.botId), String(n.displayName || '')))
     )
     if (detail && Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
-      const byBot = detail.botSummaries.find(
-        (bs) => (node.botId && bs.botId === node.botId) || bs.displayName === node.displayName
+      const byBot = detail.botSummaries.find((bs) =>
+        matchesSameBotWithoutConflict(
+          cleanBotId(bs.botId) ?? cleanBotIdFromKey(bs.botKey),
+          String(bs.displayName || '')
+        )
       )
       if (byBot) {
         const hasNodeIds = Array.isArray(byBot.nodeIds)
@@ -2178,7 +2219,7 @@ export function createPanelController(options) {
           return nm.nodeIds.includes(node.nodeId)
         }
         const baseName = (nm.botDisplayName || nm.nodeLabel || '').split('/')[0]
-        return baseName === node.displayName
+        return matchesSameBotWithoutConflict(cleanBotIdFromKey(nm.botKey), baseName)
       })
       if (matchedModels.length > 0 && sameBotHops.length <= 1) {
         let llmCalls = 0
@@ -3378,32 +3419,58 @@ export function createPanelController(options) {
      * @returns {import('../src/protocol.ts').TokenBotSummary[]}
      */
     const consolidateBotSummaries = (rawSummaries) => {
+      /** @param {any} entry */
+      const resolveRawBotId = (entry) => {
+        if (typeof entry?.botId === 'string' && entry.botId.trim()) {
+          return entry.botId.trim()
+        }
+        if (
+          typeof entry?.botKey === 'string' &&
+          entry.botKey.startsWith('bot:') &&
+          entry.botKey.slice(4).trim()
+        ) {
+          return entry.botKey.slice(4).trim()
+        }
+        return null
+      }
+
+      /** @type {Map<string, Set<string>>} */
+      const distinctBotIdsByName = new Map()
+      for (const raw of rawSummaries) {
+        if (!raw) continue
+        const displayName =
+          (typeof raw.displayName === 'string' && raw.displayName.trim()) || 'Unknown'
+        const rawBotId = resolveRawBotId(raw)
+        if (rawBotId) {
+          let idSet = distinctBotIdsByName.get(displayName)
+          if (!idSet) {
+            idSet = new Set()
+            distinctBotIdsByName.set(displayName, idSet)
+          }
+          idSet.add(rawBotId)
+        }
+      }
+
       /** @type {Map<string, any>} */
       const byBot = new Map()
-      /** @type {Map<string, string>} */
-      const keyByBotId = new Map()
-      /** @type {Map<string, string>} */
-      const keyByName = new Map()
 
       for (const raw of rawSummaries) {
         if (!raw) continue
         const displayName =
           (typeof raw.displayName === 'string' && raw.displayName.trim()) || 'Unknown'
-        const botId = typeof raw.botId === 'string' && raw.botId.trim() ? raw.botId.trim() : null
-        let canonicalKey =
-          (botId ? keyByBotId.get(botId) : undefined) ?? keyByName.get(displayName)
-        if (!canonicalKey) {
-          canonicalKey = botId ? `bot:${botId}` : raw.botKey || `name:${displayName}`
-        }
-        if (botId) {
-          keyByBotId.set(botId, canonicalKey)
-        }
-        keyByName.set(displayName, canonicalKey)
+        const rawBotId = resolveRawBotId(raw)
+        const knownIdsForName = distinctBotIdsByName.get(displayName)
+        const botId =
+          rawBotId ??
+          (knownIdsForName && knownIdsForName.size === 1
+            ? Array.from(knownIdsForName)[0]
+            : null)
+        const canonicalKey = botId ? `bot:${botId}` : `name:${displayName}`
 
         let acc = byBot.get(canonicalKey)
         if (!acc) {
           acc = {
-            botKey: botId ? `bot:${botId}` : canonicalKey,
+            botKey: canonicalKey,
             botId,
             displayName,
             rounds: new Set(Array.isArray(raw.rounds) ? raw.rounds : []),
@@ -3568,9 +3635,13 @@ export function createPanelController(options) {
           typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)
             ? nm.cacheReadTokens
             : null
+        const inferredBotId =
+          typeof nm.botKey === 'string' && nm.botKey.startsWith('bot:') && nm.botKey.slice(4).trim()
+            ? nm.botKey.slice(4).trim()
+            : null
         return {
-          botKey: nm.botKey || `name:${displayName}`,
-          botId: null,
+          botKey: inferredBotId ? `bot:${inferredBotId}` : nm.botKey || `name:${displayName}`,
+          botId: inferredBotId,
           displayName,
           rounds: Array.isArray(nm.rounds) ? nm.rounds : [1],
           nodeIds: Array.isArray(nm.nodeIds) ? nm.nodeIds : [],
@@ -5270,8 +5341,13 @@ export function createPanelController(options) {
       if (!cardKey || !metricKey || !METRIC_EXPLAINERS[metricKey]) {
         return
       }
-      openExplainerByCardKey[cardKey] =
-        openExplainerByCardKey[cardKey] === metricKey ? null : metricKey
+      const isClosingCurrent = openExplainerByCardKey[cardKey] === metricKey
+      for (const k of Object.keys(openExplainerByCardKey)) {
+        delete openExplainerByCardKey[k]
+      }
+      if (!isClosingCurrent) {
+        openExplainerByCardKey[cardKey] = metricKey
+      }
       notifyRender()
     },
 

@@ -12,10 +12,21 @@ export function bootstrapPanel() {
   }
 
   let isComposing = false
+  /** @type {{ cardKey: string; metricKey: string } | null} */
+  let pendingExplainerFocus = null
 
   /**
-   * Updates the DOM while preserving active `<textarea>` focus, selection range, and scroll offset
-   * across background 15-second `inbox.updated` broadcasts.
+   * @param {string} raw
+   * @returns {string}
+   */
+  const escapeCssAttr = (raw) =>
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(raw)
+      : String(raw).replace(/["\\]/g, '\\$&')
+
+  /**
+   * Updates the DOM while preserving active `<textarea>` or explainer-trigger focus, selection range,
+   * and scroll offset across interactive toggles and background 15-second `inbox.updated` broadcasts.
    * @param {string} html
    */
   const renderToDom = (html) => {
@@ -26,6 +37,9 @@ export function bootstrapPanel() {
     const activeEl = document.activeElement
     /** @type {{ uid: string; start: number | null; end: number | null; scrollTop: number } | null} */
     let activeDraftState = null
+    /** @type {{ cardKey: string; metricKey: string } | null} */
+    let explainerFocusTarget = pendingExplainerFocus
+    pendingExplainerFocus = null
 
     if (activeEl instanceof HTMLTextAreaElement && activeEl.dataset.draftUid) {
       activeDraftState = {
@@ -34,12 +48,23 @@ export function bootstrapPanel() {
         end: activeEl.selectionEnd,
         scrollTop: activeEl.scrollTop
       }
+    } else if (
+      !explainerFocusTarget &&
+      activeEl instanceof HTMLElement &&
+      activeEl.dataset?.action === 'toggle-metric-explainer' &&
+      activeEl.dataset.cardKey &&
+      activeEl.dataset.metricKey
+    ) {
+      explainerFocusTarget = {
+        cardKey: activeEl.dataset.cardKey,
+        metricKey: activeEl.dataset.metricKey
+      }
     }
 
     root.innerHTML = html
 
     if (activeDraftState) {
-      const selector = `textarea[data-draft-uid="${CSS.escape(activeDraftState.uid)}"]`
+      const selector = `textarea[data-draft-uid="${escapeCssAttr(activeDraftState.uid)}"]`
       const restored = root.querySelector(selector)
       if (restored instanceof HTMLTextAreaElement && !restored.disabled) {
         restored.focus({ preventScroll: true })
@@ -51,6 +76,12 @@ export function bootstrapPanel() {
           }
         }
         restored.scrollTop = activeDraftState.scrollTop
+      }
+    } else if (explainerFocusTarget) {
+      const btnSelector = `button[data-action="toggle-metric-explainer"][data-card-key="${escapeCssAttr(explainerFocusTarget.cardKey)}"][data-metric-key="${escapeCssAttr(explainerFocusTarget.metricKey)}"]`
+      const restoredBtn = root.querySelector(btnSelector)
+      if (restoredBtn instanceof HTMLElement && !(/** @type {any} */ (restoredBtn).disabled)) {
+        restoredBtn.focus({ preventScroll: true })
       }
     }
 
@@ -99,6 +130,16 @@ export function bootstrapPanel() {
     }
   })
 
+  const captureOpenExplainerFocusTarget = () => {
+    const openMap = ctrl.getState().openExplainerByCardKey ?? {}
+    for (const [cardKey, metricKey] of Object.entries(openMap)) {
+      if (cardKey && typeof metricKey === 'string' && metricKey) {
+        return { cardKey, metricKey }
+      }
+    }
+    return null
+  }
+
   const onDocumentKeyDown = (/** @type {KeyboardEvent} */ ev) => {
     if (ev.key === 'Escape') {
       if (ctrl.getState().hasAgentsMdPreviewModal) {
@@ -118,6 +159,7 @@ export function bootstrapPanel() {
       }
       if (ctrl.getState().hasOpenMetricExplainer) {
         ev.preventDefault()
+        pendingExplainerFocus = captureOpenExplainerFocusTarget()
         ctrl.closeMetricExplainer()
       }
     }
@@ -372,6 +414,7 @@ export function bootstrapPanel() {
 
     if (action === 'close-metric-explainer') {
       ev.preventDefault()
+      pendingExplainerFocus = captureOpenExplainerFocusTarget()
       ctrl.closeMetricExplainer()
       return
     }

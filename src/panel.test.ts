@@ -5581,4 +5581,597 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       g.orca = prevOrca
     }
   })
+
+  test('BUG-47 QA-Round-1 Regression (B1 & B2): isolates distinct real botIds sharing displayName, isolates ambiguous null-botId, merges reverse-order null->botId, enforces cross-card explainer mutex, and preserves/returns keyboard focus across innerHTML re-renders', async () => {
+    const NOW = 1_700_650_000_000
+
+    const cardA = makeItem({
+      uid: 'uid-qa-a',
+      number: 51,
+      taskKey: 'PROJ-47A',
+      pipelineKey: 'task:PROJ-47A',
+      title: '[PROJ-47A] 同名异 Bot 隔离与焦点保持',
+      botId: 'bot-a',
+      botName: 'review-bot',
+      relayChain: [
+        {
+          nodeId: 'a:1',
+          roleKind: 'bot',
+          botId: 'bot-a',
+          displayName: 'review-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'sess-a-47',
+          chatAvailable: true,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: null,
+          links: []
+        },
+        {
+          nodeId: 'b:1',
+          roleKind: 'bot',
+          botId: 'bot-b',
+          displayName: 'review-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'sess-b-47',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          links: []
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-47A',
+        tone: 'healthy',
+        isEstimated: false,
+        llmCalls: 3,
+        peakNodeCalls: 1,
+        peakNodeLabel: 'review-bot',
+        totalInputTokens: 90_000,
+        totalOutputTokens: 3_500,
+        totalCacheReadTokens: 70_000,
+        peakContextTokens: 50_000,
+        over200kCalls: 0,
+        cacheHitRate: 77.8,
+        spikeCount: 0,
+        alerts: []
+      }
+    })
+
+    const cardB = makeItem({
+      uid: 'uid-qa-b',
+      number: 52,
+      taskKey: 'PROJ-47B',
+      pipelineKey: 'task:PROJ-47B',
+      title: '[PROJ-47B] 逆序归并与 nodeModels 回退隔离',
+      botId: 'bot-lead',
+      botName: 'lead-bot',
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-47B',
+        tone: 'healthy',
+        isEstimated: false,
+        llmCalls: 4,
+        peakNodeCalls: 2,
+        peakNodeLabel: 'lead-bot',
+        totalInputTokens: 110_000,
+        totalOutputTokens: 5_000,
+        totalCacheReadTokens: 85_000,
+        peakContextTokens: 60_000,
+        over200kCalls: 0,
+        cacheHitRate: 77.3,
+        spikeCount: 0,
+        alerts: []
+      }
+    })
+
+    // Detail A: two distinct real botIds ('bot-a' & 'bot-b') both named 'review-bot' + 1 ambiguous null-botId 'review-bot'
+    // Also omits nodeIds on bot-a and relayNodeSummaries to verify Node Inspector legacy fallback refuses cross-botId match onto bot-b!
+    const detailA: PipelineTokenDiagnosisDetail = {
+      pipelineKey: 'task:PROJ-47A',
+      taskKey: 'PROJ-47A',
+      title: 'PROJ-47A',
+      badge: cardA.tokenBadge!,
+      sources: ['Claude'],
+      cacheHitCount: 1,
+      totalSessionsCount: 3,
+      degradedNodes: [],
+      nodeOver200kBreakdown: [],
+      nodeCallsBreakdown: [],
+      cacheBreakpoints: [],
+      spikes: [],
+      nodeModels: [],
+      optimizationPrompt: '',
+      botSummaries: [
+        {
+          botKey: 'bot:bot-a',
+          botId: 'bot-a',
+          displayName: 'review-bot',
+          rounds: [1],
+          nodeIds: ['a:1'],
+          llmCalls: 1,
+          totalInputTokens: 50_000,
+          totalOutputTokens: 2_000,
+          cacheReadTokens: 40_000,
+          cacheHitRate: 80,
+          totalTokens: 52_000,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-opus-4-6',
+              provider: 'claude',
+              tier: 'heavy',
+              llmCalls: 1,
+              totalInputTokens: 50_000,
+              totalOutputTokens: 2_000,
+              cacheReadTokens: 40_000,
+              cacheHitRate: 80,
+              totalTokens: 52_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'bot:bot-b',
+          botId: 'bot-b',
+          displayName: 'review-bot',
+          rounds: [1],
+          nodeIds: ['b:1'],
+          llmCalls: 1,
+          totalInputTokens: 30_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 25_000,
+          cacheHitRate: 83.3,
+          totalTokens: 31_000,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-sonnet-4-6',
+              provider: 'claude',
+              tier: 'standard',
+              llmCalls: 1,
+              totalInputTokens: 30_000,
+              totalOutputTokens: 1_000,
+              cacheReadTokens: 25_000,
+              cacheHitRate: 83.3,
+              totalTokens: 31_000,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        },
+        {
+          botKey: 'name:review-bot',
+          botId: null,
+          displayName: 'review-bot',
+          rounds: [1],
+          nodeIds: [],
+          llmCalls: 1,
+          totalInputTokens: 10_000,
+          totalOutputTokens: 500,
+          cacheReadTokens: 5_000,
+          cacheHitRate: 50,
+          totalTokens: 10_500,
+          quality: 'exact',
+          models: [
+            {
+              model: 'claude-haiku-4-5',
+              provider: 'claude',
+              tier: 'light',
+              llmCalls: 1,
+              totalInputTokens: 10_000,
+              totalOutputTokens: 500,
+              cacheReadTokens: 5_000,
+              cacheHitRate: 50,
+              totalTokens: 10_500,
+              thinkingTokens: null,
+              thinkingRatioPct: null,
+              quality: 'exact'
+            }
+          ]
+        }
+      ]
+    }
+
+    // Detail B: nodeModels-only fallback (no botSummaries) containing:
+    // - reverse-order lead-bot: name:lead-bot FIRST, then bot:bot-lead SECOND -> must merge into 1 lead-bot row!
+    // - two distinct real botIds in nodeModels (bot:bot-x & bot:bot-y) sharing botDisplayName 'helper-bot' -> must remain 2 rows!
+    const detailB: PipelineTokenDiagnosisDetail = {
+      pipelineKey: 'task:PROJ-47B',
+      taskKey: 'PROJ-47B',
+      title: 'PROJ-47B',
+      badge: cardB.tokenBadge!,
+      sources: ['Claude'],
+      cacheHitCount: 0,
+      totalSessionsCount: 4,
+      degradedNodes: [],
+      nodeOver200kBreakdown: [],
+      nodeCallsBreakdown: [],
+      cacheBreakpoints: [],
+      spikes: [],
+      optimizationPrompt: '',
+      nodeModels: [
+        {
+          nodeLabel: 'lead-bot/worker-1',
+          botKey: 'name:lead-bot',
+          botDisplayName: 'lead-bot',
+          provider: 'claude',
+          model: 'claude-haiku-4-5',
+          tier: 'light',
+          llmCalls: 1,
+          totalInputTokens: 20_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 15_000,
+          cacheHitRate: 75,
+          totalTokens: 21_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'lead-bot',
+          botKey: 'bot:bot-lead',
+          botDisplayName: 'lead-bot',
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          tier: 'heavy',
+          llmCalls: 1,
+          totalInputTokens: 40_000,
+          totalOutputTokens: 2_000,
+          cacheReadTokens: 30_000,
+          cacheHitRate: 75,
+          totalTokens: 42_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'helper-bot',
+          botKey: 'bot:bot-x',
+          botDisplayName: 'helper-bot',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          tier: 'standard',
+          llmCalls: 1,
+          totalInputTokens: 30_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 25_000,
+          cacheHitRate: 83.3,
+          totalTokens: 31_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        },
+        {
+          nodeLabel: 'helper-bot',
+          botKey: 'bot:bot-y',
+          botDisplayName: 'helper-bot',
+          provider: 'claude',
+          model: 'claude-sonnet-4-6',
+          tier: 'standard',
+          llmCalls: 1,
+          totalInputTokens: 20_000,
+          totalOutputTokens: 1_000,
+          cacheReadTokens: 15_000,
+          cacheHitRate: 75,
+          totalTokens: 21_000,
+          thinkingTokens: null,
+          thinkingRatioPct: null,
+          quality: 'exact',
+          sourceHint: null,
+          tierHint: null
+        }
+      ]
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => makeSnapshot({ items: [cardA, cardB] }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': (input: any) =>
+          input?.pipelineKey === 'task:PROJ-47B' ? detailB : detailA,
+        'inbox.getAgentsMdContext': () => ({
+          repos: [],
+          defaultRepoId: null,
+          diagnosticRules: []
+        })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Open both Card A and Card B drawers simultaneously
+    await ctrl.toggleTokenDrawer('needs:uid-qa-a', 'task:PROJ-47A')
+    await ctrl.toggleTokenDrawer('needs:uid-qa-b', 'task:PROJ-47B')
+    await flushMicrotasks()
+
+    // Extract Card A and Card B HTML slices independently of card sort order
+    const extractCardHtml = (full: string, cardKey: string) => {
+      const marker = `data-card-key="${cardKey}"`
+      const start = full.indexOf(marker)
+      assert.ok(start >= 0, `card ${cardKey} must render`)
+      const end = full.indexOf('</article>', start)
+      return end >= 0 ? full.slice(start, end) : full.slice(start)
+    }
+    const cardASlice = extractCardHtml(html, 'needs:uid-qa-a')
+    const cardBSlice = extractCardHtml(html, 'needs:uid-qa-b')
+
+    // B1 check on Card A: bot-a, bot-b, and ambiguous name:review-bot render as 3 separate groups!
+    assert.equal(
+      cardASlice.split('<div class="bot-breakdown-group">').length - 1,
+      3,
+      'bot-a, bot-b, and ambiguous null-botId review-bot must stay 3 separate rows in Card A'
+    )
+    // Node Inspector on selected b:1 ('bot-b') must render bot-b (31.0k total) and NOT match bot-a (52.0k) via displayName!
+    assert.match(
+      cardASlice,
+      /inspector-token-summary[\s\S]*?合计 <strong>31\.0k<\/strong>/,
+      'selected node b:1 (bot-b) must resolve bot-b 31.0k instead of matching bot-a 52.0k by displayName'
+    )
+
+    // B1 check on Card B (nodeModels fallback): reverse-order lead-bot merges into 1 row (60.0k input), while bot:bot-x & bot:bot-y stay 2 rows -> 3 groups total!
+    assert.equal(
+      cardBSlice.split('<div class="bot-breakdown-group">').length - 1,
+      3,
+      'nodeModels fallback must merge reverse-order null+bot-lead into 1 row while isolating bot:bot-x and bot:bot-y'
+    )
+    assert.ok(cardBSlice.includes('60.0k'), 'reverse-order lead-bot sums 20k + 40k = 60.0k input')
+
+    // B2 check 1: Cross-card mutual exclusion on toggleMetricExplainer
+    ctrl.toggleMetricExplainer('needs:uid-qa-a', 'kpiTotal')
+    assert.deepEqual(ctrl.getState().openExplainerByCardKey, { 'needs:uid-qa-a': 'kpiTotal' })
+    ctrl.toggleMetricExplainer('needs:uid-qa-b', 'kpiInput')
+    assert.deepEqual(
+      ctrl.getState().openExplainerByCardKey,
+      { 'needs:uid-qa-b': 'kpiInput' },
+      'opening explainer on Card B must close Card A explainer'
+    )
+    assert.equal(
+      (html.match(/class="explainer-popover"/g) ?? []).length,
+      1,
+      'only 1 explainer-popover may be open across cards'
+    )
+    ctrl.dispose()
+
+    // B2 check 2: Keyboard focus preservation across root.innerHTML re-render & focus return on Esc / close button in app.mjs
+    class FocusableMockElement {
+      tagName: string
+      dataset: Record<string, string>
+      disabled = false
+      constructor(tagName = 'BUTTON', dataset: Record<string, string> = {}) {
+        this.tagName = tagName
+        this.dataset = dataset
+      }
+      focus() {
+        mockDoc.activeElement = this
+      }
+      closest(selector: string): FocusableMockElement | null {
+        if (selector === '[data-action]' && this.dataset.action) return this
+        if (
+          selector === '[data-action="toggle-metric-explainer"]' &&
+          this.dataset.action === 'toggle-metric-explainer'
+        ) {
+          return this
+        }
+        if (
+          selector === '[data-action="close-metric-explainer"]' &&
+          this.dataset.action === 'close-metric-explainer'
+        ) {
+          return this
+        }
+        return null
+      }
+    }
+
+    const rootListeners = new Map<string, Array<(ev: any) => void>>()
+    const docListeners = new Map<string, Array<(ev: any) => void>>()
+    const winListeners = new Map<string, Array<(ev: any) => void>>()
+    let currentTriggerInstances = new Map<string, FocusableMockElement>()
+
+    const mockDoc: Record<string, any> = {
+      visibilityState: 'visible',
+      activeElement: null as FocusableMockElement | null,
+      getElementById(id: string) {
+        return id === 'app' ? mockRoot : null
+      },
+      addEventListener(type: string, cb: (ev: any) => void) {
+        const arr = docListeners.get(type) ?? []
+        arr.push(cb)
+        docListeners.set(type, arr)
+      },
+      removeEventListener(type: string, cb: (ev: any) => void) {
+        docListeners.set(
+          type,
+          (docListeners.get(type) ?? []).filter((fn) => fn !== cb)
+        )
+      }
+    }
+
+    let rawHtml = ''
+    const mockRoot = Object.assign(new FocusableMockElement('DIV'), {
+      innerHTML: '',
+      style: { setProperty() {} },
+      querySelector(sel: string) {
+        const match = sel.match(
+          /data-action="toggle-metric-explainer"\].*data-card-key="([^"]+)".*data-metric-key="([^"]+)"/
+        )
+        if (match) {
+          return currentTriggerInstances.get(`${match[1]}::${match[2]}`) ?? null
+        }
+        return null
+      },
+      querySelectorAll() {
+        return []
+      },
+      addEventListener(type: string, cb: (ev: any) => void) {
+        const arr = rootListeners.get(type) ?? []
+        arr.push(cb)
+        rootListeners.set(type, arr)
+      }
+    })
+    Object.defineProperty(mockRoot, 'innerHTML', {
+      get() {
+        return rawHtml
+      },
+      set(nextHtml: string) {
+        rawHtml = nextHtml
+        // Simulate real browser behavior: setting innerHTML detaches activeElement inside root (resets focus to body/null)
+        // and creates fresh DOM button instances for every toggle-metric-explainer in nextHtml!
+        mockDoc.activeElement = null
+        currentTriggerInstances = new Map()
+        const tagRegex = /<button\b([^>]*)>/g
+        let m: RegExpExecArray | null
+        while ((m = tagRegex.exec(nextHtml)) !== null) {
+          const attrs = m[1]
+          if (!attrs.includes('data-action="toggle-metric-explainer"')) continue
+          const cMatch = attrs.match(/data-card-key="([^"]+)"/)
+          const mMatch = attrs.match(/data-metric-key="([^"]+)"/)
+          if (cMatch && mMatch) {
+            currentTriggerInstances.set(
+              `${cMatch[1]}::${mMatch[1]}`,
+              new FocusableMockElement('BUTTON', {
+                action: 'toggle-metric-explainer',
+                cardKey: cMatch[1],
+                metricKey: mMatch[1]
+              })
+            )
+          }
+        }
+      }
+    })
+
+    const g = globalThis as Record<string, any>
+    const saved = {
+      document: g.document,
+      window: g.window,
+      Element: g.Element,
+      HTMLElement: g.HTMLElement,
+      HTMLTextAreaElement: g.HTMLTextAreaElement,
+      HTMLInputElement: g.HTMLInputElement,
+      HTMLSelectElement: g.HTMLSelectElement,
+      HTMLButtonElement: g.HTMLButtonElement,
+      orca: g.orca
+    }
+
+    try {
+      g.Element = FocusableMockElement
+      g.HTMLElement = FocusableMockElement
+      g.HTMLTextAreaElement = class extends FocusableMockElement {}
+      g.HTMLInputElement = class extends FocusableMockElement {}
+      g.HTMLSelectElement = class extends FocusableMockElement {}
+      g.HTMLButtonElement = class extends FocusableMockElement {}
+      g.orca = bridge.orcaApi
+      g.document = mockDoc
+      g.window = {
+        scrollY: 0,
+        scrollTo() {},
+        addEventListener(type: string, cb: (ev: any) => void) {
+          const arr = winListeners.get(type) ?? []
+          arr.push(cb)
+          winListeners.set(type, arr)
+        }
+      }
+
+      const { bootstrapPanel } = await import('../panel/app.mjs')
+      bootstrapPanel()
+      await flushMicrotasks()
+
+      const fireClick = (target: FocusableMockElement) => {
+        const ev = { target, preventDefault() {} }
+        for (const cb of rootListeners.get('click') ?? []) cb(ev)
+        for (const cb of docListeners.get('click') ?? []) cb(ev)
+      }
+
+      // Open Card A drawer
+      fireClick(
+        new FocusableMockElement('BUTTON', {
+          action: 'toggle-token-drawer',
+          cardKey: 'needs:uid-qa-a',
+          pipelineKey: 'task:PROJ-47A'
+        })
+      )
+      await flushMicrotasks()
+
+      // 1) Keyboard user focuses kpiTotal button and presses Enter/Space (fires click on focused button)
+      const initialKpiBtn = currentTriggerInstances.get('needs:uid-qa-a::kpiTotal')
+      assert.ok(initialKpiBtn, 'kpiTotal button instance must exist')
+      initialKpiBtn!.focus()
+      assert.equal(mockDoc.activeElement, initialKpiBtn)
+
+      fireClick(initialKpiBtn!)
+      assert.ok(rawHtml.includes('总计（输入+输出）口径说明'), 'Enter/Space opens kpiTotal explainer')
+      const reRenderedKpiBtn = currentTriggerInstances.get('needs:uid-qa-a::kpiTotal')
+      assert.ok(reRenderedKpiBtn && reRenderedKpiBtn !== initialKpiBtn, 'innerHTML created fresh button node')
+      assert.equal(
+        mockDoc.activeElement,
+        reRenderedKpiBtn,
+        'renderToDom MUST restore keyboard focus onto the newly rendered kpiTotal trigger button'
+      )
+
+      // 2) Keyboard user presses Enter/Space AGAIN on the currently focused button -> collapses & keeps focus!
+      fireClick(mockDoc.activeElement!)
+      assert.equal(rawHtml.includes('class="explainer-popover"'), false, 'second Enter/Space collapses explainer')
+      assert.equal(
+        mockDoc.activeElement,
+        currentTriggerInstances.get('needs:uid-qa-a::kpiTotal'),
+        'focus remains on kpiTotal trigger button after collapsing'
+      )
+
+      // 3) Open fingerprintCache explainer, move focus away (e.g. inside popover), press Escape -> closes & returns focus to fingerprintCache trigger!
+      const fpBtn = currentTriggerInstances.get('needs:uid-qa-a::fingerprintCache')!
+      fpBtn.focus()
+      fireClick(fpBtn)
+      assert.ok(rawHtml.includes('诊断引擎指纹缓存命中说明'))
+      mockDoc.activeElement = new FocusableMockElement('DIV') // focus moved off trigger
+      for (const cb of docListeners.get('keydown') ?? []) {
+        cb({ key: 'Escape', preventDefault() {} })
+      }
+      assert.equal(rawHtml.includes('class="explainer-popover"'), false)
+      assert.equal(
+        mockDoc.activeElement,
+        currentTriggerInstances.get('needs:uid-qa-a::fingerprintCache'),
+        'Escape must return keyboard focus to the fingerprintCache trigger button'
+      )
+
+      // 4) Open kpiCacheRead explainer, activate close-metric-explainer ("收起 ✕") -> closes & returns focus to kpiCacheRead trigger!
+      const cacheBtn = currentTriggerInstances.get('needs:uid-qa-a::kpiCacheRead')!
+      cacheBtn.focus()
+      fireClick(cacheBtn)
+      assert.ok(rawHtml.includes('整链缓存命中 (cacheRead) 口径说明'))
+      const closeBtn = new FocusableMockElement('BUTTON', {
+        action: 'close-metric-explainer',
+        cardKey: 'needs:uid-qa-a'
+      })
+      closeBtn.focus()
+      fireClick(closeBtn)
+      assert.equal(rawHtml.includes('class="explainer-popover"'), false)
+      assert.equal(
+        mockDoc.activeElement,
+        currentTriggerInstances.get('needs:uid-qa-a::kpiCacheRead'),
+        'activating close-metric-explainer must return keyboard focus to the kpiCacheRead trigger button'
+      )
+
+      for (const cb of winListeners.get('pagehide') ?? []) cb({})
+    } finally {
+      Object.assign(g, saved)
+    }
+  })
 })
