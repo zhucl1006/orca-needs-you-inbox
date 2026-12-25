@@ -10331,4 +10331,401 @@ if (args[0] === 'bot' && args[1] === 'list') {
       await env.cleanup()
     }
   })
+
+  test('BUG-46 (AC-01, AC-02 & AC-03): cross-taskKey umbrella item merges strongly-attributed child worktree pods into 1 active card with branch badge, deduplicates Stage 3 occupied items, and isolates unrelated taskKey worktrees', () => {
+    const nowMs = 1_700_500_000_000
+    const bots = [
+      { id: 'bot-pm', name: 'pm-bot', paused: false },
+      { id: 'bot-lead', name: 'lead-bot', paused: false },
+      { id: 'bot-dev', name: 'dev-bot', paused: false }
+    ]
+
+    const chatsByBotId = new Map([
+      [
+        'bot-pm',
+        [
+          {
+            id: 'chat-pm-req32',
+            title: '[PROJ-REQ-32] 报表口径治理专项',
+            home: false,
+            closed: true,
+            lastActivityAt: nowMs - 120_000
+          }
+        ]
+      ],
+      [
+        'bot-lead',
+        [
+          {
+            id: 'chat-lead-home',
+            title: 'Home',
+            home: true,
+            closed: false,
+            lastActivityAt: nowMs - 10_000
+          },
+          {
+            id: 'chat-lead-344',
+            title: '[PROJ-REQ-32] 统筹报表治理与缺陷清零',
+            home: false,
+            closed: false,
+            lastActivityAt: nowMs - 5_000
+          }
+        ]
+      ]
+    ])
+
+    const umbrellaItem344 = makeRawItem({
+      uid: 'uid-lead-344',
+      number: 344,
+      status: 'waiting',
+      title: '[PROJ-REQ-32] 统筹报表治理与缺陷清零',
+      chat: {
+        id: 'chat-lead-344',
+        kind: 'chat',
+        title: '[PROJ-REQ-32] 统筹报表治理与缺陷清零'
+      },
+      wait: 'Waiting on worker ctx_bug37_dev',
+      updatedAt: nowMs - 5_000,
+      links: [
+        {
+          kind: 'dispatch',
+          ref: 'ctx_bug36_dev',
+          state: 'completed',
+          agent: 'antigravity',
+          title: '[PROJ-BUG-36] 修复历史维度聚合口径',
+          startedAt: nowMs - 90_000,
+          settledAt: nowMs - 50_000,
+          pr: { ref: 'refs/heads/dev-bot/task-proj-bug-36' }
+        },
+        {
+          kind: 'dispatch',
+          ref: 'ctx_bug36_qa',
+          state: 'completed',
+          agent: 'codex',
+          title: '[PROJ-BUG-36] 独立 QA 回归验收',
+          startedAt: nowMs - 48_000,
+          settledAt: nowMs - 30_000
+        },
+        {
+          kind: 'dispatch',
+          ref: 'ctx_bug37_dev',
+          state: 'running',
+          agent: 'antigravity',
+          title: '[PROJ-BUG-37] 修复跨任务键卡片重复渲染',
+          startedAt: nowMs - 20_000
+        }
+      ]
+    })
+
+    const upstreamClosedPmItem = makeRawItem({
+      uid: 'uid-pm-343',
+      number: 343,
+      status: 'done',
+      title: '[PROJ-REQ-32] 报表口径治理立项',
+      chat: {
+        id: 'chat-pm-req32',
+        kind: 'chat',
+        title: '[PROJ-REQ-32] 报表口径治理专项'
+      },
+      updatedAt: nowMs - 110_000,
+      closedAt: nowMs - 110_000
+    })
+
+    const handoffMessages = [
+      {
+        id: 'msg-req32-handoff',
+        type: 'handoff',
+        from_handle: 'orca_session_id:chat-pm-req32',
+        to_handle: 'orca_session_id:chat-lead-344',
+        subject: '[PROJ-REQ-32] 移交研发统筹推进子缺陷',
+        body: '请统筹修复关联缺陷并验收',
+        sequence: 1,
+        created_at: new Date(nowMs - 100_000).toISOString()
+      }
+    ]
+
+    // Case 1: Strong attribution via parentPaneKey -> parentChatId === 'chat-lead-344'
+    const resByParentChat = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        { bot: bots[0], rawItem: upstreamClosedPmItem },
+        { bot: bots[1], rawItem: umbrellaItem344 }
+      ],
+      messages: handoffMessages,
+      worktrees: [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-proj-bug-37',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-proj-bug-37',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-bug37:pane',
+              parentPaneKey: 'structured-agent-session-chat-lead-344:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[PROJ-BUG-37] 修复跨任务键卡片重复渲染',
+              stateStartedAt: nowMs - 20_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId,
+      nowMs
+    })
+
+    assert.equal(
+      resByParentChat.activePipelines.length,
+      1,
+      'Umbrella item #344 (PROJ-REQ-32) and its child worktree pod (PROJ-BUG-37) must render as exactly 1 active card'
+    )
+    const mergedCard = resByParentChat.activePipelines[0]
+    assert.equal(mergedCard.pipelineKey, 'task:PROJ-REQ-32')
+    assert.equal(mergedCard.itemNumber, 344)
+    assert.equal(mergedCard.status, 'worker_running')
+    assert.equal(
+      mergedCard.workerPods.length,
+      3,
+      'Must merge live running pod with running dispatch 1:1 and keep 2 completed dispatches (total 3 workers, no duplicates)'
+    )
+    const runningWorker = mergedCard.workerPods.find((p) => p.status === 'running')
+    assert.ok(runningWorker, 'Merged card must contain the running worker')
+    assert.equal(
+      runningWorker!.branch,
+      'dev-bot/task-proj-bug-37',
+      'Running worker must retain the live worktree branch badge'
+    )
+    assert.equal(runningWorker!.worktreeId, 'wt-proj-bug-37')
+    assert.equal(runningWorker!.dispatchRef, 'ctx_bug37_dev')
+
+    // Case 2: Strong attribution via linkedItems / dispatch preamble without parentPaneKey,
+    // PLUS blast-radius isolation check against unrelated taskKey worktrees (including Home parentChatId & colliding external GitHub issue #344)
+    const resIsolation = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        { bot: bots[0], rawItem: upstreamClosedPmItem },
+        { bot: bots[1], rawItem: umbrellaItem344 }
+      ],
+      messages: handoffMessages,
+      worktrees: [
+        // Child pod attributed via linkedItems (item #344 on lead-bot) without parentPaneKey
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-proj-bug-37-linked',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-proj-bug-37',
+          linkedItems: [{ uid: 'uid-lead-344', number: 344 }],
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-bug37-linked:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[PROJ-BUG-37] 修复跨任务键卡片重复渲染',
+              stateStartedAt: nowMs - 19_000
+            }
+          ]
+        },
+        // Unrelated independent worktree on another taskKey (OTHER-99), even with Home parentPaneKey and colliding linkedIssue: 344
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-other-99',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-other-99',
+          linkedIssue: { number: 344 },
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-other99:pane',
+              parentPaneKey: 'structured-agent-session-chat-lead-home:pane',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[OTHER-99] 独立归档脚本热修',
+              stateStartedAt: nowMs - 15_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId,
+      nowMs
+    })
+
+    assert.equal(
+      resIsolation.activePipelines.length,
+      2,
+      'Must produce 1 merged card for #344 and 1 separate card for unrelated OTHER-99'
+    )
+    const req32Card = resIsolation.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-32')
+    const other99Card = resIsolation.activePipelines.find((p) => p.pipelineKey === 'task:OTHER-99')
+    assert.ok(req32Card, 'PROJ-REQ-32 card must exist')
+    assert.ok(other99Card, 'Independent OTHER-99 card must remain isolated')
+    assert.equal(req32Card!.itemNumber, 344)
+    assert.equal(req32Card!.workerPods.length, 3)
+    assert.equal(
+      req32Card!.workerPods.find((p) => p.status === 'running')?.branch,
+      'dev-bot/task-proj-bug-37'
+    )
+    assert.equal(
+      other99Card!.itemNumber,
+      null,
+      'Unrelated OTHER-99 orphan card must NOT steal #344 item number'
+    )
+    assert.equal(
+      other99Card!.workerPods.length,
+      1,
+      'Unrelated OTHER-99 orphan card must NOT duplicate #344 dispatch workers'
+    )
+    assert.equal(other99Card!.workerPods[0].branch, 'dev-bot/task-other-99')
+
+    // Case 3 (AC-02 Stage 3 fallback deduplication):
+    // An unattributed worker pod (no parentPaneKey, no linkedItems, no dispatch preamble) falls through Stage 2,
+    // and in Stage 3 its worker status/escalation message targets already-occupied chat-lead-344.
+    // Stage 3 MUST merge it into the existing #344 active card instead of spawning a 2nd card with duplicated #344 workers.
+    const resStage3Fallback = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        { bot: bots[0], rawItem: upstreamClosedPmItem },
+        { bot: bots[1], rawItem: umbrellaItem344 }
+      ],
+      messages: [
+        ...handoffMessages,
+        {
+          id: 'msg-worker-status-to-344',
+          type: 'status',
+          from_handle: 'orca_session_id:worker-orphan-bug37',
+          to_handle: 'orca_session_id:chat-lead-344',
+          subject: '[PROJ-BUG-37] 子任务单测执行中',
+          body: '正在跑回归套件',
+          sequence: 2,
+          created_at: new Date(nowMs - 10_000).toISOString()
+        }
+      ],
+      worktrees: [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-proj-bug-37-stage3',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-proj-bug-37',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-orphan-bug37:pane',
+              orcaSessionId: 'orca_session_id:worker-orphan-bug37',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[PROJ-BUG-37] 修复跨任务键卡片重复渲染',
+              stateStartedAt: nowMs - 18_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId,
+      nowMs
+    })
+
+    assert.equal(
+      resStage3Fallback.activePipelines.length,
+      1,
+      'Stage 3 fallback must merge orphan worker targeting occupied chat-lead-344 into existing #344 card without duplicate card'
+    )
+    assert.equal(resStage3Fallback.activePipelines[0].itemNumber, 344)
+    assert.equal(resStage3Fallback.activePipelines[0].workerPods.length, 3)
+    assert.equal(
+      resStage3Fallback.activePipelines[0].workerPods.find((p) => p.status === 'running')?.branch,
+      'dev-bot/task-proj-bug-37'
+    )
+
+    // Case 4 (Blast-radius sibling yield):
+    // If two active items with cross-namespace explicit taskKeys (TEAMA-101 vs TEAMB-202) share the same non-Home chat session,
+    // a worktree pod with taskKey=TEAMB-202 and parentChatId=shared-chat must NOT be stolen by TEAMA-101 even if TEAMA-101 has higher updatedAt.
+    const resSiblingYield = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[2],
+          rawItem: makeRawItem({
+            uid: 'uid-dev-a',
+            number: 501,
+            status: 'in_progress',
+            title: '[TEAMA-101] 同会话任务 A',
+            chat: { id: 'chat-dev-shared', kind: 'chat', title: '共享开发会话' },
+            updatedAt: nowMs - 1_000
+          })
+        },
+        {
+          bot: bots[2],
+          rawItem: makeRawItem({
+            uid: 'uid-dev-b',
+            number: 502,
+            status: 'in_progress',
+            title: '[TEAMB-202] 同会话任务 B',
+            chat: { id: 'chat-dev-shared', kind: 'chat', title: '共享开发会话' },
+            updatedAt: nowMs - 20_000
+          })
+        }
+      ],
+      messages: [],
+      worktrees: [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-teamb-202',
+          hostId: 'local',
+          bot: 'dev-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-teamb-202',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-b:pane',
+              parentPaneKey: 'structured-agent-session-chat-dev-shared:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[TEAMB-202] 实现任务 B',
+              stateStartedAt: nowMs - 15_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId: new Map([
+        [
+          'bot-dev',
+          [
+            {
+              id: 'chat-dev-shared',
+              title: '共享开发会话',
+              home: false,
+              closed: false,
+              lastActivityAt: nowMs - 1_000
+            }
+          ]
+        ]
+      ]),
+      nowMs
+    })
+
+    assert.equal(resSiblingYield.activePipelines.length, 2)
+    const pipeA = resSiblingYield.activePipelines.find((p) => p.pipelineKey === 'task:TEAMA-101')
+    const pipeB = resSiblingYield.activePipelines.find((p) => p.pipelineKey === 'task:TEAMB-202')
+    assert.ok(pipeA && pipeB)
+    assert.equal(pipeA!.workerPods.length, 0, 'TEAMA-101 must yield shared-chat pod whose taskKey matches sibling TEAMB-202')
+    assert.equal(pipeB!.workerPods.length, 1, 'TEAMB-202 must claim its exact taskKey pod')
+    assert.equal(pipeB!.workerPods[0].branch, 'dev-bot/task-teamb-202')
+  })
 })

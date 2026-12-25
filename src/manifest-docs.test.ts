@@ -43,14 +43,14 @@ function extractMarkdownTargets(markdown: string): string[] {
 }
 
 describe('REQ-31 marketplace manifest & README metadata consistency', () => {
-  test('AC-02: orca-plugin.json covers all 4 core pillars up to v0.7.5, preserves minimal capabilities, and references valid assets', async () => {
+  test('AC-02: orca-plugin.json covers all 4 core pillars up to v0.7.6, preserves minimal capabilities, and references valid assets', async () => {
     const rawManifest = await fs.readFile(path.join(REPO_ROOT, 'orca-plugin.json'), 'utf8')
     const manifest = JSON.parse(rawManifest) as Record<string, unknown>
 
     assert.equal(manifest.manifestVersion, 2)
     assert.equal(manifest.id, 'needs-you-inbox')
     assert.equal(manifest.name, 'Needs You Inbox')
-    assert.equal(manifest.version, '0.7.5')
+    assert.equal(manifest.version, '0.7.6')
     assert.equal(manifest.execution, 'trusted-worker')
     assert.equal((manifest.engines as Record<string, unknown>)?.orca, '>=1.4.248')
 
@@ -58,7 +58,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     assert.deepEqual(capabilities, ['storage:own', 'settings:own', 'notifications:show'])
 
     const description = String(manifest.description ?? '')
-    // 4 core pillars up to v0.7.5:
+    // 4 core pillars up to v0.7.6:
     // 1) Needs You aggregation inbox & 3-zone telemetry
     assert.ok(description.includes('审批收件箱') && description.includes('三区'), 'manifest description must cover Needs You 3-zone inbox')
     // 2) Pipeline Token panoramic attribution diagnostics
@@ -106,7 +106,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     }
   })
 
-  test('AC-01 & AC-03: README.md and docs/README.md cover all v0.7.5 capabilities, omit retired features, and have zero dead links or leaked local paths', async () => {
+  test('AC-01 & AC-03: README.md and docs/README.md cover all v0.7.6 capabilities, omit retired features, and have zero dead links or leaked local paths', async () => {
     const readmePath = path.join(REPO_ROOT, 'README.md')
     const docsReadmePath = path.join(REPO_ROOT, 'docs', 'README.md')
     const readme = await fs.readFile(readmePath, 'utf8')
@@ -136,7 +136,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       'src/manifest-docs.test.ts',
       'orca-community-plugins'
     ]) {
-      assert.ok(readme.includes(requiredKeyword), `README.md must include core v0.7.5 capability / module reference: ${requiredKeyword}`)
+      assert.ok(readme.includes(requiredKeyword), `README.md must include core v0.7.6 capability / module reference: ${requiredKeyword}`)
     }
 
     // Zero retired "导入最佳实践" feature descriptions in README.md

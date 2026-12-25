@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "needs-you-inbox",
   "name": "Needs You Inbox",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "description": "跨 Bot 协同指挥塔与统一审批收件箱（原生支持 macOS / Windows）：自动合流跨级父子单据，同屏掌控「待拍板 · 正在执行 · 已完成」三区态势与子 Worker 聚焦反馈；内置 Antigravity / Claude Code / Codex 三源执行链与分 Bot Token 全景归因诊断、5 要素说明浮层与一键优化，支持动态合成防复发护栏并沉淀至项目 AGENTS.md（UTF-8 复制 / 启动独立 Chat / 安全 Diff 预览原子直写）。",
   "author": {
     "name": "zhucl1006",
