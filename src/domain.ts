@@ -1888,18 +1888,53 @@ function extractLinkedItems(
     }
     if (val && typeof val === 'object') {
       const obj = val as Record<string, unknown>
+      const uidStr = typeof obj.uid === 'string' && obj.uid.trim() ? obj.uid.trim() : ''
+      const rawItemBot =
+        typeof obj.botId === 'string' && obj.botId.trim()
+          ? obj.botId.trim()
+          : typeof obj.bot === 'string' && obj.bot.trim()
+            ? obj.bot.trim()
+            : ''
+      const hasBotItemIdentity = Boolean(uidStr || rawItemBot)
+      const rawProvider =
+        typeof obj.provider === 'string' ? obj.provider.trim().toLowerCase() : ''
+      const hasExternalProvider = Boolean(rawProvider && rawProvider !== 'orca')
+      const hasExternalOrigin =
+        Array.isArray(obj.origins) &&
+        obj.origins.some(
+          (o) =>
+            typeof o === 'string' &&
+            o.trim().length > 0 &&
+            o.trim().toLowerCase() !== 'orca'
+        )
+      const rawType =
+        typeof obj.type === 'string' && obj.type.trim()
+          ? obj.type.trim().toLowerCase()
+          : typeof obj.kind === 'string' && obj.kind.trim()
+            ? obj.kind.trim().toLowerCase()
+            : ''
+      const isExternalArtifactType =
+        rawType === 'pr' ||
+        rawType === 'pull_request' ||
+        rawType === 'pull-request' ||
+        rawType === 'mr' ||
+        rawType === 'merge_request' ||
+        rawType === 'merge-request' ||
+        rawType === 'issue'
+      const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : ''
+      const hasHttpUrl = /^https?:\/\//i.test(rawUrl)
+      const isExternalTrackerRef =
+        hasExternalProvider ||
+        hasExternalOrigin ||
+        isExternalArtifactType ||
+        (hasHttpUrl && !hasBotItemIdentity)
+
       const num =
         typeof obj.number === 'number' && Number.isFinite(obj.number) ? obj.number : null
-      if (num !== null) {
+      if (num !== null && !isExternalTrackerRef) {
         numbers.push(num)
         if (isExplicitBotItem) {
           explicitNumbers.push(num)
-          const rawItemBot =
-            typeof obj.botId === 'string' && obj.botId.trim()
-              ? obj.botId.trim()
-              : typeof obj.bot === 'string' && obj.bot.trim()
-                ? obj.bot.trim()
-                : ''
           if (rawItemBot) {
             const matchedItemBot =
               botsById.get(rawItemBot) ??
@@ -1910,8 +1945,8 @@ function extractLinkedItems(
           }
         }
       }
-      if (typeof obj.uid === 'string' && obj.uid.trim()) {
-        uids.push(obj.uid.trim())
+      if (uidStr && !isExternalTrackerRef) {
+        uids.push(uidStr)
       }
     }
   }
@@ -2590,67 +2625,123 @@ function mergeNodeWorkerPods(
     return [...livePods]
   }
   const merged: WorkerPod[] = livePods.map((p) => ({ ...p }))
-  const claimedLiveIndices = new Set<number>()
+  const liveMetas = merged.map((lp, idx) => ({
+    idx,
+    active: isPodStatusActive(lp.status),
+    ref: normalizeDispatchRef(lp.dispatchRef),
+    taskKey:
+      extractTaskKey(lp.taskSummary ?? '') ??
+      (lp.branch ? extractBranchTaskKey(lp.branch) : null),
+    agentLower: lp.agentName.toLowerCase()
+  }))
 
-  for (const dPod of dispatchPods) {
-    const cleanDispatchRef = normalizeDispatchRef(dPod.dispatchRef)
+  type ActiveDispatchCandidate = {
+    dIdx: number
+    dPod: WorkerPod
+    ref: string | null
+    taskKey: string | null
+    agentLower: string
+  }
+
+  const activeDispatches: ActiveDispatchCandidate[] = []
+  const inactiveDispatches: Array<{ dPod: WorkerPod; ref: string | null }> = []
+
+  for (let dIdx = 0; dIdx < dispatchPods.length; dIdx++) {
+    const dPod = dispatchPods[dIdx]
+    const cleanRef = normalizeDispatchRef(dPod.dispatchRef)
     if (isPodStatusActive(dPod.status)) {
-      let matchIdx = -1
-      if (cleanDispatchRef) {
-        matchIdx = merged.findIndex(
-          (lp, idx) =>
-            !claimedLiveIndices.has(idx) &&
-            isPodStatusActive(lp.status) &&
-            normalizeDispatchRef(lp.dispatchRef) === cleanDispatchRef
-        )
-      }
-      const dTaskKey =
-        extractTaskKey(dPod.taskSummary ?? '') ??
-        (dPod.branch ? extractBranchTaskKey(dPod.branch) : null)
-      const dAgentLower = dPod.agentName.toLowerCase()
-      if (matchIdx < 0 && dTaskKey) {
-        matchIdx = merged.findIndex((lp, idx) => {
-          if (claimedLiveIndices.has(idx) || !isPodStatusActive(lp.status)) {
-            return false
-          }
-          const lpTaskKey =
-            extractTaskKey(lp.taskSummary ?? '') ??
-            (lp.branch ? extractBranchTaskKey(lp.branch) : null)
-          return lpTaskKey === dTaskKey && (lp.agentName.toLowerCase() === dAgentLower || dAgentLower === 'worker')
-        })
-      }
-      if (matchIdx < 0) {
-        matchIdx = merged.findIndex(
-          (lp, idx) =>
-            !claimedLiveIndices.has(idx) &&
-            isPodStatusActive(lp.status) &&
-            lp.agentName.toLowerCase() === dAgentLower
-        )
-      }
-      if (matchIdx < 0) {
-        matchIdx = merged.findIndex(
-          (lp, idx) => !claimedLiveIndices.has(idx) && isPodStatusActive(lp.status)
-        )
-      }
-      if (matchIdx >= 0) {
-        claimedLiveIndices.add(matchIdx)
-        const target = merged[matchIdx]
-        if (!target.dispatchRef && dPod.dispatchRef) {
-          target.dispatchRef = dPod.dispatchRef
-        }
-        if ((!target.taskSummary || target.taskSummary === '运行中') && dPod.taskSummary) {
-          target.taskSummary = dPod.taskSummary
-        }
+      activeDispatches.push({
+        dIdx,
+        dPod,
+        ref: cleanRef,
+        taskKey:
+          extractTaskKey(dPod.taskSummary ?? '') ??
+          (dPod.branch ? extractBranchTaskKey(dPod.branch) : null),
+        agentLower: dPod.agentName.toLowerCase()
+      })
+    } else {
+      inactiveDispatches.push({ dPod, ref: cleanRef })
+    }
+  }
+
+  const claimedLiveIndices = new Set<number>()
+  const matchedLiveByDIdx = new Map<number, number>()
+
+  const hasRefConflict = (
+    lp: (typeof liveMetas)[number],
+    dp: ActiveDispatchCandidate
+  ): boolean => Boolean(lp.ref && dp.ref && lp.ref !== dp.ref)
+
+  const hasTaskConflict = (
+    lp: (typeof liveMetas)[number],
+    dp: ActiveDispatchCandidate
+  ): boolean => Boolean(lp.taskKey && dp.taskKey && lp.taskKey !== dp.taskKey)
+
+  const tryPairPass = (
+    predicate: (lp: (typeof liveMetas)[number], dp: ActiveDispatchCandidate) => boolean
+  ): void => {
+    for (const dp of activeDispatches) {
+      if (matchedLiveByDIdx.has(dp.dIdx)) {
         continue
       }
-      merged.push(dPod)
-    } else {
-      const alreadyExists =
-        Boolean(cleanDispatchRef) &&
-        merged.some((lp) => normalizeDispatchRef(lp.dispatchRef) === cleanDispatchRef)
-      if (!alreadyExists) {
-        merged.push(dPod)
+      const found = liveMetas.find(
+        (lp) => lp.active && !claimedLiveIndices.has(lp.idx) && predicate(lp, dp)
+      )
+      if (found) {
+        claimedLiveIndices.add(found.idx)
+        matchedLiveByDIdx.set(dp.dIdx, found.idx)
       }
+    }
+  }
+
+  // Pass 1: Exact dispatchRef match across all active dispatches
+  tryPairPass((lp, dp) => Boolean(dp.ref && lp.ref === dp.ref))
+
+  // Pass 2a: Exact taskKey + compatible agentName without dispatchRef conflict
+  tryPairPass(
+    (lp, dp) =>
+      Boolean(dp.taskKey && lp.taskKey === dp.taskKey) &&
+      !hasRefConflict(lp, dp) &&
+      (lp.agentLower === dp.agentLower || dp.agentLower === 'worker' || lp.agentLower === 'worker')
+  )
+
+  // Pass 2b: Exact taskKey without dispatchRef conflict
+  tryPairPass(
+    (lp, dp) => Boolean(dp.taskKey && lp.taskKey === dp.taskKey) && !hasRefConflict(lp, dp)
+  )
+
+  // Pass 3: Fuzzy same agentName ONLY when neither dispatchRef nor taskKey conflicts
+  tryPairPass(
+    (lp, dp) =>
+      !hasRefConflict(lp, dp) &&
+      !hasTaskConflict(lp, dp) &&
+      lp.agentLower === dp.agentLower
+  )
+
+  // Pass 4: Fallback active pod ONLY when neither dispatchRef nor taskKey conflicts
+  tryPairPass((lp, dp) => !hasRefConflict(lp, dp) && !hasTaskConflict(lp, dp))
+
+  for (const dp of activeDispatches) {
+    const liveIdx = matchedLiveByDIdx.get(dp.dIdx)
+    if (liveIdx !== undefined) {
+      const target = merged[liveIdx]
+      if (!target.dispatchRef && dp.dPod.dispatchRef) {
+        target.dispatchRef = dp.dPod.dispatchRef
+      }
+      if ((!target.taskSummary || target.taskSummary === '运行中') && dp.dPod.taskSummary) {
+        target.taskSummary = dp.dPod.taskSummary
+      }
+    } else {
+      merged.push(dp.dPod)
+    }
+  }
+
+  for (const item of inactiveDispatches) {
+    const alreadyExists =
+      Boolean(item.ref) &&
+      merged.some((lp) => normalizeDispatchRef(lp.dispatchRef) === item.ref)
+    if (!alreadyExists) {
+      merged.push(item.dPod)
     }
   }
 
@@ -3552,11 +3643,6 @@ function matchPodRecordsForTask(params: {
         rec.botId &&
           params.scopedBotItemKeys &&
           explicitNums.some((n) => params.scopedBotItemKeys!.has(`${rec.botId}::${n}`))
-      ) ||
-      Boolean(
-        !rec.botId &&
-          params.botIds.size === 1 &&
-          explicitNums.some((n) => params.itemNumbers.has(n))
       )
 
     const matchedChatId =
@@ -3613,15 +3699,18 @@ function mergeOrphanPodsIntoActivePipeline(
   for (const rec of extraRecs) {
     let targetIdx = -1
     const explicitNums = rec.explicitItemNumbers ?? []
-    if (explicitNums.length > 0) {
+    const explicitScoped = rec.explicitScopedItemKeys ?? []
+    if (explicitNums.length > 0 || explicitScoped.length > 0) {
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i]
         if (
           node.roleKind === 'bot' &&
+          node.botId &&
           node.itemNumber !== null &&
           node.itemNumber !== undefined &&
-          explicitNums.includes(node.itemNumber) &&
-          (!rec.botId || !node.botId || rec.botId === node.botId)
+          (explicitScoped.includes(`${node.botId}::${node.itemNumber}`) ||
+            (Boolean(rec.botId && rec.botId === node.botId) &&
+              explicitNums.includes(node.itemNumber)))
         ) {
           targetIdx = i
           break

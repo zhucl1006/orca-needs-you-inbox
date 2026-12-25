@@ -10727,5 +10727,148 @@ if (args[0] === 'bot' && args[1] === 'list') {
     assert.equal(pipeA!.workerPods.length, 0, 'TEAMA-101 must yield shared-chat pod whose taskKey matches sibling TEAMB-202')
     assert.equal(pipeB!.workerPods.length, 1, 'TEAMB-202 must claim its exact taskKey pod')
     assert.equal(pipeB!.workerPods[0].branch, 'dev-bot/task-teamb-202')
+
+    // Case 5 (QA-R1 P0 & P1 regressions):
+    // 1) P0: External GitHub/GitLab PR/MR/Issue objects inside worktree `linkedItems` (and bare bot-less item numbers)
+    //    MUST NEVER count as strong Bot Item attribution across conflicting taskKeys (e.g. PR #25 on OTHER-999 vs Bot Item #25 on PROJ-100).
+    // 2) P1: `mergeNodeWorkerPods` multi-pass priority pairing MUST NOT let an earlier running dispatch (`ctx_36`, PROJ-BUG-36, without live worktree)
+    //    fuzzily hijack a later running dispatch's live worktree pod (`ctx_37`, PROJ-BUG-37).
+    const qaBot = { id: 'b1', name: 'lead-bot', paused: false }
+    const resQaR1 = aggregateDualZoneState({
+      bots: [qaBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: qaBot,
+          rawItem: makeRawItem({
+            uid: 'u25',
+            number: 25,
+            status: 'waiting',
+            title: '[PROJ-100] A',
+            chat: { id: 'c25', kind: 'chat', title: '[PROJ-100] A' },
+            updatedAt: 2,
+            links: [
+              {
+                kind: 'dispatch',
+                ref: 'ctx_36',
+                state: 'running',
+                agent: 'antigravity',
+                title: '[PROJ-BUG-36] X',
+                startedAt: 1
+              },
+              {
+                kind: 'dispatch',
+                ref: 'ctx_37',
+                state: 'running',
+                agent: 'antigravity',
+                title: '[PROJ-BUG-37] Y',
+                startedAt: 2
+              }
+            ]
+          })
+        }
+      ],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'wt-999',
+          hostId: 'local',
+          bot: 'lead-bot',
+          branch: 'dev/task-other-999',
+          linkedItems: [
+            {
+              number: 25,
+              origins: ['github'],
+              provider: 'github',
+              type: 'pr',
+              url: 'https://github.com/example/repo/pull/25'
+            }
+          ],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-w999:p',
+              parentPaneKey: 'structured-agent-session-chome:p',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[OTHER-999] Z',
+              stateStartedAt: 3
+            }
+          ]
+        },
+        {
+          worktreeId: 'wt-botless-25',
+          hostId: 'local',
+          branch: 'dev/task-manual-888',
+          linkedItems: [25],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-w888:p',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[MANUAL-888] W',
+              stateStartedAt: 4
+            }
+          ]
+        },
+        {
+          worktreeId: 'wt-37',
+          hostId: 'local',
+          bot: 'lead-bot',
+          branch: 'dev/task-proj-bug-37',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-w37:p',
+              parentPaneKey: 'structured-agent-session-c25:p',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[PROJ-BUG-37] Y',
+              prompt: '--dispatch-id ctx_37\n=== TASK ===',
+              stateStartedAt: 2
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId: new Map([
+        [
+          'b1',
+          [
+            { id: 'chome', title: 'Home', home: true, closed: false, lastActivityAt: 5 },
+            { id: 'c25', title: '[PROJ-100] A', home: false, closed: false, lastActivityAt: 5 }
+          ]
+        ]
+      ]),
+      nowMs: 9
+    })
+
+    assert.equal(
+      resQaR1.activePipelines.length,
+      3,
+      'PROJ-100 #25 must NOT absorb external GitHub PR #25 (OTHER-999) or bot-less bare #25 (MANUAL-888)'
+    )
+    const proj100Pipe = resQaR1.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-100')
+    const other999Pipe = resQaR1.activePipelines.find((p) => p.pipelineKey === 'task:OTHER-999')
+    const manual888Pipe = resQaR1.activePipelines.find((p) => p.pipelineKey === 'task:MANUAL-888')
+    assert.ok(proj100Pipe && other999Pipe && manual888Pipe)
+
+    assert.equal(
+      proj100Pipe!.workerPods.length,
+      2,
+      'PROJ-100 #25 must preserve both ctx_36 (dispatch-only) and ctx_37 (merged with live wt-37) without hijacking or duplication'
+    )
+    const pod36 = proj100Pipe!.workerPods.find((w) => w.dispatchRef === 'ctx_36')
+    const pod37 = proj100Pipe!.workerPods.find((w) => w.dispatchRef === 'ctx_37')
+    assert.ok(pod36, 'ctx_36 must remain visible and not be swallowed')
+    assert.ok(pod37, 'ctx_37 must pair 1:1 with wt-37')
+    assert.equal(pod36!.branch, null)
+    assert.equal(pod36!.taskSummary, '[PROJ-BUG-36] X')
+    assert.equal(pod37!.branch, 'dev/task-proj-bug-37')
+    assert.equal(pod37!.worktreeId, 'wt-37')
+    assert.equal(pod37!.taskSummary, '[PROJ-BUG-37] Y')
+
+    assert.equal(other999Pipe!.workerPods.length, 1)
+    assert.equal(other999Pipe!.workerPods[0].branch, 'dev/task-other-999')
+    assert.equal(manual888Pipe!.workerPods.length, 1)
+    assert.equal(manual888Pipe!.workerPods[0].branch, 'dev/task-manual-888')
   })
 })

@@ -27,8 +27,7 @@
 - **公开仓库脱敏要求**：代码、测试、注释、文档、Commit 与 PR 描述严禁包含私人本地绝对路径、私人 Bot 头像文件、凭据 Token、真实 Notion 32-hex 页面 ID / 会话仓库 UUID 或真实业务敏感名称（统一使用 `item #42`、`PROJ-12`、`dev-bot`、`qa-bot` 等合成占位示例）。
 
 ## 4. Anti-Patterns & Guardrails
-- **严禁从长正文提取任务单号或跨前缀串台**：`extractTaskKey` 仅扫描单行结构化标题与分支名，严禁扫描长正文；存在会话边但上游关联异单时必须严格截断。
-- **严禁折叠接力链 `+N 站`、引入横向滚动条或单击节点直接跳走屏幕**：接力链必须流式折行全量展示；仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
+- **严禁从长正文提取任务单号、跨前缀串台、折叠接力链 `+N 站` / 横向滚动或单击节点跳走屏幕**：`extractTaskKey` 仅扫描单行结构化标题与分支名且异单上游严格截断；接力链流式折行全量展示，仅点击 `[↗ 打开该会话]` 才调用 `inbox.openChat`（禁回退 Home）。
 - **禁止拼接 Shell 命令、放行非 HTTP(S)/未转义 HTML、盲信 Mock CLI Schema 或在 `PluginRequests` 使用 `input?: T`**：CLI 须用 `execFile`/`spawn(..., { shell: false })` 并以本机实跑核对输出，面板文本经 `escapeHtml` 且外链经 `sanitizeExternalUrl` 白名单校验，无参/可选参 RPC 须写 `{ input: T | undefined; output: R }`。
 - [防复发] 宿主 SQLite 与三源 Agent 账单日志必须 100% 纯只读零锁访问 → 统一使用 `node:sqlite` `new DatabaseSync(path, { readOnly: true })` 并在 `finally` 立即 `close()`，严禁产生写事务或阻塞主快照与审批提交。
 - [防复发] 严禁在常规轮询期全量扫描 `journal_items`、把诊断重明细塞入 `InboxSnapshot` 或将动态 `nowMs`/浮动轮询终点拼入缓存键 → 缓存键仅能由内容指纹（`mtimeMs + size`）与稳定窗口起点/单据标识构成，未封口活跃窗口仅驻留内存缓存不每拍刷写 `storage`，突刺明细仅通过 `inbox.getTokenDiagnosis` 懒加载。
@@ -42,3 +41,4 @@
 - [防复发] 禁止对 `>250` 行源码、测试脚本或大 JSON/日志执行全量读取与连续 `>150` 行伪分页线性通读 → 必须先用 `rg -n` / `jq` 定位行号与字段，再按 `<=120` 行窗口精准切片读取（跨多段理解 `>800` 行巨型文件委派轻量 `flash` 只读子代理返回 `<=30` 行行号索引表）。
 - [防复发] 禁止将首轮只读探查或多项机械硬门禁拆成多轮串行调用并向上下文倾倒完整构建日志 → 必须分别合并为 1-Call 聚合命令并将完整日志落盘，stdout 仅输出 `<=15` 行 PASS/FAIL 汇总表。
 - [防复发] 禁止单棒级 nodeId 视图在分节点权威列表未命中时无条件回退到跨轮 botId 聚合数据 → 必须仅在命中当前 nodeId 或同 chatId 共享会话时返回，未命中直接置空（根因：同 Bot 多轮异会话返修含 0-token 节点时穿透回退会导致历史轮次账单串台）。
+- [防复发] 禁止将 worktree `linkedItems` 外部 PR/MR/Issue（非 `orca` `provider`/`origins`、`pr`/`mr`/`issue` 类型或无 Bot Item `uid`/`botId` 的 HTTP URL）及无 `botId` 裸编号算作跨 `taskKey` 强归属，或让 `mergeNodeWorkerPods` 模糊匹配跨异 `dispatchRef`/`taskKey` 抢占 → 必须过滤外部关联项并按 `dispatchRef` → 无冲突 `taskKey` → 双无冲突模糊匹配分轮配对（根因：外部 PR 撞号误吸异单与单轮串行回退吞并活跃 Worker）。
