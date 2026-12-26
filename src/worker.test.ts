@@ -11635,4 +11635,559 @@ if (args[0] === 'bot' && args[1] === 'list') {
       await env.cleanup()
     }
   })
+
+  test('REQ-49 QA-Round-1 Regression (P1-1, P1-2 & P1-3): multi-item/Home time-window slicing never evaporates Token, Stage 1/2 shared parent chat never swallows or drops conflicting Stage 3 worktrees, and duplicate-pipelineKey Needs You cards + partial-poll merges stay deduplicated', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const nowMs = 1_700_800_000_000
+      const bots = [
+        { id: 'bot-lead', name: 'lead-bot', paused: false },
+        { id: 'bot-dev', name: 'dev-bot', paused: false }
+      ]
+
+      const makeClaudeStep = (
+        id: string,
+        tsMs: number,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+
+      // =========================================================================
+      // Part A (P1-1 ② + P1-3 Active): Shared non-Home session `chat-multi-351` hosting:
+      //   1) Closed item #351 (`PROJ-REQ-44`, PR #14) during [now-300s .. now-200s]
+      //   2) Active item #352 (`PROJ-REQ-42`, PR #42) during [now-120s .. open]
+      //   3) Stage 3 item-less running worktree `wt-45` (`PROJ-REQ-45`, PR #45) spawned from `chat-multi-351`
+      // =========================================================================
+      const closed351 = makeRawItem({
+        uid: 'uid-multi-351',
+        number: 351,
+        status: 'done',
+        title: '[PROJ-REQ-44] 第一单归档结案',
+        chat: { id: 'chat-multi-351', kind: 'chat', title: '[PROJ-REQ-44] 协调会话' },
+        closeNote: 'PR #14 已合并',
+        links: [
+          {
+            kind: 'pr',
+            pr: { number: 14, url: 'https://github.com/example/repo/pull/14', state: 'merged' }
+          }
+        ],
+        createdAt: nowMs - 300_000,
+        updatedAt: nowMs - 200_000,
+        closedAt: nowMs - 200_000
+      })
+
+      const active352 = makeRawItem({
+        uid: 'uid-multi-352',
+        number: 352,
+        status: 'in_progress',
+        title: '[PROJ-REQ-42] 第二单正在执行',
+        chat: { id: 'chat-multi-351', kind: 'chat', title: '[PROJ-REQ-44] 协调会话' },
+        links: [
+          {
+            kind: 'pr',
+            pr: { number: 42, url: 'https://github.com/example/repo/pull/42', state: 'open' }
+          }
+        ],
+        createdAt: nowMs - 120_000,
+        updatedAt: nowMs - 30_000
+      })
+
+      const wt45 = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-multi-45',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-45',
+        isArchived: false,
+        linkedItems: [
+          {
+            provider: 'github',
+            type: 'pr',
+            number: 45,
+            label: 'PR #45',
+            url: 'https://github.com/example/repo/pull/45'
+          }
+        ],
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-multi-45:pane',
+            parentPaneKey: 'structured-agent-session-chat-multi-351:pane',
+            state: 'working',
+            agentType: 'antigravity',
+            taskTitle: '[PROJ-REQ-45] 第三单独立子任务',
+            prompt: '--dispatch-id ctx_multi_45',
+            stateStartedAt: nowMs - 20_000
+          }
+        ]
+      }
+
+      const chatsMulti = new Map([
+        [
+          'bot-lead',
+          [
+            {
+              id: 'chat-multi-351',
+              title: '[PROJ-REQ-44] 协调会话',
+              home: false,
+              closed: false,
+              lastSaid: '历史消息 https://github.com/example/repo/pull/14',
+              lastActivityAt: nowMs - 5_000
+            }
+          ]
+        ]
+      ])
+
+      const aggMulti = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [{ bot: bots[0], rawItem: active352 }],
+        closedItems: [{ bot: bots[0], rawItem: closed351 }],
+        messages: [],
+        worktrees: [wt45],
+        terminals: [],
+        chatsByBotId: chatsMulti,
+        nowMs
+      })
+
+      // P1-3 verification: `wt-45` (`PROJ-REQ-45`) MUST NOT be swallowed into `PROJ-REQ-42`!
+      assert.equal(aggMulti.activePipelines.length, 2, 'REQ-42 and REQ-45 must stay 2 distinct active cards')
+      assert.equal(aggMulti.completedPipelines?.length, 1, 'REQ-44 stays 1 completed card')
+      const pipe42 = aggMulti.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-42')!
+      const pipe45 = aggMulti.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-45')!
+      const pipe44 = aggMulti.completedPipelines!.find((p) => p.pipelineKey === 'task:PROJ-REQ-44')!
+      assert.ok(pipe42 && pipe45 && pipe44)
+      assert.equal(pipe42.workerPods.length, 0, 'REQ-42 must not swallow REQ-45 worktree pod')
+      assert.equal(pipe45.workerPods.length, 1, 'REQ-45 owns its worktree pod')
+      assert.deepEqual(
+        pipe42.externalLinks.map((l) => l.url),
+        ['https://github.com/example/repo/pull/42'],
+        'REQ-42 keeps only PR #42 without PR #45 or PR #14'
+      )
+      assert.deepEqual(
+        pipe45.externalLinks.map((l) => l.url),
+        ['https://github.com/example/repo/pull/45'],
+        'REQ-45 keeps only PR #45 without PR #42 or PR #14'
+      )
+      assert.deepEqual(
+        pipe44.externalLinks.map((l) => l.url),
+        ['https://github.com/example/repo/pull/14']
+      )
+
+      // P1-1 ② verification: Both #351 (`REQ-44`) and #352 (`REQ-42`) own distinct bound items on `chat-multi-351`,
+      // so NEITHER is marked `reusedSession: true`; only item-less `REQ-45` is marked `reusedSession: true`.
+      const node44 = pipe44.relayChain.find((n) => n.chatId === 'chat-multi-351')!
+      const node42 = pipe42.relayChain.find((n) => n.chatId === 'chat-multi-351')!
+      const node45 = pipe45.relayChain.find((n) => n.chatId === 'chat-multi-351')!
+      assert.equal(node44.sharedSession, true)
+      assert.equal(Boolean(node44.reusedSession), false)
+      assert.equal(node42.sharedSession, true)
+      assert.equal(Boolean(node42.reusedSession), false, '#352 must NOT be marked reusedSession to preserve its time slice & item_links')
+      assert.equal(node45.sharedSession, true)
+      assert.equal(node45.reusedSession, true, 'item-less Stage 3 REQ-45 marks reusedSession against active window owner')
+
+      // =========================================================================
+      // Part B (P1-1 ①): Reused Home Chat (`isHomeChat: true`) where #351 (`PROJ-REQ-44`) closed,
+      // followed by an item-less active task (`PROJ-REQ-42`) dispatched from the same Home Chat
+      // =========================================================================
+      const homeClosed351 = makeRawItem({
+        uid: 'uid-home-361',
+        number: 361,
+        status: 'done',
+        title: '[PROJ-REQ-44] Home 第一单已结案',
+        chat: { id: 'chat-lead-home-49', kind: 'home', title: 'Home' },
+        createdAt: nowMs - 300_000,
+        updatedAt: nowMs - 200_000,
+        closedAt: nowMs - 200_000
+      })
+      const wtHome42 = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-home-42',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-42',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-home-42:pane',
+            parentPaneKey: 'structured-agent-session-chat-lead-home-49:pane',
+            state: 'working',
+            agentType: 'antigravity',
+            taskTitle: '[PROJ-REQ-42] Home 结案后新派发无单据任务',
+            prompt: '--dispatch-id ctx_home_42',
+            stateStartedAt: nowMs - 90_000
+          }
+        ]
+      }
+      const chatsHome = new Map([
+        [
+          'bot-lead',
+          [
+            {
+              id: 'chat-lead-home-49',
+              title: 'Home',
+              home: true,
+              closed: false,
+              lastActivityAt: nowMs - 10_000
+            }
+          ]
+        ]
+      ])
+      const aggHome = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [],
+        closedItems: [{ bot: bots[0], rawItem: homeClosed351 }],
+        messages: [],
+        worktrees: [wtHome42],
+        terminals: [],
+        chatsByBotId: chatsHome,
+        nowMs
+      })
+      const homePipe42 = aggHome.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-42')!
+      const homePipe44 = aggHome.completedPipelines!.find((p) => p.pipelineKey === 'task:PROJ-REQ-44')!
+      assert.ok(homePipe42 && homePipe44)
+      const homeNode42 = homePipe42.relayChain.find((n) => n.chatId === 'chat-lead-home-49')!
+      assert.equal(
+        Boolean(homeNode42.reusedSession),
+        false,
+        'Post-close active item-less Home Chat card must own the open Home time window instead of evaporating'
+      )
+
+      // Seed SQLite + Claude bills for both Part A (`chat-multi-351`) and Part B (`chat-lead-home-49`)
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-multi-351.jsonl'),
+        [
+          // #351 window [now-300s .. now-200s]: 2 calls, 60k input
+          makeClaudeStep('m351-1', nowMs - 280_000, 20_000, 0, 500),
+          makeClaudeStep('m351-2', nowMs - 240_000, 0, 40_000, 500),
+          // #352 window [now-120s .. open]: 2 calls, 50k input
+          makeClaudeStep('m352-1', nowMs - 100_000, 10_000, 0, 500),
+          makeClaudeStep('m352-2', nowMs - 60_000, 0, 40_000, 500)
+        ].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-disp-351.jsonl'),
+        [makeClaudeStep('d351-1', nowMs - 260_000, 30_000, 0, 600)].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-disp-352.jsonl'),
+        [makeClaudeStep('d352-1', nowMs - 80_000, 25_000, 0, 400)].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-worker-45.jsonl'),
+        [makeClaudeStep('w45-1', nowMs - 15_000, 15_000, 0, 300)].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-home-49.jsonl'),
+        [
+          // Home #351 closed window [now-300s .. now-200s]: 2 calls, 30k input
+          makeClaudeStep('h351-1', nowMs - 280_000, 10_000, 0, 300),
+          makeClaudeStep('h351-2', nowMs - 230_000, 0, 20_000, 300),
+          // Home post-close active REQ-42 window [now-90s .. open]: 2 calls, 28k input
+          makeClaudeStep('h42-1', nowMs - 85_000, 8_000, 0, 300),
+          makeClaudeStep('h42-2', nowMs - 50_000, 0, 20_000, 300)
+        ].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-home-w42.jsonl'),
+        [makeClaudeStep('hw42-1', nowMs - 40_000, 12_000, 0, 200)].join('\n'),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      const insItem = botDb.prepare(
+        'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      insItem.run('uid-multi-351', 351, 'bot-lead', 'chat-multi-351', '[PROJ-REQ-44] 第一单归档结案', 'done', nowMs - 300_000, nowMs - 200_000, nowMs - 200_000)
+      insItem.run('uid-multi-352', 352, 'bot-lead', 'chat-multi-351', '[PROJ-REQ-42] 第二单正在执行', 'in_progress', nowMs - 120_000, nowMs - 30_000, null)
+      insItem.run('uid-home-361', 361, 'bot-lead', 'chat-lead-home-49', '[PROJ-REQ-44] Home 第一单已结案', 'done', nowMs - 300_000, nowMs - 200_000, nowMs - 200_000)
+      const insLink = botDb.prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+      insLink.run('uid-multi-351', 'dispatch', 'ctx_multi_351_disp')
+      insLink.run('uid-multi-352', 'dispatch', 'ctx_multi_352_disp')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insDisp = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      insDisp.run('ctx_multi_351_disp', 'orca_session_id:sess-disp-351', String(nowMs - 265_000), String(nowMs - 265_000), String(nowMs - 250_000))
+      insDisp.run('ctx_multi_352_disp', 'orca_session_id:sess-disp-352', String(nowMs - 85_000), String(nowMs - 85_000), null)
+      insDisp.run('ctx_multi_45', 'orca_session_id:sess-worker-45', String(nowMs - 20_000), String(nowMs - 20_000), null)
+      insDisp.run('ctx_home_42', 'orca_session_id:sess-home-w42', String(nowMs - 90_000), String(nowMs - 90_000), null)
+      orchDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['chat-multi-351', 'synthetic-multi-351'],
+        ['sess-disp-351', 'synthetic-disp-351'],
+        ['sess-disp-352', 'synthetic-disp-352'],
+        ['sess-worker-45', 'synthetic-worker-45'],
+        ['chat-lead-home-49', 'synthetic-home-49'],
+        ['sess-home-w42', 'synthetic-home-w42']
+      ] as const) {
+        insSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+
+      const multiTargets = [
+        {
+          pipelineKey: pipe44.pipelineKey,
+          taskKey: pipe44.taskKey,
+          title: pipe44.title,
+          isCompleted: true,
+          relayChain: pipe44.relayChain,
+          workerPods: [],
+          updatedAt: pipe44.updatedAt
+        },
+        {
+          pipelineKey: pipe42.pipelineKey,
+          taskKey: pipe42.taskKey,
+          title: pipe42.title,
+          isCompleted: false,
+          relayChain: pipe42.relayChain,
+          workerPods: pipe42.workerPods,
+          updatedAt: pipe42.updatedAt
+        },
+        {
+          pipelineKey: pipe45.pipelineKey,
+          taskKey: pipe45.taskKey,
+          title: pipe45.title,
+          isCompleted: false,
+          relayChain: pipe45.relayChain,
+          workerPods: pipe45.workerPods,
+          updatedAt: pipe45.updatedAt
+        }
+      ]
+      const multiBadges = await engine.collectPipelineBadges(multiTargets, {})
+      // #351 (`PROJ-REQ-44`): 2 parent slice calls (60k) + 1 item_links dispatch (30k) = 3 calls, 90k input
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-44')?.llmCalls, 3)
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-44')?.totalInputTokens, 90_000)
+      // #352 (`PROJ-REQ-42`): 2 parent slice calls (50k) + 1 item_links dispatch (25k) = 3 calls, 75k input (ZERO evaporation!)
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-42')?.llmCalls, 3)
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-42')?.totalInputTokens, 75_000)
+      // Stage 3 `PROJ-REQ-45`: 1 worker call (15k), zero parent double-count
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-45')?.llmCalls, 1)
+      assert.equal(multiBadges.badgesByPipelineKey.get('task:PROJ-REQ-45')?.totalInputTokens, 15_000)
+
+      const homeTargets = [
+        {
+          pipelineKey: homePipe44.pipelineKey,
+          taskKey: homePipe44.taskKey,
+          title: homePipe44.title,
+          isCompleted: true,
+          relayChain: homePipe44.relayChain,
+          homeChatIds: new Set(['chat-lead-home-49']),
+          workerPods: [],
+          updatedAt: homePipe44.updatedAt
+        },
+        {
+          pipelineKey: homePipe42.pipelineKey,
+          taskKey: homePipe42.taskKey,
+          title: homePipe42.title,
+          isCompleted: false,
+          relayChain: homePipe42.relayChain,
+          homeChatIds: new Set(['chat-lead-home-49']),
+          workerPods: homePipe42.workerPods,
+          updatedAt: homePipe42.updatedAt
+        }
+      ]
+      const homeBadges = await engine.collectPipelineBadges(homeTargets, {})
+      // Closed Home #351: 2 pre-close calls (30k)
+      assert.equal(homeBadges.badgesByPipelineKey.get('task:PROJ-REQ-44')?.llmCalls, 2)
+      assert.equal(homeBadges.badgesByPipelineKey.get('task:PROJ-REQ-44')?.totalInputTokens, 30_000)
+      // Post-close item-less Home `PROJ-REQ-42`: 2 post-close Home calls (28k) + 1 worker call (12k) = 3 calls, 40k input (ZERO evaporation!)
+      assert.equal(homeBadges.badgesByPipelineKey.get('task:PROJ-REQ-42')?.llmCalls, 3)
+      assert.equal(homeBadges.badgesByPipelineKey.get('task:PROJ-REQ-42')?.totalInputTokens, 40_000)
+
+      // =========================================================================
+      // Part C (P1-2 + P1-3 Upper):
+      //   1) Two `Needs You` cards sharing the SAME `taskKey` (`PROJ-REQ-42`) and SAME parent session `chat-multi-351`
+      //   2) Plus a concurrent conflicting Stage 3 running worktree `wt-46` (`PROJ-REQ-46` + PR #46) on `chat-multi-351`
+      //   3) Plus idempotent re-annotation after partial-poll preserved pipeline merge
+      // =========================================================================
+      const needsItemA = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-needs-42a',
+          number: 421,
+          status: 'needs_you',
+          title: '[PROJ-REQ-42] 待拍板问题 A',
+          chat: { id: 'chat-multi-351', kind: 'chat', title: '[PROJ-REQ-42] 拍板会话' },
+          updatedAt: nowMs - 25_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const needsItemB = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-needs-42b',
+          number: 422,
+          status: 'needs_you',
+          title: '[PROJ-REQ-42] 待拍板问题 B',
+          chat: { id: 'chat-multi-351', kind: 'chat', title: '[PROJ-REQ-42] 拍板会话' },
+          updatedAt: nowMs - 15_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const wt46 = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-upper-46',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-46',
+        isArchived: false,
+        linkedItems: [
+          {
+            provider: 'github',
+            type: 'pr',
+            number: 46,
+            label: 'PR #46',
+            url: 'https://github.com/example/repo/pull/46'
+          }
+        ],
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-upper-46:pane',
+            parentPaneKey: 'structured-agent-session-chat-multi-351:pane',
+            state: 'working',
+            agentType: 'codex',
+            taskTitle: '[PROJ-REQ-46] 与待拍板共享父会话的独立运行任务',
+            stateStartedAt: nowMs - 10_000
+          }
+        ]
+      }
+
+      const aggUpper = aggregateDualZoneState({
+        bots,
+        needsYouItems: [needsItemA, needsItemB],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [wt46],
+        terminals: [],
+        chatsByBotId: chatsMulti,
+        nowMs
+      })
+
+      // P1-3 Upper verification: `wt-46` (`PROJ-REQ-46`) MUST NOT be dropped by `upperOccupiedChatIds`!
+      assert.equal(aggUpper.items.length, 2)
+      assert.equal(aggUpper.activePipelines.length, 1, 'Conflicting taskKey worktree REQ-46 must remain visible in Active Zone')
+      assert.equal(aggUpper.activePipelines[0].pipelineKey, 'task:PROJ-REQ-46')
+      assert.deepEqual(
+        aggUpper.activePipelines[0].externalLinks.map((l) => l.url),
+        ['https://github.com/example/repo/pull/46']
+      )
+
+      // P1-2 verification: Same-cluster `Needs You` cards receive disambiguated `pipelineKey`s and per-card `reusedSession` flags without node-index corruption
+      const cardA = aggUpper.items.find((it) => it.uid === 'uid-needs-42a')!
+      const cardB = aggUpper.items.find((it) => it.uid === 'uid-needs-42b')!
+      assert.notEqual(cardA.pipelineKey, cardB.pipelineKey, 'Duplicate Needs You pipelineKeys must be disambiguated')
+      assert.equal(cardA.pipelineKey, 'task:PROJ-REQ-42')
+      assert.equal(cardB.pipelineKey, 'task:PROJ-REQ-42:item:uid-needs-42b')
+
+      const cardANode = cardA.relayChain!.find((n) => n.chatId === 'chat-multi-351')!
+      const cardBNode = cardB.relayChain!.find((n) => n.chatId === 'chat-multi-351')!
+      assert.equal(cardANode.sharedSession, true)
+      assert.equal(Boolean(cardANode.reusedSession), false, 'Primary Needs You card counts the session once')
+      assert.equal(cardBNode.sharedSession, true)
+      assert.equal(cardBNode.reusedSession, true, '2nd Needs You card in same cluster marks reusedSession')
+      assert.equal(cardB.relayChain!.length, 2, 'No cross-card nodeIndices corruption')
+
+      const upperTargets = aggUpper.items.map((it) => ({
+        pipelineKey: it.pipelineKey ?? `needs:${it.uid}`,
+        taskKey: it.taskKey ?? null,
+        title: it.title,
+        isCompleted: false,
+        relayChain: it.relayChain ?? [],
+        workerPods: it.workerPods ?? [],
+        updatedAt: it.updatedAt
+      }))
+      const upperBadges = await engine.collectPipelineBadges(upperTargets, {})
+      assert.ok((upperBadges.badgesByPipelineKey.get(cardA.pipelineKey!)?.llmCalls ?? 0) > 0)
+      assert.equal(
+        upperBadges.badgesByPipelineKey.get(cardB.pipelineKey!)?.llmCalls,
+        0,
+        '2nd Needs You card badge must stay 0 (never overwritten by 1st card badge)'
+      )
+      assert.equal(upperBadges.badgesByPipelineKey.get(cardB.pipelineKey!)?.reusedSessionCount, 1)
+
+      // Partial-poll preserved pipeline merge re-annotation check:
+      // Merging a preserved pipeline that shares `chat-multi-351` without prior flags and re-running `annotateSharedSessionsAcrossPipelines` is idempotent & deduplicates cleanly.
+      const preservedUnflagged: ActivePipelineItem = {
+        ...aggUpper.activePipelines[0],
+        pipelineKey: 'task:PROJ-REQ-99',
+        taskKey: 'PROJ-REQ-99',
+        currentBotId: 'bot-dev',
+        relayChain: aggUpper.activePipelines[0].relayChain.map((n) => ({
+          ...n,
+          sharedSession: undefined,
+          reusedSession: undefined,
+          primaryPipelineKey: undefined,
+          primaryTaskKey: undefined
+        }))
+      }
+      const mergedActive = [...aggUpper.activePipelines, preservedUnflagged]
+      annotateSharedSessionsAcrossPipelines({
+        items: aggUpper.items,
+        activePipelines: mergedActive,
+        completedPipelines: []
+      })
+      const preservedAfter = mergedActive.find((p) => p.pipelineKey === 'task:PROJ-REQ-99')!
+      assert.equal(
+        preservedAfter.relayChain.find((n) => n.chatId === 'chat-multi-351')?.reusedSession,
+        true,
+        'Preserved partial-poll pipeline sharing parent chat must be annotated reusedSession on merge'
+      )
+      assert.equal(
+        aggUpper.items.find((it) => it.uid === 'uid-needs-42b')?.pipelineKey,
+        'task:PROJ-REQ-42:item:uid-needs-42b',
+        'Idempotent re-annotation must not stack duplicate :item:<uid>:item:<uid> suffixes'
+      )
+    } finally {
+      await env.cleanup()
+    }
+  })
 })

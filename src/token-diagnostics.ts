@@ -2200,10 +2200,22 @@ export function createTokenDiagnosticsEngine(deps: {
 
             const distinctKeys = new Set<string>()
             const siblings: DbChatSiblingItem[] = []
+            const isKnownHomeSession = Boolean(
+              node.isHomeChat || (chatId && target.homeChatIds?.has(chatId))
+            )
+            const matchingTaskRows: Array<{
+              uid: string
+              number: number | null
+              status: string | null
+              createdAt: number | null
+              updatedAt: number | null
+              closedAt: number | null
+            }> = []
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
               const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
-              distinctKeys.add(m ? m[1] : `uid:${String(cr.uid ?? '')}`)
+              const rowTaskKey = m ? m[1] : null
+              distinctKeys.add(rowTaskKey ?? `uid:${String(cr.uid ?? '')}`)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
@@ -2224,14 +2236,44 @@ export function createTokenDiagnosticsEngine(deps: {
                   closedAt: crClosed
                 })
               }
-              if (!uid && crUid && chatRows.length === 1) {
-                uid = crUid
-                itemNumber = itemNumber ?? crNum
-                status = status ?? crStatus
-                createdAt = crCreated
-                updatedAt = crUpdated
-                closedAt = crClosed
+              if (crUid && target.taskKey && rowTaskKey === target.taskKey) {
+                matchingTaskRows.push({
+                  uid: crUid,
+                  number: crNum,
+                  status: crStatus,
+                  createdAt: crCreated,
+                  updatedAt: crUpdated,
+                  closedAt: crClosed
+                })
               }
+              if (!uid && crUid && chatRows.length === 1 && !isKnownHomeSession) {
+                const hasTaskConflict = Boolean(
+                  target.taskKey && rowTaskKey && rowTaskKey !== target.taskKey
+                )
+                const isStaleClosedOnActiveItemlessNode = Boolean(
+                  itemNumber === null &&
+                    !target.isCompleted &&
+                    (crStatus === 'done' || crStatus === 'canceled') &&
+                    (!target.taskKey || rowTaskKey !== target.taskKey)
+                )
+                if (!hasTaskConflict && !isStaleClosedOnActiveItemlessNode) {
+                  uid = crUid
+                  itemNumber = itemNumber ?? crNum
+                  status = status ?? crStatus
+                  createdAt = crCreated
+                  updatedAt = crUpdated
+                  closedAt = crClosed
+                }
+              }
+            }
+            if (!uid && matchingTaskRows.length === 1) {
+              const matchedRow = matchingTaskRows[0]
+              uid = matchedRow.uid
+              itemNumber = itemNumber ?? matchedRow.number
+              status = status ?? matchedRow.status
+              createdAt = matchedRow.createdAt
+              updatedAt = matchedRow.updatedAt
+              closedAt = matchedRow.closedAt
             }
             if (distinctKeys.size > 1) {
               isSharedHomeByDb = true
@@ -2471,9 +2513,11 @@ export function createTokenDiagnosticsEngine(deps: {
           }
 
           const windowStartMs =
-            leftFenceMs <= startAnchorMs
+            !dbInfo?.uid && Number.isFinite(leftFenceMs)
               ? Math.max(naturalStartMs, leftFenceMs)
-              : startAnchorMs
+              : leftFenceMs <= startAnchorMs
+                ? Math.max(naturalStartMs, leftFenceMs)
+                : startAnchorMs
 
           let isOpenItem: boolean
           if (dbInfo && dbInfo.uid) {

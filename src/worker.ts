@@ -16,6 +16,7 @@ import {
 import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
+  annotateSharedSessionsAcrossPipelines,
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
@@ -1725,6 +1726,24 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           mergedCompletedPipelines = [...aggregated.completedPipelines, ...preservedCompleted]
             .sort((a, b) => b.updatedAt - a.updatedAt)
             .slice(0, MAX_COMPLETED_PIPELINES)
+
+          const partialChatTitleByChatId = new Map<string, string>()
+          for (const chats of chatsByBotId.values()) {
+            for (const c of chats) {
+              if (c.home !== true && typeof c.id === 'string' && typeof c.title === 'string' && c.title.trim()) {
+                const cid = normalizeChatId(c.id)
+                if (cid && !partialChatTitleByChatId.has(cid)) {
+                  partialChatTitleByChatId.set(cid, c.title.trim())
+                }
+              }
+            }
+          }
+          annotateSharedSessionsAcrossPipelines({
+            items: aggregated.items,
+            activePipelines: mergedActivePipelines,
+            completedPipelines: mergedCompletedPipelines,
+            chatTitleByChatId: partialChatTitleByChatId
+          })
         }
 
         const nextSnapshot: InboxSnapshot = {

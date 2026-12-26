@@ -2769,6 +2769,31 @@ function extractItemDispatchRefs(rawItem: RawBotItem | null | undefined): string
   return refs
 }
 
+function extractItemClaimedChildTaskKeys(rawItem: RawBotItem | null | undefined): string[] {
+  if (!rawItem || !Array.isArray(rawItem.links)) {
+    return []
+  }
+  const keys: string[] = []
+  for (const link of rawItem.links) {
+    if (!link || typeof link !== 'object' || link.kind !== 'dispatch') {
+      continue
+    }
+    const titleTk = typeof link.title === 'string' ? extractTaskKey(link.title) : null
+    if (titleTk) {
+      keys.push(titleTk)
+    }
+    const rawPrRef =
+      link.pr && typeof link.pr === 'object' && typeof link.pr.ref === 'string'
+        ? link.pr.ref.trim()
+        : ''
+    const branchTk = rawPrRef ? extractBranchTaskKey(rawPrRef) : null
+    if (branchTk) {
+      keys.push(branchTk)
+    }
+  }
+  return keys
+}
+
 function mergeNodeWorkerPods(
   livePods: readonly WorkerPod[],
   dispatchPods: readonly WorkerPod[]
@@ -2958,6 +2983,7 @@ export function buildRelayChain(params: {
   chatLookup?: ReadonlyMap<string, ChatLookupEntry>
   itemsByChatId?: ReadonlyMap<string, RawBotItem>
   itemsByBotTaskKey?: ReadonlyMap<string, RawBotItem>
+  sharedOrOccupiedChatIds?: ReadonlySet<string>
   clusterItems?: readonly ClusterBoundItem[]
   taskKey?: string | null
   podRecords?: readonly WorktreePodRecord[]
@@ -3387,6 +3413,7 @@ export function buildRelayChain(params: {
       const hopChatTk = extractTaskKey(hopChatTitle)
       if (
         rejectedForeignChatItem ||
+        Boolean(params.sharedOrOccupiedChatIds?.has(hop.chatId)) ||
         (params.taskKey &&
           ((hopChatTk && hopChatTk !== params.taskKey) ||
             hasForeignTaskReferenceOnly(hopChatTitle, params.taskKey)))
@@ -3526,7 +3553,16 @@ export function buildRelayChain(params: {
     const hopChat =
       hop.chatId && params.chatLookup ? params.chatLookup.get(hop.chatId)?.chat : undefined
     const isHomeNode = Boolean(hopChat?.home === true || hopItem?.chat?.kind === 'home')
-    const isCrossTaskReusedChat = !isHomeNode && reusedSharedChatHopIdxs.has(idx)
+    const hopChatRawTitleForCheck =
+      hopChat?.home !== true && typeof hopChat?.title === 'string' ? hopChat.title.trim() : ''
+    const hopChatTitleTk = extractTaskKey(hopChatRawTitleForCheck)
+    const hasForeignChatTitle = Boolean(
+      params.taskKey &&
+        ((hopChatTitleTk && hopChatTitleTk !== params.taskKey) ||
+          hasForeignTaskReferenceOnly(hopChatRawTitleForCheck, params.taskKey))
+    )
+    const isCrossTaskReusedChat =
+      !isHomeNode && (reusedSharedChatHopIdxs.has(idx) || hasForeignChatTitle)
     const canKeepSharedChatText = (txt: string | null | undefined): boolean => {
       if (!txt || !txt.trim()) {
         return false
@@ -3871,6 +3907,7 @@ function matchPodRecordsForTask(params: {
   itemUids: ReadonlySet<string>
   scopedBotItemKeys?: ReadonlySet<string>
   dispatchRefs?: ReadonlySet<string>
+  claimedChildTaskKeys?: ReadonlySet<string>
   conflictingChatTaskKeys?: ReadonlyMap<string, ReadonlySet<string>>
   singleBotIdForFallback: string | null
   botItemCount: number
@@ -3917,8 +3954,15 @@ function matchPodRecordsForTask(params: {
         rec.taskKey &&
         params.conflictingChatTaskKeys?.get(matchedChatId)?.has(rec.taskKey)
     )
+    const isClaimedUmbrellaChild = Boolean(
+      rec.taskKey && params.claimedChildTaskKeys?.has(rec.taskKey)
+    )
+    const canClaimByChat =
+      byChat &&
+      !yieldedToExactChatSibling &&
+      (!hasTaskKeyConflict || isClaimedUmbrellaChild)
     const hasStrongAttribution =
-      byItemUid || byDispatchRef || byScopedItemNum || (byChat && !yieldedToExactChatSibling)
+      byItemUid || byDispatchRef || byScopedItemNum || canClaimByChat
 
     if (hasTaskKeyConflict && !hasStrongAttribution) {
       continue
@@ -4883,6 +4927,7 @@ export function aggregateDualZoneState(params: {
     const itemUids = new Set(cluster.allEntries.map((e) => e.uid).filter(Boolean))
     const scopedBotItemKeys = new Set<string>()
     const dispatchRefs = new Set<string>()
+    const claimedChildTaskKeys = new Set<string>()
     for (const e of cluster.allEntries) {
       if (e.number !== null) {
         scopedBotItemKeys.add(`${e.bot.id}::${e.number}`)
@@ -4890,11 +4935,25 @@ export function aggregateDualZoneState(params: {
       for (const dRef of extractItemDispatchRefs(e.rawItem)) {
         dispatchRefs.add(dRef)
       }
+      for (const childTk of extractItemClaimedChildTaskKeys(e.rawItem)) {
+        claimedChildTaskKeys.add(childTk)
+      }
     }
-    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs }
+    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys }
   }
 
+  type ChatTaskClaim = {
+    taskKey: string | null
+    claimedChildTaskKeys: ReadonlySet<string>
+  }
   const upperOccupiedChatIds = new Set<string>()
+  const upperChatClaimsByChatId = new Map<string, ChatTaskClaim[]>()
+  const recordUpperChatClaim = (cid: string, claim: ChatTaskClaim): void => {
+    upperOccupiedChatIds.add(cid)
+    const list = upperChatClaimsByChatId.get(cid) ?? []
+    list.push(claim)
+    upperChatClaimsByChatId.set(cid, list)
+  }
   const upperOccupiedItemUids = new Set<string>()
   const upperOccupiedScopedItems = new Set<string>()
   const upperOccupiedDispatchRefs = new Set<string>()
@@ -4915,12 +4974,16 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs } =
+    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
       collectClusterAttributionSets(cluster)
     const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const upperClaim: ChatTaskClaim = {
+      taskKey: cluster.taskKey,
+      claimedChildTaskKeys
+    }
 
     for (const cid of cluster.nonHomeChatIds) {
-      upperOccupiedChatIds.add(cid)
+      recordUpperChatClaim(cid, upperClaim)
     }
     for (const uid of itemUids) {
       upperOccupiedItemUids.add(uid)
@@ -4940,6 +5003,7 @@ export function aggregateDualZoneState(params: {
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
+      claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
       singleBotIdForFallback: singleBotId,
       botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
@@ -4974,7 +5038,7 @@ export function aggregateDualZoneState(params: {
       })
       for (const node of relayChain) {
         if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat) {
-          upperOccupiedChatIds.add(node.chatId)
+          recordUpperChatClaim(node.chatId, upperClaim)
         }
         if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
           upperOccupiedScopedItems.add(`${node.botId}::${node.itemNumber}`)
@@ -5125,6 +5189,18 @@ export function aggregateDualZoneState(params: {
     })
 
   const activeIdxByChatId = new Map<string, number>()
+  const activeIndicesByChatId = new Map<string, number[]>()
+  const activeClaimedChildTaskKeysByIdx = new Map<number, ReadonlySet<string>>()
+  const recordActiveChatIdx = (cid: string, pIdx: number): void => {
+    if (!activeIdxByChatId.has(cid)) {
+      activeIdxByChatId.set(cid, pIdx)
+    }
+    const list = activeIndicesByChatId.get(cid) ?? []
+    if (!list.includes(pIdx)) {
+      list.push(pIdx)
+      activeIndicesByChatId.set(cid, list)
+    }
+  }
   const activeIdxByItemUid = new Map<string, number>()
   const activeIdxByScopedItem = new Map<string, number>()
   const activeIdxByDispatchRef = new Map<string, number>()
@@ -5135,7 +5211,7 @@ export function aggregateDualZoneState(params: {
     }
     seenLowerKeys.add(cluster.pipelineKey)
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs } =
+    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
       collectClusterAttributionSets(cluster)
     const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
 
@@ -5147,6 +5223,7 @@ export function aggregateDualZoneState(params: {
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
+      claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
       singleBotIdForFallback: singleBotId,
       botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
@@ -5299,10 +5376,9 @@ export function aggregateDualZoneState(params: {
       updatedAt
     })
 
+    activeClaimedChildTaskKeysByIdx.set(pipeIdx, claimedChildTaskKeys)
     for (const cid of cluster.nonHomeChatIds) {
-      if (!activeIdxByChatId.has(cid)) {
-        activeIdxByChatId.set(cid, pipeIdx)
-      }
+      recordActiveChatIdx(cid, pipeIdx)
     }
     for (const uid of itemUids) {
       if (!activeIdxByItemUid.has(uid)) {
@@ -5320,8 +5396,8 @@ export function aggregateDualZoneState(params: {
       }
     }
     for (const node of relayChain) {
-      if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat && !activeIdxByChatId.has(node.chatId)) {
-        activeIdxByChatId.set(node.chatId, pipeIdx)
+      if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat) {
+        recordActiveChatIdx(node.chatId, pipeIdx)
       }
       if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
         const sk = `${node.botId}::${node.itemNumber}`
@@ -5339,6 +5415,54 @@ export function aggregateDualZoneState(params: {
   }
 
   // 3. Build Middle Zone entries for active WorkerPods without a matching Bot Item
+  const isPodTaskCompatibleWithOwner = (
+    podTaskKey: string | null,
+    ownerTaskKey: string | null,
+    claimedChildren?: ReadonlySet<string>
+  ): boolean => {
+    if (!podTaskKey || !ownerTaskKey || podTaskKey === ownerTaskKey) {
+      return true
+    }
+    return Boolean(claimedChildren?.has(podTaskKey))
+  }
+
+  const findCompatibleActiveIdxByChatId = (
+    cid: string,
+    podTaskKey: string | null
+  ): number | null => {
+    const indices = activeIndicesByChatId.get(cid)
+    if (!indices || indices.length === 0) {
+      return null
+    }
+    for (const idx of indices) {
+      const pipe = activePipelines[idx]
+      if (
+        pipe &&
+        isPodTaskCompatibleWithOwner(
+          podTaskKey,
+          pipe.taskKey,
+          activeClaimedChildTaskKeysByIdx.get(idx)
+        )
+      ) {
+        return idx
+      }
+    }
+    return null
+  }
+
+  const isChatOccupiedByCompatibleUpper = (
+    cid: string,
+    podTaskKey: string | null
+  ): boolean => {
+    const claims = upperChatClaimsByChatId.get(cid)
+    if (!claims || claims.length === 0) {
+      return false
+    }
+    return claims.some((claim) =>
+      isPodTaskCompatibleWithOwner(podTaskKey, claim.taskKey, claim.claimedChildTaskKeys)
+    )
+  }
+
   const findDirectActivePipelineIdxForPod = (rec: WorktreePodRecord): number | null => {
     const cleanDisp = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
     if (cleanDisp && activeIdxByDispatchRef.has(cleanDisp)) {
@@ -5363,13 +5487,15 @@ export function aggregateDualZoneState(params: {
       }
     }
     if (rec.parentChatId && !isChatHome(rec.parentChatId, undefined, chatLookup)) {
-      if (activeIdxByChatId.has(rec.parentChatId)) {
-        return activeIdxByChatId.get(rec.parentChatId)!
+      const matchedParentIdx = findCompatibleActiveIdxByChatId(rec.parentChatId, rec.taskKey)
+      if (matchedParentIdx !== null) {
+        return matchedParentIdx
       }
     }
     if (rec.agentChatId && !isChatHome(rec.agentChatId, undefined, chatLookup)) {
-      if (activeIdxByChatId.has(rec.agentChatId)) {
-        return activeIdxByChatId.get(rec.agentChatId)!
+      const matchedAgentIdx = findCompatibleActiveIdxByChatId(rec.agentChatId, rec.taskKey)
+      if (matchedAgentIdx !== null) {
+        return matchedAgentIdx
       }
     }
     return null
@@ -5397,14 +5523,14 @@ export function aggregateDualZoneState(params: {
     if (
       rec.parentChatId &&
       !isChatHome(rec.parentChatId, undefined, chatLookup) &&
-      upperOccupiedChatIds.has(rec.parentChatId)
+      isChatOccupiedByCompatibleUpper(rec.parentChatId, rec.taskKey)
     ) {
       return true
     }
     if (
       rec.agentChatId &&
       !isChatHome(rec.agentChatId, undefined, chatLookup) &&
-      upperOccupiedChatIds.has(rec.agentChatId)
+      isChatOccupiedByCompatibleUpper(rec.agentChatId, rec.taskKey)
     ) {
       return true
     }
@@ -5477,6 +5603,12 @@ export function aggregateDualZoneState(params: {
     orphanPodsByGroup.set(groupKey, group)
   }
 
+  const stage3SharedOrOccupiedChatIds = new Set<string>([
+    ...Array.from(itemsByChatId.keys()),
+    ...Array.from(upperOccupiedChatIds),
+    ...Array.from(activeIdxByChatId.keys())
+  ])
+
   for (const group of orphanPodsByGroup.values()) {
     const head = group[0]
     const bot = head.botId
@@ -5493,16 +5625,17 @@ export function aggregateDualZoneState(params: {
       chatLookup,
       chatTaskKeyByChatId
     })
+    const taskKey = discoveredTaskKey ?? head.taskKey
 
     // Stage 3 fallback guard (AC-02): if this orphan pod has no distinct unoccupied Bot chat session
-    // of its own and its discovered chain/coordinator chat belongs to an existing Stage 2/1 card,
+    // of its own and its discovered chain/coordinator chat belongs to a task-compatible existing Stage 2/1 card,
     // merge into that Stage 2 card (or skip for Stage 1) instead of creating a duplicate card.
     const hasDistinctUnoccupiedBotChat = Boolean(
       head.parentChatId &&
         !isChatHome(head.parentChatId, undefined, chatLookup) &&
         chatLookup.has(head.parentChatId) &&
-        !activeIdxByChatId.has(head.parentChatId) &&
-        !upperOccupiedChatIds.has(head.parentChatId)
+        findCompatibleActiveIdxByChatId(head.parentChatId, taskKey) === null &&
+        !isChatOccupiedByCompatibleUpper(head.parentChatId, taskKey)
     )
     if (!hasDistinctUnoccupiedBotChat) {
       const candidateEventChats: string[] = []
@@ -5539,11 +5672,12 @@ export function aggregateDualZoneState(params: {
       let matchedExistingActiveIdx: number | null = null
       let matchedUpperOccupied = false
       for (const cid of candidateEventChats) {
-        if (activeIdxByChatId.has(cid)) {
-          matchedExistingActiveIdx = activeIdxByChatId.get(cid)!
+        const compatActiveIdx = findCompatibleActiveIdxByChatId(cid, taskKey)
+        if (compatActiveIdx !== null) {
+          matchedExistingActiveIdx = compatActiveIdx
           break
         }
-        if (upperOccupiedChatIds.has(cid)) {
+        if (isChatOccupiedByCompatibleUpper(cid, taskKey)) {
           matchedUpperOccupied = true
         }
       }
@@ -5556,7 +5690,6 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const taskKey = discoveredTaskKey ?? head.taskKey
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
     const pipelineKey = extractPipelineKey({
       taskKey,
@@ -5593,6 +5726,7 @@ export function aggregateDualZoneState(params: {
       chatLookup,
       itemsByChatId: stage3ItemsByChatId,
       itemsByBotTaskKey: stage3ItemsByBotTaskKey,
+      sharedOrOccupiedChatIds: stage3SharedOrOccupiedChatIds,
       taskKey,
       podRecords: group,
       workingChatIds
@@ -5838,7 +5972,98 @@ export function annotateSharedSessionsAcrossPipelines(params: {
   completedPipelines: CompletedPipelineItem[]
   chatTitleByChatId?: ReadonlyMap<string, string>
 }): void {
+  const stripSharedNodeFlags = (chain: readonly RelayNode[]): RelayNode[] =>
+    chain.map((node) => {
+      if (
+        node.sharedSession === undefined &&
+        node.reusedSession === undefined &&
+        node.primaryPipelineKey === undefined &&
+        node.primaryTaskKey === undefined
+      ) {
+        return node
+      }
+      const cleanNode: RelayNode = { ...node }
+      delete cleanNode.sharedSession
+      delete cleanNode.reusedSession
+      delete cleanNode.primaryPipelineKey
+      delete cleanNode.primaryTaskKey
+      return cleanNode
+    })
+
+  // Step 1: Idempotent reset of previous shared/reused node annotations & disambiguated item pipelineKey suffixes
+  for (let i = 0; i < params.items.length; i++) {
+    const it = params.items[i]
+    const suffix = `:item:${it.uid}`
+    const basePk =
+      typeof it.pipelineKey === 'string' && it.pipelineKey.endsWith(suffix)
+        ? it.pipelineKey.slice(0, -suffix.length)
+        : it.pipelineKey
+    const cleanChain = it.relayChain ? stripSharedNodeFlags(it.relayChain) : it.relayChain
+    if (basePk !== it.pipelineKey || cleanChain !== it.relayChain) {
+      params.items[i] = {
+        ...it,
+        ...(basePk !== undefined ? { pipelineKey: basePk } : {}),
+        ...(cleanChain !== undefined ? { relayChain: cleanChain } : {})
+      }
+    }
+  }
+  for (let i = 0; i < params.activePipelines.length; i++) {
+    const p = params.activePipelines[i]
+    const cleanChain = stripSharedNodeFlags(p.relayChain)
+    if (cleanChain !== p.relayChain) {
+      params.activePipelines[i] = { ...p, relayChain: cleanChain }
+    }
+  }
+  for (let i = 0; i < params.completedPipelines.length; i++) {
+    const p = params.completedPipelines[i]
+    const cleanChain = stripSharedNodeFlags(p.relayChain)
+    if (cleanChain !== p.relayChain) {
+      params.completedPipelines[i] = { ...p, relayChain: cleanChain }
+    }
+  }
+
+  // Step 2: Disambiguate duplicate `pipelineKey` across multiple `Needs You` items (or cross-zone collisions)
+  // so `worker.ts` & `panel` never overwrite distinct per-card Token badges under the same key.
+  const reservedLowerKeys = new Set<string>()
+  for (const p of params.activePipelines) {
+    reservedLowerKeys.add(p.pipelineKey)
+  }
+  for (const p of params.completedPipelines) {
+    reservedLowerKeys.add(p.pipelineKey)
+  }
+  const itemIndicesByPk = new Map<string, number[]>()
+  for (let i = 0; i < params.items.length; i++) {
+    const pk = params.items[i].pipelineKey ?? `needs:${params.items[i].uid}`
+    const list = itemIndicesByPk.get(pk) ?? []
+    list.push(i)
+    itemIndicesByPk.set(pk, list)
+  }
+  for (const [pk, idxs] of itemIndicesByPk.entries()) {
+    if (idxs.length <= 1 && !reservedLowerKeys.has(pk)) {
+      continue
+    }
+    const sortedIdxs = [...idxs].sort((ia, ib) => {
+      const a = params.items[ia]
+      const b = params.items[ib]
+      const numA = typeof a.number === 'number' && Number.isFinite(a.number) ? a.number : Number.POSITIVE_INFINITY
+      const numB = typeof b.number === 'number' && Number.isFinite(b.number) ? b.number : Number.POSITIVE_INFINITY
+      if (numA !== numB) return numA - numB
+      if (a.askedAt !== b.askedAt) return a.askedAt - b.askedAt
+      return a.uid.localeCompare(b.uid)
+    })
+    const startDisambiguateAt = reservedLowerKeys.has(pk) ? 0 : 1
+    for (let k = startDisambiguateAt; k < sortedIdxs.length; k++) {
+      const targetIdx = sortedIdxs[k]
+      const it = params.items[targetIdx]
+      params.items[targetIdx] = {
+        ...it,
+        pipelineKey: `${pk}:item:${it.uid}`
+      }
+    }
+  }
+
   type CardEntry = {
+    cardKey: string
     zone: 'needs' | 'active' | 'completed'
     idx: number
     pipelineKey: string
@@ -5858,6 +6083,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       continue
     }
     cards.push({
+      cardKey: `needs:${it.uid}`,
       zone: 'needs',
       idx: i,
       pipelineKey: it.pipelineKey ?? `needs:${it.uid}`,
@@ -5880,6 +6106,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       continue
     }
     cards.push({
+      cardKey: `active:${p.pipelineKey}`,
       zone: 'active',
       idx: i,
       pipelineKey: p.pipelineKey,
@@ -5903,6 +6130,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       continue
     }
     cards.push({
+      cardKey: `completed:${p.pipelineKey}`,
       zone: 'completed',
       idx: i,
       pipelineKey: p.pipelineKey,
@@ -5924,12 +6152,14 @@ export function annotateSharedSessionsAcrossPipelines(params: {
   type SessionCardOccurrence = {
     cardIdx: number
     nodeIndices: number[]
-    allHomeNodes: boolean
+    anyHomeNode: boolean
     nodeItemNumbers: number[]
+    hasOpenBoundItem: boolean
     minNodeItemNumber: number
     minTimestamp: number
   }
-  const occurrencesBySession = new Map<string, Map<string, SessionCardOccurrence>>()
+  // Keyed strictly by unique `cardIdx` (NOT `pipelineKey`) so multi-card Needs You clusters never collide.
+  const occurrencesBySession = new Map<string, Map<number, SessionCardOccurrence>>()
 
   for (let cIdx = 0; cIdx < cards.length; cIdx++) {
     const card = cards[cIdx]
@@ -5943,15 +6173,20 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       if (!sessionKey) {
         continue
       }
-      let byPipeline = occurrencesBySession.get(sessionKey)
-      if (!byPipeline) {
-        byPipeline = new Map<string, SessionCardOccurrence>()
-        occurrencesBySession.set(sessionKey, byPipeline)
+      let byCard = occurrencesBySession.get(sessionKey)
+      if (!byCard) {
+        byCard = new Map<number, SessionCardOccurrence>()
+        occurrencesBySession.set(sessionKey, byCard)
       }
       const nodeNum =
         typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
           ? node.itemNumber
           : null
+      const isNodeOpenBound =
+        nodeNum !== null &&
+        card.zone !== 'completed' &&
+        node.itemStatus !== 'done' &&
+        node.itemStatus !== 'canceled'
       const nodeTs =
         typeof node.handedOffAt === 'number' && Number.isFinite(node.handedOffAt) && node.handedOffAt > 0
           ? node.handedOffAt
@@ -5959,23 +6194,29 @@ export function annotateSharedSessionsAcrossPipelines(params: {
             ? card.updatedAt
             : Number.MAX_SAFE_INTEGER
 
-      const existing = byPipeline.get(card.pipelineKey)
+      const existing = byCard.get(cIdx)
       if (!existing) {
-        byPipeline.set(card.pipelineKey, {
+        byCard.set(cIdx, {
           cardIdx: cIdx,
           nodeIndices: [nIdx],
-          allHomeNodes: Boolean(node.isHomeChat),
+          anyHomeNode: Boolean(node.isHomeChat),
           nodeItemNumbers: nodeNum !== null ? [nodeNum] : [],
+          hasOpenBoundItem: isNodeOpenBound,
           minNodeItemNumber: nodeNum !== null ? nodeNum : Number.POSITIVE_INFINITY,
           minTimestamp: nodeTs
         })
       } else {
         existing.nodeIndices.push(nIdx)
-        if (!node.isHomeChat) {
-          existing.allHomeNodes = false
+        if (node.isHomeChat) {
+          existing.anyHomeNode = true
+        }
+        if (isNodeOpenBound) {
+          existing.hasOpenBoundItem = true
         }
         if (nodeNum !== null) {
-          existing.nodeItemNumbers.push(nodeNum)
+          if (!existing.nodeItemNumbers.includes(nodeNum)) {
+            existing.nodeItemNumbers.push(nodeNum)
+          }
           if (nodeNum < existing.minNodeItemNumber) {
             existing.minNodeItemNumber = nodeNum
           }
@@ -6004,36 +6245,32 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     nodeMap.set(nIdx, patch)
   }
 
-  for (const [sessionKey, byPipeline] of occurrencesBySession.entries()) {
-    if (byPipeline.size < 2) {
+  for (const [sessionKey, byCard] of occurrencesBySession.entries()) {
+    if (byCard.size < 2) {
       continue
     }
-    const entries = Array.from(byPipeline.values())
+    const entries = Array.from(byCard.values())
+    const isHomeSession = entries.some((e) => e.anyHomeNode)
+    const distinctBoundItemNums = new Set<number>()
+    const distinctTaskKeys = new Set<string>()
+    for (const e of entries) {
+      for (const num of e.nodeItemNumbers) {
+        distinctBoundItemNums.add(num)
+      }
+      const tk = cards[e.cardIdx].taskKey
+      if (tk) {
+        distinctTaskKeys.add(tk)
+      }
+    }
 
-    // Preserve Home Chat independent item window slicing when every occurrence is Home Chat
-    // AND every card owns its own distinct Bot Item number on that Home Chat.
-    const everyHomeWithItem = entries.every(
-      (e) => e.allHomeNodes && e.nodeItemNumbers.length > 0
-    )
-    if (everyHomeWithItem) {
-      const seenHomeNums = new Set<number>()
-      let hasOverlappingHomeNum = false
-      for (const e of entries) {
-        const distinctForCard = new Set(e.nodeItemNumbers)
-        for (const num of distinctForCard) {
-          if (seenHomeNums.has(num)) {
-            hasOverlappingHomeNum = true
-            break
-          }
-          seenHomeNums.add(num)
-        }
-        if (hasOverlappingHomeNum) {
-          break
-        }
-      }
-      if (!hasOverlappingHomeNum) {
-        continue
-      }
+    // If every card is a Home Chat card with its own distinct Bot Item number, `token-diagnostics`
+    // already slices non-overlapping item windows without any reuse overlap.
+    if (
+      isHomeSession &&
+      entries.every((e) => e.anyHomeNode && e.nodeItemNumbers.length > 0) &&
+      distinctBoundItemNums.size === entries.reduce((acc, e) => acc + e.nodeItemNumbers.length, 0)
+    ) {
+      continue
     }
 
     const chatTitle = params.chatTitleByChatId?.get(sessionKey) ?? ''
@@ -6063,35 +6300,75 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       if (a.minTimestamp !== b.minTimestamp) {
         return a.minTimestamp - b.minTimestamp
       }
-      return cardA.pipelineKey.localeCompare(cardB.pipelineKey)
+      return cardA.cardKey.localeCompare(cardB.cardKey)
     })
 
+    // Non-Home sessions that host >=2 distinct Bot Item numbers across >=2 distinct TaskIDs trigger
+    // `isSharedHomeByDb = true` time-window slicing in `token-diagnostics`, so each distinct bound
+    // item owns its own time slice and its own `item_links` dispatches without evaporating to 0.
+    const canSliceDistinctBoundItems =
+      isHomeSession || (distinctBoundItemNums.size >= 2 && distinctTaskKeys.size >= 2)
+
     const primaryOcc = entries[0]
-    const primaryCard = cards[primaryOcc.cardIdx]
-    const primaryDisplayTaskKey =
-      primaryCard.taskKey ??
-      (primaryCard.cardItemNumber !== null ? `#${primaryCard.cardItemNumber}` : null)
+    const claimedItemNums = new Set<number>()
+    let hasPrimaryCounted = false
+    let hasActiveOpenWindowOwner = false
+    let activeOpenWindowOwnerOcc: SessionCardOccurrence | null = null
 
-    for (const nIdx of primaryOcc.nodeIndices) {
-      setNodePatch(primaryOcc.cardIdx, nIdx, {
-        sharedSession: true
-      })
-    }
+    for (const occ of entries) {
+      const card = cards[occ.cardIdx]
+      let shouldCountOwnWindow = false
 
-    for (let k = 1; k < entries.length; k++) {
-      const reusedOcc = entries[k]
-      const reusedCard = cards[reusedOcc.cardIdx]
+      if (occ.nodeItemNumbers.length > 0) {
+        const allUnclaimed = occ.nodeItemNumbers.every((n) => !claimedItemNums.has(n))
+        if (!hasPrimaryCounted || (canSliceDistinctBoundItems && allUnclaimed)) {
+          shouldCountOwnWindow = true
+          hasPrimaryCounted = true
+          for (const n of occ.nodeItemNumbers) {
+            claimedItemNums.add(n)
+          }
+          if (occ.hasOpenBoundItem) {
+            hasActiveOpenWindowOwner = true
+            activeOpenWindowOwnerOcc = activeOpenWindowOwnerOcc ?? occ
+          }
+        }
+      } else if (!hasPrimaryCounted) {
+        shouldCountOwnWindow = true
+        hasPrimaryCounted = true
+        if (card.zone !== 'completed') {
+          hasActiveOpenWindowOwner = true
+          activeOpenWindowOwnerOcc = occ
+        }
+      } else if (isHomeSession && !hasActiveOpenWindowOwner && card.zone !== 'completed') {
+        // Reused Home Chat after all prior bound items closed: allow the first active item-less
+        // Home Chat card to own the post-close open time window (`leftFenceMs` in token-diagnostics).
+        shouldCountOwnWindow = true
+        hasActiveOpenWindowOwner = true
+        activeOpenWindowOwnerOcc = occ
+      }
+
+      if (shouldCountOwnWindow) {
+        for (const nIdx of occ.nodeIndices) {
+          setNodePatch(occ.cardIdx, nIdx, {
+            sharedSession: true
+          })
+        }
+        continue
+      }
+
+      const ownerOcc = activeOpenWindowOwnerOcc ?? primaryOcc
+      const ownerCard = cards[ownerOcc.cardIdx]
+      const ownerDisplayTaskKey =
+        ownerCard.taskKey ??
+        (ownerCard.cardItemNumber !== null ? `#${ownerCard.cardItemNumber}` : null)
+
       const foreignUrls = new Set<string>()
       for (const otherOcc of entries) {
-        if (otherOcc.cardIdx === reusedOcc.cardIdx) {
+        if (otherOcc.cardIdx === occ.cardIdx) {
           continue
         }
         const otherCard = cards[otherOcc.cardIdx]
-        if (
-          reusedCard.taskKey &&
-          otherCard.taskKey &&
-          reusedCard.taskKey === otherCard.taskKey
-        ) {
+        if (card.taskKey && otherCard.taskKey && card.taskKey === otherCard.taskKey) {
           continue
         }
         for (const l of otherCard.getLinks()) {
@@ -6105,12 +6382,12 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         }
       }
 
-      for (const nIdx of reusedOcc.nodeIndices) {
-        setNodePatch(reusedOcc.cardIdx, nIdx, {
+      for (const nIdx of occ.nodeIndices) {
+        setNodePatch(occ.cardIdx, nIdx, {
           sharedSession: true,
           reusedSession: true,
-          primaryPipelineKey: primaryCard.pipelineKey,
-          primaryTaskKey: primaryDisplayTaskKey,
+          primaryPipelineKey: ownerCard.pipelineKey,
+          primaryTaskKey: ownerDisplayTaskKey,
           foreignUrlsToScrub: foreignUrls
         })
       }
