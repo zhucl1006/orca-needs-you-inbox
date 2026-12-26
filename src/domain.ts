@@ -5122,8 +5122,98 @@ export function aggregateDualZoneState(params: {
       claimedPodIds
     })
 
-    for (const needCand of cluster.needsEntries) {
+    const orderedNeedsEntries =
+      cluster.needsEntries.length > 1
+        ? [...cluster.needsEntries].sort((ca, cb) => {
+            const a = ca.inboxItem!
+            const b = cb.inboxItem!
+            const numA =
+              typeof a.number === 'number' && Number.isFinite(a.number)
+                ? a.number
+                : Number.POSITIVE_INFINITY
+            const numB =
+              typeof b.number === 'number' && Number.isFinite(b.number)
+                ? b.number
+                : Number.POSITIVE_INFINITY
+            if (numA !== numB) return numA - numB
+            if (a.askedAt !== b.askedAt) return a.askedAt - b.askedAt
+            return a.uid.localeCompare(b.uid)
+          })
+        : cluster.needsEntries
+
+    const podRecordsByNeedUid = new Map<string, WorktreePodRecord[]>()
+    if (orderedNeedsEntries.length <= 1) {
+      if (orderedNeedsEntries.length === 1) {
+        podRecordsByNeedUid.set(orderedNeedsEntries[0].inboxItem!.uid, matchedPodRecs)
+      }
+    } else {
+      const entryMetas = orderedNeedsEntries.map((cand) => {
+        const it = cand.inboxItem!
+        const num = typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null
+        return {
+          uid: it.uid,
+          num,
+          botId: it.botId,
+          chatId: it.chatId,
+          ownDispatchRefs: new Set(extractItemDispatchRefs(cand.rawItem))
+        }
+      })
+      for (const m of entryMetas) {
+        podRecordsByNeedUid.set(m.uid, [])
+      }
+      for (const rec of matchedPodRecs) {
+        const cleanRecDispatch = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
+        const explicitNums = rec.explicitItemNumbers ?? []
+        const explicitScoped = rec.explicitScopedItemKeys ?? []
+        let targetMeta = entryMetas.find(
+          (m) =>
+            rec.linkedItemUids.includes(m.uid) ||
+            (m.num !== null &&
+              (explicitScoped.includes(`${m.botId}::${m.num}`) ||
+                ((!rec.botId || rec.botId === m.botId) &&
+                  (explicitNums.includes(m.num) || rec.linkedItemNumbers.includes(m.num))))) ||
+            Boolean(cleanRecDispatch && m.ownDispatchRefs.has(cleanRecDispatch))
+        )
+        if (!targetMeta) {
+          targetMeta =
+            entryMetas.find(
+              (m) =>
+                Boolean(m.chatId) &&
+                (rec.parentChatId === m.chatId || rec.agentChatId === m.chatId)
+            ) ?? entryMetas[0]
+        }
+        podRecordsByNeedUid.get(targetMeta.uid)!.push(rec)
+      }
+    }
+
+    const claimedClusterDispatchRefs = new Set<string>()
+    for (const needCand of orderedNeedsEntries) {
       const item = needCand.inboxItem!
+      let rawItemForCard = needCand.rawItem
+      if (
+        orderedNeedsEntries.length > 1 &&
+        rawItemForCard &&
+        Array.isArray(rawItemForCard.links) &&
+        rawItemForCard.links.length > 0
+      ) {
+        const filteredLinks = rawItemForCard.links.filter((lnk) => {
+          if (!lnk || typeof lnk !== 'object' || lnk.kind !== 'dispatch') {
+            return true
+          }
+          const cleanRef = normalizeDispatchRef(lnk.ref)
+          if (!cleanRef) {
+            return true
+          }
+          if (claimedClusterDispatchRefs.has(cleanRef)) {
+            return false
+          }
+          claimedClusterDispatchRefs.add(cleanRef)
+          return true
+        })
+        if (filteredLinks.length !== rawItemForCard.links.length) {
+          rawItemForCard = { ...rawItemForCard, links: filteredLinks }
+        }
+      }
       const cleanTitle = cleanPipelineTitle(item.title, cluster.taskKey, botsByNameLower)
       const relayChain = buildRelayChain({
         currentBot: { id: item.botId, name: item.botName },
@@ -5143,9 +5233,9 @@ export function aggregateDualZoneState(params: {
         itemsByChatId,
         itemsByBotTaskKey,
         clusterItems: cluster.clusterBoundItems,
-        currentRawItem: needCand.rawItem,
+        currentRawItem: rawItemForCard,
         taskKey: cluster.taskKey,
-        podRecords: matchedPodRecs,
+        podRecords: podRecordsByNeedUid.get(item.uid) ?? [],
         workingChatIds
       })
       for (const node of relayChain) {

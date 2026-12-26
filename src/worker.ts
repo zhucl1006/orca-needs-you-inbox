@@ -2905,7 +2905,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (!target) {
       throw new InboxRpcError('unavailable', '未找到该任务链上下文，请刷新收件箱后重试。')
     }
-    const detail = await tokenEngine.diagnosePipeline(target)
+    const detail = await tokenEngine.diagnosePipeline(
+      target,
+      Array.from(pipelineTargetsByKey.values())
+    )
     diagnosedDetailByKey.set(pKey, detail)
     syncSnapshotBadgeFromDetail(pKey, detail.badge)
     return detail
@@ -3435,7 +3438,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         const target = findTargetByPipelineKey(pKey)
         if (target) {
           try {
-            const freshDetail = await tokenEngine.diagnosePipeline(target)
+            const freshDetail = await tokenEngine.diagnosePipeline(
+              target,
+              Array.from(pipelineTargetsByKey.values())
+            )
             diagnosedDetailByKey.set(pKey, freshDetail)
             diagnosticRules = Array.isArray(freshDetail.diagnosticRules)
               ? [...freshDetail.diagnosticRules]

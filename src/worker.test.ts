@@ -13382,6 +13382,11 @@ if (args[0] === 'bot' && args[1] === 'list') {
       assert.equal(badgesC.badgesByPipelineKey.get('task:PROJ-REQ-45')?.totalInputTokens, 0)
       assert.equal(badgesC.badgesByPipelineKey.get('task:PROJ-REQ-45')?.reusedSessionCount, 1)
       assert.deepEqual(
+        badgesC.badgesByPipelineKey.get('task:PROJ-REQ-45')?.reusedPrimaryTaskKeys,
+        ['PROJ-REQ-44'],
+        'Promoted post-close open-window candidate REQ-44 aligns secondary REQ-45 reusedPrimaryTaskKeys'
+      )
+      assert.deepEqual(
         (await engine.diagnosePipeline(targetsC[1])).badge,
         badgesC.badgesByPipelineKey.get('task:PROJ-REQ-44')
       )
@@ -13452,6 +13457,424 @@ if (args[0] === 'bot' && args[1] === 'list') {
           assert.notEqual((node as Record<string, unknown>)[k], undefined)
         }
       }
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-55 (QA-Round-1): prevents shared worktree pod, shared item_links, and follow_up_of_dispatch_id double-counting on reusedSession secondary cards', async () => {
+    const env = await createSyntheticOrcaEnv()
+    const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0)
+    try {
+      const bots = [{ id: 'bot-lead', name: 'lead-bot', paused: false }]
+      const makeClaudeStep = (
+        id: string,
+        tsMs: number,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+      const chatsByBotId = new Map([
+        [
+          'bot-lead',
+          [
+            {
+              id: 'chat-r1-b',
+              title: '[PROJ-REQ-10] 协调会话',
+              home: false,
+              closed: false,
+              lastActivityAt: nowMs - 10_000
+            }
+          ]
+        ]
+      ])
+
+      // Seed bills: parent `chat-r1-b` = 80k, `ctx_421` = 15k, `ctx_422` = 20k, `ctx_shared` = 25k, `ctx_421_sub` = 10k
+      await fs.mkdir(path.join(env.claudeProjectsDir, 'proj-r1'), { recursive: true })
+      const writeSingleStepBill = async (file: string, id: string, ts: number, tokens: number) => {
+        await fs.writeFile(
+          path.join(env.claudeProjectsDir, 'proj-r1', file),
+          makeClaudeStep(id, ts, tokens, 0, 300),
+          'utf8'
+        )
+      }
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-r1', 'bill-parent-b.jsonl'),
+        [
+          makeClaudeStep('pb-1', nowMs - 220_000, 30_000, 0, 400),
+          makeClaudeStep('pb-2', nowMs - 60_000, 0, 50_000, 400)
+        ].join('\n'),
+        'utf8'
+      )
+      await writeSingleStepBill('bill-421.jsonl', 'd-421', nowMs - 190_000, 15_000)
+      await writeSingleStepBill('bill-422.jsonl', 'd-422', nowMs - 70_000, 20_000)
+      await writeSingleStepBill('bill-shared.jsonl', 'd-shared', nowMs - 130_000, 25_000)
+      await writeSingleStepBill('bill-421-sub.jsonl', 'd-421-sub', nowMs - 175_000, 10_000)
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['chat-r1-b', 'bill-parent-b'],
+        ['sess-r1-421', 'bill-421'],
+        ['sess-r1-422', 'bill-422'],
+        ['sess-r1-shared', 'bill-shared'],
+        ['sess-r1-421-sub', 'bill-421-sub']
+      ] as const) {
+        insSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      const insItem = botDb.prepare(
+        'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      insItem.run(
+        'uid-r1-421',
+        421,
+        'bot-lead',
+        'chat-r1-b',
+        '[PROJ-REQ-10] 方案评审第一问',
+        'needs_you',
+        nowMs - 240_000,
+        nowMs - 110_000,
+        null
+      )
+      insItem.run(
+        'uid-r1-422',
+        422,
+        'bot-lead',
+        'chat-r1-b',
+        '[PROJ-REQ-10] 风险确认第二问',
+        'needs_you',
+        nowMs - 100_000,
+        nowMs - 20_000,
+        null
+      )
+      const insLink = botDb.prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+      insLink.run('uid-r1-421', 'dispatch', 'ctx_421')
+      insLink.run('uid-r1-422', 'dispatch', 'ctx_422')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insDisp = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      insDisp.run(
+        'ctx_421',
+        'orca_session_id:sess-r1-421',
+        String(nowMs - 200_000),
+        String(nowMs - 200_000),
+        String(nowMs - 180_000),
+        null
+      )
+      insDisp.run(
+        'ctx_422',
+        'orca_session_id:sess-r1-422',
+        String(nowMs - 80_000),
+        String(nowMs - 80_000),
+        String(nowMs - 60_000),
+        null
+      )
+      insDisp.run(
+        'ctx_shared',
+        'orca_session_id:sess-r1-shared',
+        String(nowMs - 150_000),
+        String(nowMs - 150_000),
+        String(nowMs - 120_000),
+        null
+      )
+      orchDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+
+      // =========================================================================
+      // Scenario (a1): Shared same-task Worktree pod `ctx_shared` (25k) without
+      // item-specific binding -> `#421` = 120,000, `#422` = 20,000 (0 double-count)
+      // =========================================================================
+      const raw421 = makeRawItem({
+        uid: 'uid-r1-421',
+        number: 421,
+        status: 'needs_you',
+        title: '[PROJ-REQ-10] 方案评审第一问',
+        chat: { id: 'chat-r1-b', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+        createdAt: nowMs - 240_000,
+        updatedAt: nowMs - 110_000,
+        links: [{ kind: 'dispatch', ref: 'ctx_421', state: 'completed' }]
+      })
+      const raw422 = makeRawItem({
+        uid: 'uid-r1-422',
+        number: 422,
+        status: 'needs_you',
+        title: '[PROJ-REQ-10] 风险确认第二问',
+        chat: { id: 'chat-r1-b', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+        createdAt: nowMs - 100_000,
+        updatedAt: nowMs - 20_000,
+        links: [{ kind: 'dispatch', ref: 'ctx_422', state: 'completed' }]
+      })
+      const sharedWt = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-r1-shared',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-10',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'structured-agent-session-sess-r1-shared:pane',
+            parentPaneKey: 'structured-agent-session-chat-r1-b:pane',
+            state: 'working',
+            agentType: 'claude',
+            dispatchId: 'ctx_shared',
+            taskTitle: '[PROJ-REQ-10] 同任务共享子 Worker',
+            stateStartedAt: nowMs - 150_000
+          }
+        ]
+      }
+      const makeAskDetail = (id: string, at: number) => ({
+        events: [{ id, kind: 'ask', at, data: { ask: { context: '请确认', questions: [] } } }]
+      })
+      const aggSharedPod = aggregateDualZoneState({
+        bots,
+        needsYouItems: [
+          mapRawItemToInboxItem(raw422, bots[0], makeAskDetail('ask-r1-422', nowMs - 100_000), nowMs)!,
+          mapRawItemToInboxItem(raw421, bots[0], makeAskDetail('ask-r1-421', nowMs - 240_000), nowMs)!
+        ],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [sharedWt],
+        terminals: [],
+        chatsByBotId,
+        nowMs
+      })
+      const cardA1_421 = aggSharedPod.items.find((it) => it.uid === 'uid-r1-421')!
+      const cardA1_422 = aggSharedPod.items.find((it) => it.uid === 'uid-r1-422')!
+      assert.equal(
+        (cardA1_422.workerPods ?? []).some((p) => p.dispatchRef === 'ctx_shared'),
+        false,
+        'Scenario (a1): domain must not attach unbound shared worktree pod onto secondary reusedSession card #422'
+      )
+
+      const buildTarget = (it: typeof cardA1_421) => ({
+        pipelineKey: it.pipelineKey!,
+        taskKey: it.taskKey ?? null,
+        title: it.title,
+        isCompleted: false,
+        relayChain: it.relayChain ?? [],
+        workerPods: it.workerPods ?? [],
+        updatedAt: it.updatedAt
+      })
+      const tA1_421 = buildTarget(cardA1_421)
+      const tA1_422 = buildTarget(cardA1_422)
+
+      // Also verify defense-in-depth when `ctx_shared` pod is forcefully present in `node.workerPods` & `target.workerPods` of #422
+      const sharedPodObj = (cardA1_421.workerPods ?? []).find((p) => p.dispatchRef === 'ctx_shared')!
+      assert.ok(sharedPodObj)
+      const forcedT422 = {
+        ...tA1_422,
+        relayChain: tA1_422.relayChain.map((n) =>
+          n.roleKind === 'bot'
+            ? { ...n, workerPods: [...(n.workerPods ?? []), sharedPodObj] }
+            : n
+        ),
+        workerPods: [...tA1_422.workerPods, sharedPodObj]
+      }
+
+      for (const candidate422 of [tA1_422, forcedT422]) {
+        const fwd = await engine.collectPipelineBadges([tA1_421, candidate422], {})
+        const rev = await engine.collectPipelineBadges([candidate422, tA1_421], {})
+        const diag421 = await engine.diagnosePipeline(tA1_421)
+        const diag422 = await engine.diagnosePipeline(candidate422)
+
+        assert.equal(fwd.badgesByPipelineKey.get(tA1_421.pipelineKey)?.totalInputTokens, 120_000)
+        assert.equal(fwd.badgesByPipelineKey.get(candidate422.pipelineKey)?.totalInputTokens, 20_000)
+        assert.deepEqual(rev.badgesByPipelineKey.get(tA1_421.pipelineKey), fwd.badgesByPipelineKey.get(tA1_421.pipelineKey))
+        assert.deepEqual(rev.badgesByPipelineKey.get(candidate422.pipelineKey), fwd.badgesByPipelineKey.get(candidate422.pipelineKey))
+        assert.deepEqual(diag421.badge, fwd.badgesByPipelineKey.get(tA1_421.pipelineKey))
+        assert.deepEqual(diag422.badge, fwd.badgesByPipelineKey.get(candidate422.pipelineKey))
+        assert.equal(diag422.relayNodeSummaries?.[0]?.totalInputTokens, 20_000)
+        assert.equal(diag422.botSummaries?.[0]?.totalInputTokens, 20_000)
+      }
+
+      // =========================================================================
+      // Scenario (a2): Both `#421` and `#422` co-reference `ctx_shared` (25k) in
+      // `item_links` (both SQLite `item_links` and CLI `rawItem.links`) ->
+      // `#421` = 120,000, `#422` = 20,000 across forward, reverse & single-card diagnosePipeline
+      // =========================================================================
+      const botDbA2 = new DatabaseSync(env.botItemsDbPath)
+      botDbA2
+        .prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+        .run('uid-r1-421', 'dispatch', 'ctx_shared')
+      botDbA2
+        .prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+        .run('uid-r1-422', 'dispatch', 'ctx_shared')
+      botDbA2.close()
+
+      const rawA2_421 = {
+        ...raw421,
+        links: [
+          { kind: 'dispatch', ref: 'ctx_421', state: 'completed' },
+          { kind: 'dispatch', ref: 'ctx_shared', state: 'completed' }
+        ]
+      }
+      const rawA2_422 = {
+        ...raw422,
+        links: [
+          { kind: 'dispatch', ref: 'ctx_422', state: 'completed' },
+          { kind: 'dispatch', ref: 'ctx_shared', state: 'completed' }
+        ]
+      }
+      const aggSharedLinks = aggregateDualZoneState({
+        bots,
+        needsYouItems: [
+          mapRawItemToInboxItem(rawA2_422, bots[0], makeAskDetail('ask-r1-422', nowMs - 100_000), nowMs)!,
+          mapRawItemToInboxItem(rawA2_421, bots[0], makeAskDetail('ask-r1-421', nowMs - 240_000), nowMs)!
+        ],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId,
+        nowMs
+      })
+      const tA2_421 = buildTarget(aggSharedLinks.items.find((it) => it.uid === 'uid-r1-421')!)
+      const tA2_422 = buildTarget(aggSharedLinks.items.find((it) => it.uid === 'uid-r1-422')!)
+
+      const fwdA2 = await engine.collectPipelineBadges([tA2_421, tA2_422], {})
+      const revA2 = await engine.collectPipelineBadges([tA2_422, tA2_421], {})
+      const diagA2_421 = await engine.diagnosePipeline(tA2_421)
+      const diagA2_422 = await engine.diagnosePipeline(tA2_422)
+
+      assert.equal(fwdA2.badgesByPipelineKey.get(tA2_421.pipelineKey)?.totalInputTokens, 120_000)
+      assert.equal(
+        fwdA2.badgesByPipelineKey.get(tA2_422.pipelineKey)?.totalInputTokens,
+        20_000,
+        'Scenario (a2): co-referenced shared item_links ctx_shared (25k) must be claimed solely by primary #421'
+      )
+      assert.deepEqual(revA2.badgesByPipelineKey.get(tA2_421.pipelineKey), fwdA2.badgesByPipelineKey.get(tA2_421.pipelineKey))
+      assert.deepEqual(revA2.badgesByPipelineKey.get(tA2_422.pipelineKey), fwdA2.badgesByPipelineKey.get(tA2_422.pipelineKey))
+      assert.deepEqual(diagA2_421.badge, fwdA2.badgesByPipelineKey.get(tA2_421.pipelineKey))
+      assert.deepEqual(diagA2_422.badge, fwdA2.badgesByPipelineKey.get(tA2_422.pipelineKey))
+
+      // Clean up `ctx_shared` item_links before Scenario (b)
+      const botDbClean = new DatabaseSync(env.botItemsDbPath)
+      botDbClean.prepare("DELETE FROM item_links WHERE ref = 'ctx_shared'").run()
+      botDbClean.close()
+
+      // =========================================================================
+      // Scenario (b): `follow_up_of_dispatch_id` continuation chain
+      // (b1) `ctx_422.follow_up_of_dispatch_id = 'ctx_421'`: must NEVER bidirectionally
+      //      swallow across distinct `item_uid`s -> `#421` = 95,000, `#422` = 20,000
+      //      (eliminating `#421=115000, #422=35000` 35k double-count)
+      // (b2) Intermediate unlinked `ctx_421_sub` (10k, follow_up of `ctx_421`) with
+      //      `ctx_422.follow_up_of_dispatch_id = 'ctx_421_sub'` -> `#421` owns `ctx_421_sub`
+      //      (105,000) while `#422` excludes primary's follow-up family and stays 20,000
+      // =========================================================================
+      const orchDbB1 = new DatabaseSync(env.orchDbPath)
+      orchDbB1
+        .prepare("UPDATE dispatch_contexts SET follow_up_of_dispatch_id = 'ctx_421' WHERE id = 'ctx_422'")
+        .run()
+      orchDbB1.close()
+
+      const aggB = aggregateDualZoneState({
+        bots,
+        needsYouItems: [
+          mapRawItemToInboxItem(raw422, bots[0], makeAskDetail('ask-r1-422', nowMs - 100_000), nowMs)!,
+          mapRawItemToInboxItem(raw421, bots[0], makeAskDetail('ask-r1-421', nowMs - 240_000), nowMs)!
+        ],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId,
+        nowMs
+      })
+      const tB_421 = buildTarget(aggB.items.find((it) => it.uid === 'uid-r1-421')!)
+      const tB_422 = buildTarget(aggB.items.find((it) => it.uid === 'uid-r1-422')!)
+
+      const fwdB1 = await engine.collectPipelineBadges([tB_421, tB_422], {})
+      const revB1 = await engine.collectPipelineBadges([tB_422, tB_421], {})
+      const diagB1_421 = await engine.diagnosePipeline(tB_421)
+      const diagB1_422 = await engine.diagnosePipeline(tB_422)
+
+      assert.equal(
+        fwdB1.badgesByPipelineKey.get(tB_421.pipelineKey)?.totalInputTokens,
+        95_000,
+        'Scenario (b1): primary #421 must not swallow ctx_422 bound to distinct uid-r1-422'
+      )
+      assert.equal(
+        fwdB1.badgesByPipelineKey.get(tB_422.pipelineKey)?.totalInputTokens,
+        20_000,
+        'Scenario (b1): secondary #422 must not swallow ctx_421 bound to primary uid-r1-421'
+      )
+      assert.deepEqual(revB1.badgesByPipelineKey.get(tB_421.pipelineKey), fwdB1.badgesByPipelineKey.get(tB_421.pipelineKey))
+      assert.deepEqual(revB1.badgesByPipelineKey.get(tB_422.pipelineKey), fwdB1.badgesByPipelineKey.get(tB_422.pipelineKey))
+      assert.deepEqual(diagB1_421.badge, fwdB1.badgesByPipelineKey.get(tB_421.pipelineKey))
+      assert.deepEqual(diagB1_422.badge, fwdB1.badgesByPipelineKey.get(tB_422.pipelineKey))
+
+      const orchDbB2 = new DatabaseSync(env.orchDbPath)
+      orchDbB2
+        .prepare(
+          'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'ctx_421_sub',
+          'orca_session_id:sess-r1-421-sub',
+          String(nowMs - 178_000),
+          String(nowMs - 178_000),
+          String(nowMs - 170_000),
+          'ctx_421'
+        )
+      orchDbB2
+        .prepare(
+          "UPDATE dispatch_contexts SET follow_up_of_dispatch_id = 'ctx_421_sub' WHERE id = 'ctx_422'"
+        )
+        .run()
+      orchDbB2.close()
+
+      const fwdB2 = await engine.collectPipelineBadges([tB_421, tB_422], {})
+      const revB2 = await engine.collectPipelineBadges([tB_422, tB_421], {})
+      const diagB2_421 = await engine.diagnosePipeline(tB_421)
+      const diagB2_422 = await engine.diagnosePipeline(tB_422)
+
+      assert.equal(fwdB2.badgesByPipelineKey.get(tB_421.pipelineKey)?.totalInputTokens, 105_000)
+      assert.equal(fwdB2.badgesByPipelineKey.get(tB_422.pipelineKey)?.totalInputTokens, 20_000)
+      assert.deepEqual(revB2.badgesByPipelineKey.get(tB_421.pipelineKey), fwdB2.badgesByPipelineKey.get(tB_421.pipelineKey))
+      assert.deepEqual(revB2.badgesByPipelineKey.get(tB_422.pipelineKey), fwdB2.badgesByPipelineKey.get(tB_422.pipelineKey))
+      assert.deepEqual(diagB2_421.badge, fwdB2.badgesByPipelineKey.get(tB_421.pipelineKey))
+      assert.deepEqual(diagB2_422.badge, fwdB2.badgesByPipelineKey.get(tB_422.pipelineKey))
     } finally {
       await env.cleanup()
     }
