@@ -12722,4 +12722,738 @@ if (args[0] === 'bot' && args[1] === 'list') {
       await env.cleanup()
     }
   })
+
+  test('REQ-55 (AC-01, AC-02 & AC-03): unified in-memory and SQLite shared-session slice truth prevents chat-title fallback evaporation, reused-card independent item_links evaporation, and post-close slid-out SQLite item evaporation', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const nowMs = 1_701_200_000_000
+      const twoDaysMs = 2 * 24 * 60 * 60 * 1000
+      const eightDaysMs = 8 * 24 * 60 * 60 * 1000
+      const bots = [
+        { id: 'bot-lead', name: 'lead-bot', paused: false },
+        { id: 'bot-dev', name: 'dev-bot', paused: false }
+      ]
+
+      const makeClaudeStep = (
+        id: string,
+        tsMs: number,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+
+      // =========================================================================
+      // AC-01a: Non-Home `chat-a` carries `[PROJ-REQ-10]` in `chat.title`, while
+      // dual `Needs You` cards `#401` and `#402` have untagged `item.title`s.
+      // Slice keys MUST inspect `item.title` only (never falling back to `chat.title`),
+      // preserving `#401` = 45k (30k parent slice + 15k `ctx_55_401`) and
+      // `#402` = 70k (50k parent slice + 20k `ctx_55_402`) without 70k evaporation.
+      // =========================================================================
+      const needsA401 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-a401',
+          number: 401,
+          status: 'needs_you',
+          title: '第一道架构决策确认（事项标题未带单号）',
+          chat: { id: 'chat-55-a', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 240_000,
+          updatedAt: nowMs - 110_000
+        }),
+        bots[0],
+        {
+          events: [
+            {
+              id: 'ask-55-a401',
+              kind: 'ask',
+              at: nowMs - 240_000,
+              data: { ask: { context: '请确认第一道架构决策', questions: [] } }
+            }
+          ]
+        },
+        nowMs
+      )!
+      const needsA402 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-a402',
+          number: 402,
+          status: 'needs_you',
+          title: '第二道发布窗口确认（事项标题未带单号）',
+          chat: { id: 'chat-55-a', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 100_000,
+          updatedAt: nowMs - 20_000
+        }),
+        bots[0],
+        {
+          events: [
+            {
+              id: 'ask-55-a402',
+              kind: 'ask',
+              at: nowMs - 100_000,
+              data: { ask: { context: '请确认第二道发布窗口', questions: [] } }
+            }
+          ]
+        },
+        nowMs
+      )!
+
+      const aggA = aggregateDualZoneState({
+        bots,
+        needsYouItems: [needsA401, needsA402],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId: new Map([
+          [
+            'bot-lead',
+            [
+              {
+                id: 'chat-55-a',
+                title: '[PROJ-REQ-10] 协调会话',
+                home: false,
+                closed: false,
+                lastActivityAt: nowMs - 10_000
+              }
+            ]
+          ]
+        ]),
+        nowMs
+      })
+      const cardA401 = aggA.items.find((it) => it.uid === 'uid-55-a401')!
+      const cardA402 = aggA.items.find((it) => it.uid === 'uid-55-a402')!
+      assert.ok(cardA401 && cardA402)
+      assert.equal(
+        Boolean(cardA401.relayChain!.find((n) => n.chatId === 'chat-55-a')!.reusedSession),
+        false,
+        'AC-01a: #401 must own its own time-window slice'
+      )
+      assert.equal(
+        Boolean(cardA402.relayChain!.find((n) => n.chatId === 'chat-55-a')!.reusedSession),
+        false,
+        'AC-01a: #402 with untagged item.title under tagged chat.title must NOT be marked reusedSession'
+      )
+
+      // AC-01b: First item `#411` explicitly carries `[PROJ-REQ-10]` in `item.title`, while follow-up
+      // `#412` omits `[TASK-ID]` in `item.title` under `chat.title = "[PROJ-REQ-10] 协调会话"`
+      const needsMix411 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-m411',
+          number: 411,
+          status: 'needs_you',
+          title: '[PROJ-REQ-10] 首单带显式单号提问',
+          chat: { id: 'chat-55-mix', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 240_000,
+          updatedAt: nowMs - 110_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const needsMix412 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-m412',
+          number: 412,
+          status: 'needs_you',
+          title: '次单追问未写显式单号',
+          chat: { id: 'chat-55-mix', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 100_000,
+          updatedAt: nowMs - 20_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const aggMix = aggregateDualZoneState({
+        bots,
+        needsYouItems: [needsMix411, needsMix412],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId: new Map([
+          [
+            'bot-lead',
+            [
+              {
+                id: 'chat-55-mix',
+                title: '[PROJ-REQ-10] 协调会话',
+                home: false,
+                closed: false,
+                lastActivityAt: nowMs - 10_000
+              }
+            ]
+          ]
+        ]),
+        nowMs
+      })
+      const cardMix412 = aggMix.items.find((it) => it.uid === 'uid-55-m412')!
+      assert.equal(
+        Boolean(cardMix412.relayChain!.find((n) => n.chatId === 'chat-55-mix')!.reusedSession),
+        false,
+        'AC-01b: mixed tagged + untagged item.title pair yields 2 distinct slice keys matching SQLite'
+      )
+
+      // =========================================================================
+      // AC-02: Both `Needs You` cards `#421` and `#422` explicitly carry `[PROJ-REQ-10]`
+      // in `item.title` on `chat-b`. `#421` counts full parent session (80k) + `ctx_55_421` (15k) = 95k;
+      // secondary `#422` marks `reusedSession: true` to skip parent session (80k) while preserving
+      // its own independent `itemNumber: 422` `item_links` (`ctx_55_422` = 20k, `reusedSessionCount: 1`).
+      // =========================================================================
+      const needsB421 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-b421',
+          number: 421,
+          status: 'needs_you',
+          title: '[PROJ-REQ-10] 同单显式单号第一问',
+          chat: { id: 'chat-55-b', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 240_000,
+          updatedAt: nowMs - 110_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const needsB422 = mapRawItemToInboxItem(
+        makeRawItem({
+          uid: 'uid-55-b422',
+          number: 422,
+          status: 'needs_you',
+          title: '[PROJ-REQ-10] 同单显式单号第二问（含独立子派发）',
+          chat: { id: 'chat-55-b', kind: 'chat', title: '[PROJ-REQ-10] 协调会话' },
+          createdAt: nowMs - 100_000,
+          updatedAt: nowMs - 20_000
+        }),
+        bots[0],
+        undefined,
+        nowMs
+      )!
+      const aggB = aggregateDualZoneState({
+        bots,
+        needsYouItems: [needsB421, needsB422],
+        activeItems: [],
+        closedItems: [],
+        messages: [],
+        worktrees: [],
+        terminals: [],
+        chatsByBotId: new Map([
+          [
+            'bot-lead',
+            [
+              {
+                id: 'chat-55-b',
+                title: '[PROJ-REQ-10] 协调会话',
+                home: false,
+                closed: false,
+                lastActivityAt: nowMs - 10_000
+              }
+            ]
+          ]
+        ]),
+        nowMs
+      })
+      const cardB421 = aggB.items.find((it) => it.uid === 'uid-55-b421')!
+      const cardB422 = aggB.items.find((it) => it.uid === 'uid-55-b422')!
+      assert.equal(
+        Boolean(cardB421.relayChain!.find((n) => n.chatId === 'chat-55-b')!.reusedSession),
+        false
+      )
+      assert.equal(
+        cardB422.relayChain!.find((n) => n.chatId === 'chat-55-b')!.reusedSession,
+        true,
+        'AC-02: secondary card with identical explicit [TASK-ID] in item.title marks reusedSession'
+      )
+
+      // =========================================================================
+      // AC-03: Older closed `#361` slid out of in-memory `closedItems` pagination and
+      // exists ONLY in `bot-items.sqlite`; in-memory `closedItems` only has recent `#362 [PROJ-REQ-41]` (22k)
+      // plus today's active item-less Stage 3 `wt-c44 [PROJ-REQ-44]` (48k) and secondary `wt-c45 [PROJ-REQ-45]`.
+      // `#362` stays sealed at 22k, `REQ-44` claims today's post-close open window (48k, 0 evaporation),
+      // and 2nd item-less `REQ-45` stays deduplicated at 0 (`reusedSessionCount: 1`).
+      // =========================================================================
+      const recentDoneC362 = makeRawItem({
+        uid: 'uid-55-c362',
+        number: 362,
+        status: 'done',
+        title: '[PROJ-REQ-41] 两天前已结案近期单',
+        chat: { id: 'chat-55-c', kind: 'chat', title: '[PROJ-REQ-40] 复用协调会话' },
+        createdAt: nowMs - twoDaysMs - 300_000,
+        updatedAt: nowMs - twoDaysMs - 200_000,
+        closedAt: nowMs - twoDaysMs - 200_000
+      })
+      const wtC44 = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-55-c44',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-44',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-55-c44:pane',
+            parentPaneKey: 'structured-agent-session-chat-55-c:pane',
+            state: 'working',
+            agentType: 'codex',
+            taskTitle: '[PROJ-REQ-44] 结案后今日新启动无单据任务',
+            stateStartedAt: nowMs - 60_000
+          }
+        ]
+      }
+      const wtC45 = {
+        workspaceKind: 'git',
+        worktreeId: 'wt-55-c45',
+        hostId: 'local',
+        bot: 'lead-bot',
+        botHome: false,
+        branch: 'refs/heads/dev-bot/task-proj-req-45',
+        isArchived: false,
+        agents: [
+          {
+            paneKey: 'structured-agent-session-worker-55-c45:pane',
+            parentPaneKey: 'structured-agent-session-chat-55-c:pane',
+            state: 'working',
+            agentType: 'codex',
+            taskTitle: '[PROJ-REQ-45] 同会话并发第二无单据任务',
+            stateStartedAt: nowMs - 30_000
+          }
+        ]
+      }
+      const aggC = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [],
+        // NOTE: `#361` is intentionally OMITTED from `closedItems` (slid out of in-memory page, only in SQLite!)
+        closedItems: [{ bot: bots[0], rawItem: recentDoneC362 }],
+        messages: [],
+        worktrees: [wtC44, wtC45],
+        terminals: [],
+        chatsByBotId: new Map([
+          [
+            'bot-lead',
+            [
+              {
+                id: 'chat-55-c',
+                title: '[PROJ-REQ-40] 复用协调会话',
+                home: false,
+                closed: false,
+                lastActivityAt: nowMs - 10_000
+              }
+            ]
+          ]
+        ]),
+        nowMs
+      })
+      const pipeC362 = aggC.completedPipelines!.find((p) => p.pipelineKey === 'task:PROJ-REQ-41')!
+      const pipeC44 = aggC.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-44')!
+      const pipeC45 = aggC.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-45')!
+      assert.ok(pipeC362 && pipeC44 && pipeC45)
+
+      // Seed Claude JSONL bills + SQLite databases for AC-01, AC-02 & AC-03
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-a.jsonl'),
+        [
+          makeClaudeStep('a-401-1', nowMs - 210_000, 10_000, 0, 300),
+          makeClaudeStep('a-401-2', nowMs - 170_000, 0, 20_000, 300),
+          makeClaudeStep('a-402-1', nowMs - 85_000, 15_000, 0, 400),
+          makeClaudeStep('a-402-2', nowMs - 45_000, 0, 35_000, 400)
+        ].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-disp-a401.jsonl'),
+        [makeClaudeStep('da-401', nowMs - 190_000, 15_000, 0, 300)].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-disp-a402.jsonl'),
+        [makeClaudeStep('da-402', nowMs - 70_000, 20_000, 0, 350)].join('\n'),
+        'utf8'
+      )
+
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-b.jsonl'),
+        [
+          makeClaudeStep('b-421-1', nowMs - 210_000, 10_000, 0, 300),
+          makeClaudeStep('b-421-2', nowMs - 170_000, 0, 20_000, 300),
+          makeClaudeStep('b-422-1', nowMs - 85_000, 15_000, 0, 400),
+          makeClaudeStep('b-422-2', nowMs - 45_000, 0, 35_000, 400)
+        ].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-disp-b421.jsonl'),
+        [makeClaudeStep('db-421', nowMs - 190_000, 15_000, 0, 300)].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-disp-b422.jsonl'),
+        [makeClaudeStep('db-422', nowMs - 70_000, 20_000, 0, 350)].join('\n'),
+        'utf8'
+      )
+
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', 'synthetic-55-c.jsonl'),
+        [
+          makeClaudeStep('c-361', nowMs - eightDaysMs - 250_000, 11_000, 0, 200),
+          makeClaudeStep('c-362', nowMs - twoDaysMs - 250_000, 22_000, 0, 300),
+          makeClaudeStep('c-44-1', nowMs - 50_000, 18_000, 0, 400),
+          makeClaudeStep('c-44-2', nowMs - 25_000, 0, 30_000, 400)
+        ].join('\n'),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      const insItem = botDb.prepare(
+        'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      insItem.run(
+        'uid-55-a401',
+        401,
+        'bot-lead',
+        'chat-55-a',
+        '第一道架构决策确认（事项标题未带单号）',
+        'needs_you',
+        nowMs - 240_000,
+        nowMs - 110_000,
+        null
+      )
+      insItem.run(
+        'uid-55-a402',
+        402,
+        'bot-lead',
+        'chat-55-a',
+        '第二道发布窗口确认（事项标题未带单号）',
+        'needs_you',
+        nowMs - 100_000,
+        nowMs - 20_000,
+        null
+      )
+      insItem.run(
+        'uid-55-b421',
+        421,
+        'bot-lead',
+        'chat-55-b',
+        '[PROJ-REQ-10] 同单显式单号第一问',
+        'needs_you',
+        nowMs - 240_000,
+        nowMs - 110_000,
+        null
+      )
+      insItem.run(
+        'uid-55-b422',
+        422,
+        'bot-lead',
+        'chat-55-b',
+        '[PROJ-REQ-10] 同单显式单号第二问（含独立子派发）',
+        'needs_you',
+        nowMs - 100_000,
+        nowMs - 20_000,
+        null
+      )
+      // Slid-out `#361` exists ONLY in `bot-items.sqlite`!
+      insItem.run(
+        'uid-55-c361',
+        361,
+        'bot-lead',
+        'chat-55-c',
+        '[PROJ-REQ-40] 八天前已滑出内存分页老单',
+        'done',
+        nowMs - eightDaysMs - 300_000,
+        nowMs - eightDaysMs - 200_000,
+        nowMs - eightDaysMs - 200_000
+      )
+      insItem.run(
+        'uid-55-c362',
+        362,
+        'bot-lead',
+        'chat-55-c',
+        '[PROJ-REQ-41] 两天前已结案近期单',
+        'done',
+        nowMs - twoDaysMs - 300_000,
+        nowMs - twoDaysMs - 200_000,
+        nowMs - twoDaysMs - 200_000
+      )
+
+      const insLink = botDb.prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+      insLink.run('uid-55-a401', 'dispatch', 'ctx_55_a401')
+      insLink.run('uid-55-a402', 'dispatch', 'ctx_55_a402')
+      insLink.run('uid-55-b421', 'dispatch', 'ctx_55_b421')
+      insLink.run('uid-55-b422', 'dispatch', 'ctx_55_b422')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insDisp = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      insDisp.run('ctx_55_a401', 'orca_session_id:sess-55-da401', String(nowMs - 200_000), String(nowMs - 200_000), String(nowMs - 180_000))
+      insDisp.run('ctx_55_a402', 'orca_session_id:sess-55-da402', String(nowMs - 80_000), String(nowMs - 80_000), String(nowMs - 60_000))
+      insDisp.run('ctx_55_b421', 'orca_session_id:sess-55-db421', String(nowMs - 200_000), String(nowMs - 200_000), String(nowMs - 180_000))
+      insDisp.run('ctx_55_b422', 'orca_session_id:sess-55-db422', String(nowMs - 80_000), String(nowMs - 80_000), String(nowMs - 60_000))
+      orchDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['chat-55-a', 'synthetic-55-a'],
+        ['sess-55-da401', 'synthetic-55-disp-a401'],
+        ['sess-55-da402', 'synthetic-55-disp-a402'],
+        ['chat-55-b', 'synthetic-55-b'],
+        ['sess-55-db421', 'synthetic-55-disp-b421'],
+        ['sess-55-db422', 'synthetic-55-disp-b422'],
+        ['chat-55-c', 'synthetic-55-c']
+      ] as const) {
+        insSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+
+      // Verify AC-01 Token accuracy: `#401` = 45k, `#402` = 70k (0 evaporation!)
+      const targetsA = [cardA401, cardA402].map((it) => ({
+        pipelineKey: it.pipelineKey!,
+        taskKey: it.taskKey ?? null,
+        title: it.title,
+        isCompleted: false,
+        relayChain: it.relayChain ?? [],
+        workerPods: it.workerPods ?? [],
+        updatedAt: it.updatedAt
+      }))
+      const badgesA = await engine.collectPipelineBadges(targetsA, {})
+      assert.equal(badgesA.badgesByPipelineKey.get(cardA401.pipelineKey!)?.totalInputTokens, 45_000)
+      assert.equal(badgesA.badgesByPipelineKey.get(cardA402.pipelineKey!)?.totalInputTokens, 70_000)
+      assert.deepEqual(
+        (await engine.diagnosePipeline(targetsA[1])).badge,
+        badgesA.badgesByPipelineKey.get(cardA402.pipelineKey!)
+      )
+
+      // Verify AC-02 Token accuracy: `#421` = 95k (80k parent + 15k `ctx_55_b421`),
+      // `#422` = 20k (skips 80k parent via `reusedSession: true`, preserves own `ctx_55_b422` 20k, `reusedSessionCount: 1`)
+      const targetsB = [cardB421, cardB422].map((it) => ({
+        pipelineKey: it.pipelineKey!,
+        taskKey: it.taskKey ?? null,
+        title: it.title,
+        isCompleted: false,
+        relayChain: it.relayChain ?? [],
+        workerPods: it.workerPods ?? [],
+        updatedAt: it.updatedAt
+      }))
+      const badgesB = await engine.collectPipelineBadges(targetsB, {})
+      assert.equal(badgesB.badgesByPipelineKey.get(cardB421.pipelineKey!)?.totalInputTokens, 95_000)
+      assert.equal(badgesB.badgesByPipelineKey.get(cardB422.pipelineKey!)?.totalInputTokens, 20_000)
+      assert.equal(badgesB.badgesByPipelineKey.get(cardB422.pipelineKey!)?.reusedSessionCount, 1)
+      const diagB422 = await engine.diagnosePipeline(targetsB[1])
+      assert.deepEqual(
+        diagB422.badge,
+        badgesB.badgesByPipelineKey.get(cardB422.pipelineKey!)
+      )
+      assert.equal(
+        diagB422.relayNodeSummaries?.[0]?.totalInputTokens,
+        20_000,
+        'AC-02 drawer relayNodeSummaries must attribute 20k independent item_links dispatch to card #422 node'
+      )
+      assert.equal(
+        diagB422.botSummaries?.[0]?.totalInputTokens,
+        20_000,
+        'AC-02 drawer botSummaries must attribute 20k independent item_links dispatch to lead-bot'
+      )
+
+      // Order-invariance check when `sortInboxItems` orders newer `#422` ahead of `#421`
+      const reversedBadgesB = await engine.collectPipelineBadges([targetsB[1], targetsB[0]], {})
+      assert.deepEqual(
+        reversedBadgesB.badgesByPipelineKey.get(cardB421.pipelineKey!),
+        badgesB.badgesByPipelineKey.get(cardB421.pipelineKey!)
+      )
+      assert.deepEqual(
+        reversedBadgesB.badgesByPipelineKey.get(cardB422.pipelineKey!),
+        badgesB.badgesByPipelineKey.get(cardB422.pipelineKey!)
+      )
+
+      // Also verify cross-pipeline duplicate-itemNumber guard: cloning `#421`'s bound itemNumber onto
+      // another reused card must NOT double-count `#421`'s `ctx_55_b421` (15k)!
+      const clonedSameItemCard: typeof cardB422 = {
+        ...cardB422,
+        uid: 'uid-55-b421-dup',
+        number: 421,
+        pipelineKey: 'task:PROJ-REQ-10',
+        relayChain: cardB421.relayChain!.map((n) => ({ ...n }))
+      }
+      const dupItems = [
+        { ...cardB421 },
+        clonedSameItemCard
+      ]
+      annotateSharedSessionsAcrossPipelines({
+        items: dupItems,
+        activePipelines: [],
+        completedPipelines: []
+      })
+      const dupTargets = dupItems.map((it) => ({
+        pipelineKey: it.pipelineKey!,
+        taskKey: it.taskKey ?? null,
+        title: it.title,
+        isCompleted: false,
+        relayChain: it.relayChain ?? [],
+        workerPods: it.workerPods ?? [],
+        updatedAt: it.updatedAt
+      }))
+      const dupBadges = await engine.collectPipelineBadges(dupTargets, {})
+      assert.equal(
+        dupBadges.badgesByPipelineKey.get(dupItems[1].pipelineKey!)?.totalInputTokens,
+        0,
+        'Reused card sharing already-claimed itemNumber 421 must not double-count 421 item_links'
+      )
+      assert.equal(
+        (await engine.diagnosePipeline(dupTargets[1])).badge.totalInputTokens,
+        0
+      )
+
+      // Verify AC-03 Token accuracy: `#362` = 22k, `REQ-44` = 48k (`reusedSessionCount` cleared),
+      // `REQ-45` = 0 (`reusedSessionCount: 1`, no double-counting of 48k)
+      const targetsC = [
+        {
+          pipelineKey: pipeC362.pipelineKey,
+          taskKey: pipeC362.taskKey,
+          title: pipeC362.title,
+          isCompleted: true,
+          relayChain: pipeC362.relayChain,
+          workerPods: [],
+          updatedAt: pipeC362.updatedAt
+        },
+        {
+          pipelineKey: pipeC44.pipelineKey,
+          taskKey: pipeC44.taskKey,
+          title: pipeC44.title,
+          isCompleted: false,
+          relayChain: pipeC44.relayChain,
+          workerPods: pipeC44.workerPods,
+          updatedAt: pipeC44.updatedAt
+        },
+        {
+          pipelineKey: pipeC45.pipelineKey,
+          taskKey: pipeC45.taskKey,
+          title: pipeC45.title,
+          isCompleted: false,
+          relayChain: pipeC45.relayChain,
+          workerPods: pipeC45.workerPods,
+          updatedAt: pipeC45.updatedAt
+        }
+      ]
+      const badgesC = await engine.collectPipelineBadges(targetsC, {})
+      assert.equal(badgesC.badgesByPipelineKey.get('task:PROJ-REQ-41')?.totalInputTokens, 22_000)
+      assert.equal(
+        badgesC.badgesByPipelineKey.get('task:PROJ-REQ-44')?.totalInputTokens,
+        48_000,
+        'AC-03: post-close active item-less REQ-44 must own today 48k open window when older #361 exists only in SQLite'
+      )
+      assert.equal(
+        badgesC.badgesByPipelineKey.get('task:PROJ-REQ-44')?.reusedSessionCount,
+        undefined
+      )
+      assert.equal(badgesC.badgesByPipelineKey.get('task:PROJ-REQ-45')?.totalInputTokens, 0)
+      assert.equal(badgesC.badgesByPipelineKey.get('task:PROJ-REQ-45')?.reusedSessionCount, 1)
+      assert.deepEqual(
+        (await engine.diagnosePipeline(targetsC[1])).badge,
+        badgesC.badgesByPipelineKey.get('task:PROJ-REQ-44')
+      )
+
+      // Worker poll-path parity: `readKnownChatItemsForChats` hydrates slid-out SQLite `#361` into
+      // `extraKnownChatItems` so in-memory `relayChain` node flags also clear `reusedSession` directly,
+      // and cache round-trip leaves zero `undefined` own properties.
+      const dbKnownForC = await engine.readKnownChatItemsForChats(['chat-55-c'])
+      assert.equal(dbKnownForC.length, 2)
+      const aggCWithDbKnown = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [],
+        closedItems: [{ bot: bots[0], rawItem: recentDoneC362 }],
+        messages: [],
+        worktrees: [wtC44, wtC45],
+        terminals: [],
+        chatsByBotId: new Map([
+          [
+            'bot-lead',
+            [
+              {
+                id: 'chat-55-c',
+                title: '[PROJ-REQ-40] 复用协调会话',
+                home: false,
+                closed: false,
+                lastActivityAt: nowMs - 10_000
+              }
+            ]
+          ]
+        ]),
+        extraKnownChatItems: dbKnownForC,
+        nowMs
+      })
+      const hydratedC44 = aggCWithDbKnown.activePipelines.find(
+        (p) => p.pipelineKey === 'task:PROJ-REQ-44'
+      )!
+      const hydratedC45 = aggCWithDbKnown.activePipelines.find(
+        (p) => p.pipelineKey === 'task:PROJ-REQ-45'
+      )!
+      assert.equal(
+        Boolean(hydratedC44.relayChain.find((n) => n.chatId === 'chat-55-c')?.reusedSession),
+        false,
+        'Worker SQLite-hydrated knownChatItems unmarks reusedSession on first post-close active item-less card'
+      )
+      assert.equal(
+        hydratedC45.relayChain.find((n) => n.chatId === 'chat-55-c')?.reusedSession,
+        true,
+        'Second concurrent item-less card remains reusedSession against first open-window owner'
+      )
+      const roundTripSnap = ensureSafeInboxSnapshot(
+        truncateSnapshotForCache({
+          items: [...aggA.items, ...aggB.items],
+          activePipelines: aggC.activePipelines,
+          completedPipelines: aggC.completedPipelines,
+          lastSyncedAt: nowMs,
+          pollError: null,
+          partialWarnings: [],
+          pollIntervalSeconds: 15,
+          notificationsEnabled: true
+        })
+      )
+      for (const node of [
+        ...roundTripSnap.items.flatMap((i) => i.relayChain ?? []),
+        ...roundTripSnap.activePipelines.flatMap((p) => p.relayChain)
+      ]) {
+        for (const k of Object.keys(node)) {
+          assert.notEqual((node as Record<string, unknown>)[k], undefined)
+        }
+      }
+    } finally {
+      await env.cleanup()
+    }
+  })
 })

@@ -87,6 +87,8 @@ export type RelayNode = {
   delegatedTo?: string | null
   sharedSession?: boolean
   reusedSession?: boolean
+  reusedItemLinksClaimed?: boolean
+  postCloseOpenWindowCandidate?: boolean
   primaryPipelineKey?: string | null
   primaryTaskKey?: string | null
 }

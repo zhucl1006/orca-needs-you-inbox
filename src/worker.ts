@@ -22,6 +22,7 @@ import {
   computeStatusBarState,
   ensureSafeInboxSnapshot,
   extractBotHomeWorkingSignals,
+  extractItemOwnTaskKey,
   extractOrchestrationRecords,
   extractTaskKey,
   findLatestAskEvent,
@@ -1675,6 +1676,39 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }).visibleItems
         }
 
+        let dbKnownChatItems: Array<{
+          chatId: string
+          itemNumber: number | null
+          uid: string | null
+          taskKey: string | null
+        }> = []
+        if (!allBotsFailed && tokenDiagnosticsEnabled) {
+          try {
+            const candidateChatIds = new Set<string>(trackedChatIds)
+            for (const it of finalItems) {
+              if (it.chatId) candidateChatIds.add(it.chatId)
+            }
+            for (const pair of [...botActivePairs, ...botClosedPairs]) {
+              if (typeof pair.rawItem.chat?.id === 'string') {
+                candidateChatIds.add(pair.rawItem.chat.id)
+              }
+            }
+            for (const p of [
+              ...(currentSnapshot.activePipelines ?? []),
+              ...(currentSnapshot.completedPipelines ?? [])
+            ]) {
+              for (const n of p.relayChain ?? []) {
+                if (typeof n.chatId === 'string' && n.chatId) {
+                  candidateChatIds.add(n.chatId)
+                }
+              }
+            }
+            dbKnownChatItems = await tokenEngine.readKnownChatItemsForChats(candidateChatIds)
+          } catch {
+            dbKnownChatItems = []
+          }
+        }
+
         const aggregated = allBotsFailed
           ? {
               items: sortInboxItems(finalItems),
@@ -1690,6 +1724,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               worktrees: rawWorktrees,
               terminals: rawTerminals,
               chatsByBotId,
+              extraKnownChatItems: dbKnownChatItems,
               nowMs
             })
 
@@ -1743,10 +1778,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             itemNumber: number | null
             uid: string | null
             taskKey: string | null
-          }> = []
+          }> = [...dbKnownChatItems]
           for (const pair of [...botRawPairs, ...botActivePairs, ...botClosedPairs]) {
             const rChat = pair.rawItem.chat
-            if (!rChat || rChat.kind === 'home' || typeof rChat.id !== 'string') {
+            if (!rChat || typeof rChat.id !== 'string') {
               continue
             }
             const cid = normalizeChatId(rChat.id)
@@ -1754,9 +1789,6 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               continue
             }
             const rTitle = typeof pair.rawItem.title === 'string' ? pair.rawItem.title : ''
-            const rChatTitle =
-              (typeof rChat.title === 'string' ? rChat.title : '') ||
-              (partialChatTitleByChatId.get(cid) ?? '')
             partialKnownChatItems.push({
               chatId: cid,
               itemNumber:
@@ -1764,7 +1796,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                   ? pair.rawItem.number
                   : null,
               uid: typeof pair.rawItem.uid === 'string' && pair.rawItem.uid.trim() ? pair.rawItem.uid.trim() : null,
-              taskKey: extractTaskKey(rTitle, rChatTitle)
+              taskKey: extractItemOwnTaskKey(rTitle)
             })
           }
           for (const it of aggregated.items) {
@@ -1779,7 +1811,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               chatId: cid,
               itemNumber: typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null,
               uid: it.uid || null,
-              taskKey: it.taskKey ?? extractTaskKey(it.title, partialChatTitleByChatId.get(cid) ?? '')
+              taskKey: extractItemOwnTaskKey(it.title)
             })
           }
           annotateSharedSessionsAcrossPipelines({

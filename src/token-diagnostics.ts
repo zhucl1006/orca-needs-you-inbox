@@ -3,7 +3,12 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { normalizeChatId, toEpochMs } from './domain.ts'
+import {
+  buildItemSliceKey,
+  extractItemOwnTaskKey,
+  normalizeChatId,
+  toEpochMs
+} from './domain.ts'
 import {
   deriveDiagnosticGuardrailRules,
   formatGuardrailRulesMarkdown
@@ -1381,13 +1386,18 @@ type ReusedSessionBadgeMeta = {
 }
 
 function extractTargetReusedSessionMeta(
-  chain: readonly RelayNode[] | undefined
+  chain: readonly RelayNode[] | undefined,
+  promotedOpenWindowNodes?: ReadonlySet<string>
 ): ReusedSessionBadgeMeta {
   const seenReusedSessions = new Set<string>()
   const primaryKeys: string[] = []
   const seenPrimaryKeys = new Set<string>()
   for (const node of chain ?? []) {
-    if (node.roleKind !== 'bot' || !node.reusedSession) {
+    if (
+      node.roleKind !== 'bot' ||
+      !node.reusedSession ||
+      promotedOpenWindowNodes?.has(node.nodeId)
+    ) {
       continue
     }
     const sessionKey = stripSessionPrefix(node.chatId) ?? `node:${node.nodeId}`
@@ -1913,11 +1923,14 @@ export function createTokenDiagnosticsEngine(deps: {
   }
 
   const resolveSessionsForTarget = async (
-    target: TokenPipelineTarget
+    target: TokenPipelineTarget,
+    primaryClaimedScopedItems?: ReadonlySet<string>,
+    sharedClaimedItemUids?: Set<string>
   ): Promise<{
     candidates: SessionCandidate[]
     worktreeSelectors: string[]
     localPaths: string[]
+    reusedMeta: ReusedSessionBadgeMeta
   }> => {
     const nowMs = now()
     const botDbExists = Boolean(await fileStatOrNull(botItemsDbPath))
@@ -2108,6 +2121,7 @@ export function createTokenDiagnosticsEngine(deps: {
       closedAt: number | null
     }
     const chatSiblingsByChatId = new Map<string, DbChatSiblingItem[]>()
+    const promotedOpenWindowNodes = new Set<string>()
     const botRowsFromDb = new Map<
       string,
       {
@@ -2142,7 +2156,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
         for (let chainIdx = 0; chainIdx < chain.length; chainIdx++) {
           const node = chain[chainIdx]
-          if (node.roleKind !== 'bot' || node.reusedSession) {
+          if (node.roleKind !== 'bot') {
             continue
           }
           let uid: string | null = null
@@ -2156,6 +2170,96 @@ export function createTokenDiagnosticsEngine(deps: {
           let createdAt: number | null = null
           let updatedAt: number | null = null
           let closedAt: number | null = null
+
+          if (node.reusedSession) {
+            if (
+              node.botId &&
+              itemNumber !== null &&
+              !node.reusedItemLinksClaimed &&
+              !primaryClaimedScopedItems?.has(`${node.botId}::${itemNumber}`)
+            ) {
+              const ownRow = byBotNumStmt.get(node.botId, itemNumber)
+              const ownUid = ownRow && typeof ownRow.uid === 'string' ? ownRow.uid : ''
+              if (ownUid && !sharedClaimedItemUids?.has(ownUid)) {
+                sharedClaimedItemUids?.add(ownUid)
+                itemUidsToQuery.add(ownUid)
+                const links = linksStmt.all(ownUid)
+                for (const l of links) {
+                  addDispatchRef(l.ref as string | undefined, node.displayName, {
+                    nodeId: node.nodeId,
+                    botId: node.botId ?? null,
+                    botDisplayName: node.displayName,
+                    round: node.round || 1,
+                    hopOrder: chainIdx,
+                    scopeHint: 'Worker'
+                  })
+                }
+              }
+              continue
+            }
+
+            if (
+              node.postCloseOpenWindowCandidate &&
+              itemNumber === null &&
+              !target.isCompleted &&
+              chatId
+            ) {
+              const probeKeys = Array.from(
+                new Set(
+                  [chatId, `orca_session_id:${chatId}`, rawChatCol].filter(
+                    (x): x is string => typeof x === 'string' && x.length > 0
+                  )
+                )
+              )
+              const probeSeenUids = new Set<string>()
+              const probeRows: Array<Record<string, unknown>> = []
+              for (const qk of probeKeys) {
+                for (const r of byChatStmt.all(qk) as Array<Record<string, unknown>>) {
+                  const rUid = typeof r.uid === 'string' ? r.uid : ''
+                  if (rUid && probeSeenUids.has(rUid)) {
+                    continue
+                  }
+                  if (rUid) {
+                    probeSeenUids.add(rUid)
+                  }
+                  probeRows.push(r)
+                }
+              }
+              const probeDistinctSliceKeys = new Set<string>()
+              let allProbeRowsClosed = probeRows.length > 0
+              for (const pr of probeRows) {
+                const prTitle = typeof pr.title === 'string' ? pr.title : ''
+                const prTk = extractItemOwnTaskKey(prTitle)
+                const prNum =
+                  typeof pr.number === 'number' && Number.isFinite(pr.number) ? pr.number : null
+                const prSliceKey = buildItemSliceKey({
+                  itemOwnTaskKey: prTk,
+                  itemNumber: prNum,
+                  uid: typeof pr.uid === 'string' ? pr.uid : null
+                })
+                if (prSliceKey) {
+                  probeDistinctSliceKeys.add(prSliceKey)
+                }
+                const prStatus =
+                  typeof pr.status === 'string' && pr.status.trim()
+                    ? pr.status.trim().toLowerCase()
+                    : null
+                const prClosed = parseIsoOrEpochMs(pr.closed_at)
+                const isPrClosed =
+                  prStatus === 'done' || prStatus === 'canceled' || prClosed !== null
+                if (!isPrClosed) {
+                  allProbeRowsClosed = false
+                }
+              }
+              if (probeDistinctSliceKeys.size >= 2 && allProbeRowsClosed) {
+                promotedOpenWindowNodes.add(node.nodeId)
+              } else {
+                continue
+              }
+            } else {
+              continue
+            }
+          }
 
           if (node.botId && itemNumber !== null) {
             const row = byBotNumStmt.get(node.botId, itemNumber)
@@ -2222,12 +2326,18 @@ export function createTokenDiagnosticsEngine(deps: {
             }> = []
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
-              const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
-              const rowTaskKey = m ? m[1] : null
-              distinctKeys.add(rowTaskKey ?? `uid:${String(cr.uid ?? '')}`)
+              const rowTaskKey = extractItemOwnTaskKey(titleStr)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
+              const rowSliceKey = buildItemSliceKey({
+                itemOwnTaskKey: rowTaskKey,
+                itemNumber: crNum,
+                uid: crUid
+              })
+              if (rowSliceKey) {
+                distinctKeys.add(rowSliceKey)
+              }
               const crStatus =
                 typeof cr.status === 'string' && cr.status.trim()
                   ? cr.status.trim().toLowerCase()
@@ -2311,6 +2421,7 @@ export function createTokenDiagnosticsEngine(deps: {
           }
 
           if (uid) {
+            sharedClaimedItemUids?.add(uid)
             itemUidsToQuery.add(uid)
             const links = linksStmt.all(uid)
             for (const l of links) {
@@ -2345,7 +2456,12 @@ export function createTokenDiagnosticsEngine(deps: {
     }
     const homeSessionIdsToQuery = new Set<string>()
     for (const node of chain) {
-      if (node.roleKind !== 'bot' || node.reusedSession) continue
+      if (
+        node.roleKind !== 'bot' ||
+        (node.reusedSession && !promotedOpenWindowNodes.has(node.nodeId))
+      ) {
+        continue
+      }
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) continue
@@ -2417,7 +2533,7 @@ export function createTokenDiagnosticsEngine(deps: {
         round: node.round || 1,
         hopOrder: i
       })
-      if (node.reusedSession) {
+      if (node.reusedSession && !promotedOpenWindowNodes.has(node.nodeId)) {
         continue
       }
       const dbInfo = botRowsFromDb.get(node.nodeId)
@@ -2713,7 +2829,8 @@ export function createTokenDiagnosticsEngine(deps: {
     return {
       candidates,
       worktreeSelectors: Array.from(worktreeSelectorSet),
-      localPaths: Array.from(localPathSet)
+      localPaths: Array.from(localPathSet),
+      reusedMeta: extractTargetReusedSessionMeta(chain, promotedOpenWindowNodes)
     }
   }
 
@@ -3611,6 +3728,69 @@ export function createTokenDiagnosticsEngine(deps: {
       return { ...metrics }
     },
 
+    async readKnownChatItemsForChats(
+      chatIds: Iterable<string>
+    ): Promise<
+      Array<{
+        chatId: string
+        itemNumber: number | null
+        uid: string | null
+        taskKey: string | null
+      }>
+    > {
+      const cleanIds = Array.from(
+        new Set(
+          Array.from(chatIds)
+            .map((id) => stripSessionPrefix(id))
+            .filter((id): id is string => Boolean(id))
+        )
+      )
+      if (cleanIds.length === 0 || !(await fileStatOrNull(botItemsDbPath))) {
+        return []
+      }
+      const out: Array<{
+        chatId: string
+        itemNumber: number | null
+        uid: string | null
+        taskKey: string | null
+      }> = []
+      withReadOnlySqlite(botItemsDbPath, (db) => {
+        const itemCols = getTableColumns(db, 'items')
+        if (!itemCols.has('uid') || !itemCols.has('chat_id')) {
+          return
+        }
+        const numberSel = itemCols.has('number') ? ', number' : ''
+        const titleSel = itemCols.has('title') ? ', title' : ''
+        const byChatStmt = db.prepare(
+          `SELECT uid${numberSel}${titleSel} FROM items WHERE chat_id = ?`
+        )
+        for (const cid of cleanIds) {
+          const seenUids = new Set<string>()
+          for (const qk of [cid, `orca_session_id:${cid}`]) {
+            for (const r of byChatStmt.all(qk) as Array<Record<string, unknown>>) {
+              const rUid = typeof r.uid === 'string' && r.uid.trim() ? r.uid.trim() : null
+              if (rUid && seenUids.has(rUid)) {
+                continue
+              }
+              if (rUid) {
+                seenUids.add(rUid)
+              }
+              const rNum =
+                typeof r.number === 'number' && Number.isFinite(r.number) ? r.number : null
+              const rTitle = typeof r.title === 'string' ? r.title : ''
+              out.push({
+                chatId: cid,
+                itemNumber: rNum,
+                uid: rUid,
+                taskKey: extractItemOwnTaskKey(rTitle)
+              })
+            }
+          }
+        }
+      })
+      return out
+    },
+
     async resolveLaunchContext(target: TokenPipelineTarget): Promise<{
       worktreeSelector: string | null
       primaryProvider: string | null
@@ -3677,13 +3857,32 @@ export function createTokenDiagnosticsEngine(deps: {
       const nextPersistedCache: Record<string, TokenSummaryCacheEntry> = { ...persistedCache }
       let cacheChanged = false
 
+      const primaryClaimedScopedItems = new Set<string>()
+      for (const t of targets) {
+        for (const n of t.relayChain ?? []) {
+          if (
+            n.roleKind === 'bot' &&
+            !n.reusedSession &&
+            n.botId &&
+            typeof n.itemNumber === 'number' &&
+            Number.isFinite(n.itemNumber)
+          ) {
+            primaryClaimedScopedItems.add(`${n.botId}::${n.itemNumber}`)
+          }
+        }
+      }
+      const sharedClaimedItemUids = new Set<string>()
+
       for (const target of targets) {
         if (signal?.aborted || now() - startTime > softBudgetMs) {
           break
         }
         try {
-          const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
-          const { candidates } = await resolveSessionsForTarget(target)
+          const { candidates, reusedMeta } = await resolveSessionsForTarget(
+            target,
+            primaryClaimedScopedItems,
+            sharedClaimedItemUids
+          )
           if (candidates.length === 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
@@ -3751,8 +3950,7 @@ export function createTokenDiagnosticsEngine(deps: {
     },
 
     async diagnosePipeline(target: TokenPipelineTarget): Promise<PipelineTokenDiagnosisDetail> {
-      const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
-      const { candidates } = await resolveSessionsForTarget(target)
+      const { candidates, reusedMeta } = await resolveSessionsForTarget(target)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
       const evaluations: SessionEvaluation[] = []
 

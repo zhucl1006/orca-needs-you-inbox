@@ -1394,6 +1394,32 @@ export function extractTaskKey(...titles: ReadonlyArray<string | null | undefine
   return null
 }
 
+/**
+ * Single source of truth for per-item slice keys shared across in-memory `domain.ts`, `worker.ts`,
+ * and SQLite `token-diagnostics.ts`: extracts explicit `[TASK-ID]` strictly from the item's own
+ * `item.title` without ever falling back to `chat.title`.
+ */
+export function extractItemOwnTaskKey(itemTitle: string | null | undefined): string | null {
+  return extractTaskKey(itemTitle)
+}
+
+export function buildItemSliceKey(params: {
+  itemOwnTaskKey: string | null | undefined
+  itemNumber?: number | null
+  uid?: string | null
+}): string | null {
+  if (typeof params.itemOwnTaskKey === 'string' && params.itemOwnTaskKey.trim()) {
+    return `task:${params.itemOwnTaskKey.trim()}`
+  }
+  if (typeof params.itemNumber === 'number' && Number.isFinite(params.itemNumber)) {
+    return `item:${params.itemNumber}`
+  }
+  if (typeof params.uid === 'string' && params.uid.trim()) {
+    return `uid:${params.uid.trim()}`
+  }
+  return null
+}
+
 export function extractBranchTaskKey(rawBranch: string | null | undefined): string | null {
   if (typeof rawBranch !== 'string' || !rawBranch.trim()) {
     return null
@@ -4209,6 +4235,12 @@ export function aggregateDualZoneState(params: {
   worktrees: readonly RawWorktreeEntry[]
   terminals?: readonly RawTerminalEntry[]
   chatsByBotId: ReadonlyMap<string, readonly RawBotChat[]>
+  extraKnownChatItems?: ReadonlyArray<{
+    chatId: string | null | undefined
+    itemNumber?: number | null
+    uid?: string | null
+    taskKey?: string | null
+  }>
   nowMs: number
 }): {
   items: InboxItem[]
@@ -4267,6 +4299,22 @@ export function aggregateDualZoneState(params: {
     uid: string | null
     taskKey: string | null
   }> = []
+  for (const ki of params.extraKnownChatItems ?? []) {
+    if (typeof ki.chatId !== 'string' || !ki.chatId.trim()) {
+      continue
+    }
+    const cleanId = normalizeChatId(ki.chatId)
+    if (!cleanId) {
+      continue
+    }
+    knownChatItems.push({
+      chatId: cleanId,
+      itemNumber:
+        typeof ki.itemNumber === 'number' && Number.isFinite(ki.itemNumber) ? ki.itemNumber : null,
+      uid: typeof ki.uid === 'string' && ki.uid.trim() ? ki.uid.trim() : null,
+      taskKey: typeof ki.taskKey === 'string' && ki.taskKey.trim() ? ki.taskKey.trim() : null
+    })
+  }
 
   const getItemTimestamp = (rawItem: RawBotItem): number =>
     Math.max(
@@ -4304,7 +4352,21 @@ export function aggregateDualZoneState(params: {
     const itemChatTitle =
       (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
       (!homeFlag && cleanChatId ? chatTitleByChatId.get(cleanChatId) ?? '' : '')
-    const tk = extractTaskKey(itemTitle, itemChatTitle)
+    const itemOwnTaskKey = extractItemOwnTaskKey(itemTitle)
+    const tk = itemOwnTaskKey ?? extractTaskKey(itemChatTitle)
+
+    if (cleanChatId) {
+      const rawNum =
+        typeof pair.rawItem.number === 'number' && Number.isFinite(pair.rawItem.number)
+          ? pair.rawItem.number
+          : null
+      knownChatItems.push({
+        chatId: cleanChatId,
+        itemNumber: rawNum,
+        uid: uid || null,
+        taskKey: itemOwnTaskKey
+      })
+    }
 
     if (cleanChatId && !homeFlag) {
       if (tk && !chatTaskKeyByChatId.has(cleanChatId)) {
@@ -4314,16 +4376,6 @@ export function aggregateDualZoneState(params: {
       if (!prev || getItemTimestamp(pair.rawItem) >= getItemTimestamp(prev)) {
         itemsByChatId.set(cleanChatId, pair.rawItem)
       }
-      const rawNum =
-        typeof pair.rawItem.number === 'number' && Number.isFinite(pair.rawItem.number)
-          ? pair.rawItem.number
-          : null
-      knownChatItems.push({
-        chatId: cleanChatId,
-        itemNumber: rawNum,
-        uid: uid || null,
-        taskKey: tk
-      })
     }
     if (tk) {
       const btk = `${pair.bot.id}::${tk}`
@@ -4339,18 +4391,19 @@ export function aggregateDualZoneState(params: {
     upperItemUids.add(item.uid)
     const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
     const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
-    const tk = item.taskKey ?? extractTaskKey(item.title, chatTitle)
+    const itemOwnTaskKey = extractItemOwnTaskKey(item.title)
+    const tk = item.taskKey ?? itemOwnTaskKey ?? extractTaskKey(chatTitle)
     if (tk && !homeFlag) {
       if (!chatTaskKeyByChatId.has(item.chatId)) {
         chatTaskKeyByChatId.set(item.chatId, tk)
       }
     }
-    if (!homeFlag && item.chatId) {
+    if (item.chatId) {
       knownChatItems.push({
         chatId: item.chatId,
         itemNumber: typeof item.number === 'number' && Number.isFinite(item.number) ? item.number : null,
         uid: item.uid || null,
-        taskKey: tk
+        taskKey: itemOwnTaskKey
       })
     }
     if (!homeFlag && !itemsByChatId.has(item.chatId)) {
@@ -6043,6 +6096,8 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       if (
         node.sharedSession === undefined &&
         node.reusedSession === undefined &&
+        node.reusedItemLinksClaimed === undefined &&
+        node.postCloseOpenWindowCandidate === undefined &&
         node.primaryPipelineKey === undefined &&
         node.primaryTaskKey === undefined
       ) {
@@ -6051,6 +6106,8 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       const cleanNode: RelayNode = { ...node }
       delete cleanNode.sharedSession
       delete cleanNode.reusedSession
+      delete cleanNode.reusedItemLinksClaimed
+      delete cleanNode.postCloseOpenWindowCandidate
       delete cleanNode.primaryPipelineKey
       delete cleanNode.primaryTaskKey
       return cleanNode
@@ -6134,6 +6191,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     idx: number
     pipelineKey: string
     taskKey: string | null
+    ownItemTitleTaskKey: string | null
     cardItemNumber: number | null
     updatedAt: number
     getChain: () => RelayNode[]
@@ -6154,6 +6212,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       idx: i,
       pipelineKey: it.pipelineKey ?? `needs:${it.uid}`,
       taskKey: it.taskKey ?? null,
+      ownItemTitleTaskKey: extractItemOwnTaskKey(it.title),
       cardItemNumber: typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null,
       updatedAt: it.updatedAt,
       getChain: () => params.items[i].relayChain ?? [],
@@ -6177,6 +6236,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       idx: i,
       pipelineKey: p.pipelineKey,
       taskKey: p.taskKey,
+      ownItemTitleTaskKey: extractItemOwnTaskKey(p.title),
       cardItemNumber:
         typeof p.itemNumber === 'number' && Number.isFinite(p.itemNumber) ? p.itemNumber : null,
       updatedAt: p.updatedAt,
@@ -6201,6 +6261,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       idx: i,
       pipelineKey: p.pipelineKey,
       taskKey: p.taskKey,
+      ownItemTitleTaskKey: extractItemOwnTaskKey(p.title),
       cardItemNumber:
         typeof p.itemNumber === 'number' && Number.isFinite(p.itemNumber) ? p.itemNumber : null,
       updatedAt: p.updatedAt,
@@ -6297,6 +6358,8 @@ export function annotateSharedSessionsAcrossPipelines(params: {
   type NodeSharedPatch = {
     sharedSession: true
     reusedSession?: true
+    reusedItemLinksClaimed?: true
+    postCloseOpenWindowCandidate?: true
     primaryPipelineKey?: string
     primaryTaskKey?: string | null
     foreignUrlsToScrub?: ReadonlySet<string>
@@ -6313,6 +6376,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
 
   const knownNumsBySession = new Map<string, Set<number>>()
   const knownSliceKeysBySession = new Map<string, Set<string>>()
+  const knownItemTaskKeyBySessionAndNum = new Map<string, Map<number, string | null>>()
   for (const ki of params.knownChatItems ?? []) {
     if (typeof ki.chatId !== 'string' || !ki.chatId.trim()) {
       continue
@@ -6323,6 +6387,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     }
     const num =
       typeof ki.itemNumber === 'number' && Number.isFinite(ki.itemNumber) ? ki.itemNumber : null
+    const ownTk = typeof ki.taskKey === 'string' && ki.taskKey.trim() ? ki.taskKey.trim() : null
     if (num !== null) {
       let numSet = knownNumsBySession.get(sk)
       if (!numSet) {
@@ -6330,14 +6395,20 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         knownNumsBySession.set(sk, numSet)
       }
       numSet.add(num)
+      let numTaskMap = knownItemTaskKeyBySessionAndNum.get(sk)
+      if (!numTaskMap) {
+        numTaskMap = new Map<number, string | null>()
+        knownItemTaskKeyBySessionAndNum.set(sk, numTaskMap)
+      }
+      if (!numTaskMap.has(num) || ownTk !== null) {
+        numTaskMap.set(num, ownTk)
+      }
     }
-    const sliceKey = ki.taskKey
-      ? `task:${ki.taskKey}`
-      : num !== null
-        ? `item:${num}`
-        : typeof ki.uid === 'string' && ki.uid.trim()
-          ? `uid:${ki.uid.trim()}`
-          : null
+    const sliceKey = buildItemSliceKey({
+      itemOwnTaskKey: ownTk,
+      itemNumber: num,
+      uid: ki.uid
+    })
     if (sliceKey) {
       let sliceSet = knownSliceKeysBySession.get(sk)
       if (!sliceSet) {
@@ -6354,16 +6425,35 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     }
     const entries = Array.from(byCard.values())
     const isHomeSession = entries.some((e) => e.anyHomeNode)
+    const chatTitle = params.chatTitleByChatId?.get(sessionKey) ?? ''
+    const chatTitleTaskKey = extractTaskKey(chatTitle)
+    const sessionItemTaskMap = knownItemTaskKeyBySessionAndNum.get(sessionKey)
+    const resolveBoundItemSliceTaskKey = (card: CardEntry, num: number): string | null => {
+      if (sessionItemTaskMap && sessionItemTaskMap.has(num)) {
+        return sessionItemTaskMap.get(num) ?? null
+      }
+      if (card.zone === 'needs') {
+        return card.ownItemTitleTaskKey
+      }
+      return (
+        card.ownItemTitleTaskKey ??
+        (chatTitleTaskKey && card.taskKey === chatTitleTaskKey ? null : card.taskKey)
+      )
+    }
+
     const distinctBoundItemNums = new Set<number>(knownNumsBySession.get(sessionKey) ?? [])
     const distinctSliceKeys = new Set<string>(knownSliceKeysBySession.get(sessionKey) ?? [])
     for (const e of entries) {
-      const tk = cards[e.cardIdx].taskKey
+      const card = cards[e.cardIdx]
       for (const num of e.nodeItemNumbers) {
         distinctBoundItemNums.add(num)
-        distinctSliceKeys.add(tk ? `task:${tk}` : `item:${num}`)
-      }
-      if (tk && e.nodeItemNumbers.length === 0 && distinctBoundItemNums.size > 0) {
-        // Note: item-less cards do not register a DB `items` row slice key of their own
+        const sk = buildItemSliceKey({
+          itemOwnTaskKey: resolveBoundItemSliceTaskKey(card, num),
+          itemNumber: num
+        })
+        if (sk) {
+          distinctSliceKeys.add(sk)
+        }
       }
     }
 
@@ -6382,9 +6472,6 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     ) {
       continue
     }
-
-    const chatTitle = params.chatTitleByChatId?.get(sessionKey) ?? ''
-    const chatTitleTaskKey = extractTaskKey(chatTitle)
 
     entries.sort((a, b) => {
       const cardA = cards[a.cardIdx]
@@ -6422,9 +6509,9 @@ export function annotateSharedSessionsAcrossPipelines(params: {
 
     const primaryOcc = entries[0]
     const claimedItemNums = new Set<number>()
-    const claimedTaskKeys = new Set<string>()
     let hasPrimaryCounted = false
     let hasActiveOpenWindowOwner = false
+    let hasPostCloseFallbackCandidate = false
     let activeOpenWindowOwnerOcc: SessionCardOccurrence | null = null
 
     for (const occ of entries) {
@@ -6433,15 +6520,11 @@ export function annotateSharedSessionsAcrossPipelines(params: {
 
       if (occ.nodeItemNumbers.length > 0) {
         const allUnclaimed = occ.nodeItemNumbers.every((n) => !claimedItemNums.has(n))
-        const hasClaimedSameTaskKey = Boolean(card.taskKey && claimedTaskKeys.has(card.taskKey))
-        if (!hasPrimaryCounted || (canSliceDistinctBoundItems && allUnclaimed && !hasClaimedSameTaskKey)) {
+        if (!hasPrimaryCounted || (canSliceDistinctBoundItems && allUnclaimed)) {
           shouldCountOwnWindow = true
           hasPrimaryCounted = true
           for (const n of occ.nodeItemNumbers) {
             claimedItemNums.add(n)
-          }
-          if (card.taskKey) {
-            claimedTaskKeys.add(card.taskKey)
           }
           if (occ.hasOpenBoundItem) {
             hasActiveOpenWindowOwner = true
@@ -6476,6 +6559,17 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         continue
       }
 
+      let isPostCloseCandidate = false
+      if (
+        occ.nodeItemNumbers.length === 0 &&
+        !hasActiveOpenWindowOwner &&
+        !hasPostCloseFallbackCandidate &&
+        card.zone !== 'completed'
+      ) {
+        isPostCloseCandidate = true
+        hasPostCloseFallbackCandidate = true
+      }
+
       const ownerOcc = activeOpenWindowOwnerOcc ?? primaryOcc
       const ownerCard = cards[ownerOcc.cardIdx]
       const ownerDisplayTaskKey =
@@ -6502,10 +6596,24 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         }
       }
 
+      const occChain = card.getChain()
       for (const nIdx of occ.nodeIndices) {
+        const rawNodeNum = occChain[nIdx]?.itemNumber
+        const nodeNum =
+          typeof rawNodeNum === 'number' && Number.isFinite(rawNodeNum) ? rawNodeNum : null
+        let alreadyClaimedItem = false
+        if (nodeNum !== null) {
+          if (claimedItemNums.has(nodeNum)) {
+            alreadyClaimedItem = true
+          } else {
+            claimedItemNums.add(nodeNum)
+          }
+        }
         setNodePatch(occ.cardIdx, nIdx, {
           sharedSession: true,
           reusedSession: true,
+          ...(alreadyClaimedItem ? { reusedItemLinksClaimed: true } : {}),
+          ...(isPostCloseCandidate ? { postCloseOpenWindowCandidate: true } : {}),
           primaryPipelineKey: ownerCard.pipelineKey,
           primaryTaskKey: ownerDisplayTaskKey,
           foreignUrlsToScrub: foreignUrls
@@ -6554,6 +6662,8 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         links: nextNodeLinks,
         sharedSession: true,
         reusedSession: true,
+        ...(patch.reusedItemLinksClaimed ? { reusedItemLinksClaimed: true } : {}),
+        ...(patch.postCloseOpenWindowCandidate ? { postCloseOpenWindowCandidate: true } : {}),
         primaryPipelineKey: patch.primaryPipelineKey ?? null,
         primaryTaskKey: patch.primaryTaskKey ?? null
       }
