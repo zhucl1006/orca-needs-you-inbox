@@ -4,10 +4,10 @@
 
 **Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向 Orca 多智能体并行研发场景的 **跨 Bot 协同指挥塔、统一审批收件箱与执行链 Token 治理面板**（原生支持 **macOS & Windows**）。它将本机所有 Orca Bot 的待拍板决策、在途推进接力链、Token 健康度归因与项目级防复发护栏沉淀汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
 
-| 核心能力支柱 | 关键价值速览（截至 `v0.7.6`） |
+| 核心能力支柱 | 关键价值速览（截至 `v0.7.7`） |
 | --- | --- |
-| **1. Needs You 聚合收件箱** | 跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视委派/本棒 Token 摘要与 `├─ / └─` 子 Worker 树（含聚焦反馈）、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
-| **2. 执行链 Token 全景归因诊断** | 纯只读零锁适配 **Antigravity / Claude Code / Codex** 三源本地账单（零价格表/零金额换算），支持整链合计与缓存命中（`cacheRead`）总览、分 Bot 节点 Token 明细表、角色动态呼叫基线、热轮次缓存与 `5m` TTL 二分类、`>200k` 越界与 Top 突刺定位及一键独立会话分析 |
+| **1. Needs You 聚合收件箱** | 跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视上下级委派与 `├─ / └─` 子 Worker 树（含聚焦反馈，卡片专注审批零 Token 噪音）、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
+| **2. 执行链 Token 全景归因诊断** | 纯只读零锁适配 **Antigravity / Claude Code / Codex** 三源本地账单（零价格表/零金额换算），支持顶栏 KPI（整链合计与 `cacheRead` 缓存命中）点击释义、异常优先全景面板（健康项与分 Bot 去重明细默认折叠、同名异 `botId` 隔离、断层单行紧凑化）、角色动态呼叫基线、热轮次缓存与 `5m` TTL 二分类、`>200k` 越界与 Top 突刺定位及一键独立会话分析 |
 | **3. 动态归因规则沉淀至 `AGENTS.md`** | 基于执行链真实命中的 5 维病灶动态合成专属祈使句护栏，支持跨平台 UTF-8 校验复制、拉起独立 Chat 智能合入，或经白名单软链校验 + `git status` 脏工作区确认 + 双层指纹去重 + `<=120` 行 / `<=15` 条门禁的 **安全 Diff 预览原子直写** |
 | **4. macOS & Windows 跨平台支持** | Windows 真实 `orca` CLI 精准解析（规避同名 Electron 桌面版 `orca.exe`）、剥离 `ELECTRON_RUN_AS_NODE`、`windowsHide: true` 无弹窗静默运行、双平台 UTF-8 剪贴板回读校验及 `60s~120s` 自适应预算支撑 **70+ 多 Bot** 稳定巡检 |
 
@@ -27,7 +27,7 @@
 - **专属头图接力链、四态微章与就地节点检视（Node Inspector）**：
   - 按需内存缓存渲染本机各 Bot 真实圆形头图（Base64 绝不污染轮询广播与持久化存储），流式折行全量展示接力链路与 `R2` / `R3` 返修轮次。
   - 横向胶囊精准区分 **已结案交棒（`✓`）**、**上游挂起督办（`#Item ⏳`）**、**等待旗下子 Worker 执行（`⚙️ N` + 蓝色运行环）** 与 **Bot 本尊对话执行中（蓝色运行环）** 四种状态。
-  - 默认焦点严格锁定前线最活跃节点（`待拍板 > 活跃 Worker/working > in_progress > 最下游 waiting`）；点选任一节点同步展示本棒 Token 消耗摘要与指标释义（同 Bot 多轮异会话防串台），点选 `#Item ⏳` 节点原地展示「上下级委派关系：承接自 X ➔ 已委派给下游 Y」与 `Waits on` 等待条件，点选 `⚙️ N` 节点以 `├─ / └─` 父子缩进树并列展示运行中与已完成子 Worker（支持一键 `[聚焦]` 工作区/终端，对无可用句柄/非可激活 Worktree 自动置灰提示原因，并提供按钮级 loading 与视口悬浮 Toast 即时结果反馈），仅点击 `[↗ 打开该会话]` 才跳转对应会话。
+  - 默认焦点严格锁定前线最活跃节点（`待拍板 > 活跃 Worker/working > in_progress > 最下游 waiting`），节点卡片移出本棒 Token 展示以专注审批与执行上下文；点选 `#Item ⏳` 节点原地展示「上下级委派关系：承接自 X ➔ 已委派给下游 Y」与 `Waits on` 等待条件，点选 `⚙️ N` 节点以 `├─ / └─` 父子缩进树并列展示运行中与已完成子 Worker（支持一键 `[聚焦]` 工作区/终端，对无可用句柄/非可激活 Worktree 自动置灰提示原因，并提供按钮级 loading 与视口悬浮 Toast 即时结果反馈），仅点击 `[↗ 打开该会话]` 才跳转对应会话。
 - **乐观锁安全批复、草稿零丢失与去重桌面通知**：
   - 支持 `★ 推荐` 单选一键提交、多选复选框、多问题组合答复及 `Cmd/Ctrl + Enter` 补充说明合并发送；所有外链严格经 `http:` / `https:` 白名单校验与 HTML 转义。
   - 提交前经 `orca bot item show` 校验事项仍处于 `needs_you` 且 `version` / `askEventId` 未发生漂移，投递成功后启用 120 秒 Pending-Ack 缓冲防止轮询闪烁；切换节点检视、开关抽屉/弹窗或提交遇版本冲突/超时时，100% 保留已勾选选项与文本草稿。
@@ -44,7 +44,7 @@
   - **动态呼叫基线**：按单会话角色区分呼叫阈值（常规节点 `<=25` 次、实测/QA 验证类节点 `<=40` 次），逐节点取最差等级触发微章，避免多棒正常接力被整链累加误报高频呼叫。
   - **热轮次缓存命中率与 `5m` TTL 二分类**：主口径自动剔除各会话首呼冷启动，并以 `300,000 ms`（5 分钟）间隔区分 **TTL 自然过期断层** 与 **热执行前缀击穿**。
   - **节点级越界与突刺归因**：逐节点定位 `>200k` 长上下文阶梯越界轮次与 Top 突刺工具调用。
-- **5 指标懒加载抽屉、整链/分 Bot 明细与独立分析会话**：点击卡片风险微章即可懒加载 Token 诊断抽屉（头部总览整链输入+输出合计与 `cacheRead` 缓存命中绝对值、内置按 Bot 节点聚合的 Token 消耗明细表及多模型/多轮返修展开明细、5 项核心指标与防裁切 5 要素通俗说明浮层）；支持一键复制经严格脱敏（覆盖 `Authorization`、CLI 密码参数、`ghp_`/`AKIA`/JWT/`xox*-`/`sk-` 凭据、邮箱及跨平台主目录路径，单行 `<=120` 字符截断）的优化 Prompt，或通过 `orca agent launch --surface chat --focus` 拉起独立分析 Chat，绝不污染原任务会话。
+- **异常优先全景面板、顶栏 KPI 点击释义与分 Bot 去重折叠明细**：点击卡片风险微章即可懒加载视觉降噪的 Token 全景归因抽屉——顶栏 KPI 总览整链输入+输出合计与 `cacheRead` 缓存命中绝对值（支持点击展开指标释义并保持键盘焦点归还）；诊断指标采用**异常优先**编排，自动折叠健康达标项并将缓存断层压缩为单行紧凑展示；按 Bot（分 Bot）Token 消耗明细默认折叠，内置重复记录去重、同名异 `botId` 严格隔离及多模型/多轮返修展开明细，配合防裁切 5 要素通俗说明浮层；支持一键复制经严格脱敏（覆盖 `Authorization`、CLI 密码参数、`ghp_`/`AKIA`/JWT/`xox*-`/`sk-` 凭据、邮箱及跨平台主目录路径，单行 `<=120` 字符截断）的优化 Prompt，或通过 `orca agent launch --surface chat --focus` 拉起独立分析 Chat，绝不污染原任务会话。
 
 ### 3. 🛡️ 动态归因规则沉淀与一键写入 `AGENTS.md`
 
@@ -110,6 +110,11 @@ orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 orca plugin update zhucl1006.needs-you-inbox
 ```
 
+#### `v0.7.7` 变更摘要
+
+- **Token 消耗明细去重与顶栏 KPI 点击释义（#26）**：修复按 Bot 消耗明细重复累计，严格隔离同名异 `botId` 节点，并为全景面板顶栏 KPI（整链合计 / `cacheRead` 缓存命中等）新增点击释义浮层与键盘焦点保留归还。
+- **节点卡片减负与异常优先全景面板重构（#27）**：从节点检视卡片移出本棒 Token 展示；将 Token 全景归因面板重构为异常优先布局（自动折叠健康达标项、缓存断层单行紧凑化、按 Bot 明细默认折叠与整体视觉降噪）。
+
 ---
 
 ## 命令与设置项
@@ -156,7 +161,7 @@ orca plugin update zhucl1006.needs-you-inbox
 - [src/agents-md-rules.ts](src/agents-md-rules.ts)：`AGENTS.md` 动态归因规则合成、双层指纹与语义去重、已登记本地仓库白名单与软链防穿越校验、`git status` 脏工作区检查、四层骨架初始化及 `<=120` 行 / `<=15` 条门禁原子直写引擎
 - [src/cli.ts](src/cli.ts)：跨平台 `orca` CLI 定位（`resolveOrcaCliBinary`）、`ELECTRON_RUN_AS_NODE` 环境净化（`buildCliChildEnv`）、`execFile`（`shell: false`, `windowsHide: true`）JSON 信封执行器与并发限制器
 - [src/worker.ts](src/worker.ts)：后台三区自适应并发轮询（`10` 并发 + `60s~120s` 自适应预算）、轻量 Token 微章摘要、按需头像缩略图、跨平台 UTF-8 回读校验剪贴板、`AGENTS.md` 沉淀直写 RPC 与乐观锁批复投递
-- [panel/index.html](panel/index.html)、[panel/app.mjs](panel/app.mjs)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：零构建沙盒 HTML 三区态势面板、四态微章胶囊、Node Inspector、5 指标 Token 诊断抽屉、不透明居中 `AGENTS.md` 规则沉淀与安全 Diff 预览确认弹窗及草稿保护
+- [panel/index.html](panel/index.html)、[panel/app.mjs](panel/app.mjs)、[panel/controller.mjs](panel/controller.mjs)、[panel/markdown.mjs](panel/markdown.mjs)、[panel/styles.css](panel/styles.css)：零构建沙盒 HTML 三区态势面板、四态微章胶囊、Node Inspector、异常优先 Token 全景归因抽屉（顶栏 KPI 点击释义、健康项与按 Bot 去重明细默认折叠、断层单行紧凑化）、不透明居中 `AGENTS.md` 规则沉淀与安全 Diff 预览确认弹窗及草稿保护
 - [src/worker.test.ts](src/worker.test.ts)、[src/panel.test.ts](src/panel.test.ts)、[src/agents-md-rules.test.ts](src/agents-md-rules.test.ts)、[src/manifest-docs.test.ts](src/manifest-docs.test.ts)：覆盖领域层、后台 Worker、沙盒面板、`AGENTS.md` 规则引擎及清单/文档一致性的自动化测试套件
 - [.github/workflows/release.yml](.github/workflows/release.yml)：GitHub Actions 门禁校验与基于 `orca-plugin.json` `version` 的幂等 `v<version>` Tag / GitHub Release 自动发版流水线
 
