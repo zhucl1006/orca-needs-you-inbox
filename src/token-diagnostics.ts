@@ -129,7 +129,9 @@ export function buildTokenBadgeSignature(
     badge.hotCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
-    (badge.alerts ?? []).join(',')
+    (badge.alerts ?? []).join(','),
+    badge.reusedSessionCount ?? 0,
+    (badge.reusedPrimaryTaskKeys ?? []).join(',')
   ].join('|')
 }
 
@@ -1373,10 +1375,51 @@ function computeCacheHitPct(cacheReadTokens: number | null, totalInputTokens: nu
   return Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
 }
 
+type ReusedSessionBadgeMeta = {
+  reusedSessionCount: number
+  reusedPrimaryTaskKeys: string[]
+}
+
+function extractTargetReusedSessionMeta(
+  chain: readonly RelayNode[] | undefined
+): ReusedSessionBadgeMeta {
+  const seenReusedSessions = new Set<string>()
+  const primaryKeys: string[] = []
+  const seenPrimaryKeys = new Set<string>()
+  for (const node of chain ?? []) {
+    if (node.roleKind !== 'bot' || !node.reusedSession) {
+      continue
+    }
+    const sessionKey = stripSessionPrefix(node.chatId) ?? `node:${node.nodeId}`
+    seenReusedSessions.add(sessionKey)
+    if (typeof node.primaryTaskKey === 'string' && node.primaryTaskKey.trim()) {
+      const cleanKey = node.primaryTaskKey.trim()
+      if (!seenPrimaryKeys.has(cleanKey)) {
+        seenPrimaryKeys.add(cleanKey)
+        primaryKeys.push(cleanKey)
+      }
+    }
+  }
+  return {
+    reusedSessionCount: seenReusedSessions.size,
+    reusedPrimaryTaskKeys: primaryKeys
+  }
+}
+
 function aggregateBadgeFromSummaries(
   pipelineKey: string,
-  items: readonly SessionSummaryWithNode[]
+  items: readonly SessionSummaryWithNode[],
+  reusedMeta?: ReusedSessionBadgeMeta
 ): PipelineTokenBadgeSummary {
+  const reusedSpread =
+    reusedMeta && reusedMeta.reusedSessionCount > 0
+      ? {
+          reusedSessionCount: reusedMeta.reusedSessionCount,
+          ...(reusedMeta.reusedPrimaryTaskKeys.length > 0
+            ? { reusedPrimaryTaskKeys: reusedMeta.reusedPrimaryTaskKeys }
+            : {})
+        }
+      : {}
   const valid = items.filter(
     (it) => it.summary.quality !== 'unavailable' && it.summary.llmCalls > 0
   )
@@ -1401,7 +1444,8 @@ function aggregateBadgeFromSummaries(
       spikeCount: 0,
       isEstimated: false,
       alerts: [],
-      nodeSummaries: []
+      nodeSummaries: [],
+      ...reusedSpread
     }
   }
 
@@ -1636,7 +1680,8 @@ function aggregateBadgeFromSummaries(
     spikeCount,
     isEstimated,
     alerts,
-    nodeSummaries
+    nodeSummaries,
+    ...reusedSpread
   }
 }
 
@@ -2097,7 +2142,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
         for (let chainIdx = 0; chainIdx < chain.length; chainIdx++) {
           const node = chain[chainIdx]
-          if (node.roleKind !== 'bot') {
+          if (node.roleKind !== 'bot' || node.reusedSession) {
             continue
           }
           let uid: string | null = null
@@ -2155,10 +2200,31 @@ export function createTokenDiagnosticsEngine(deps: {
 
             const distinctKeys = new Set<string>()
             const siblings: DbChatSiblingItem[] = []
+            const isKnownHomeSession = Boolean(
+              node.isHomeChat || (chatId && target.homeChatIds?.has(chatId))
+            )
+            const isActiveItemlessNode = Boolean(
+              itemNumber === null &&
+                !target.isCompleted &&
+                (node.visualState === 'working' ||
+                  node.visualState === 'waiting_owner' ||
+                  node.visualState === 'waiting' ||
+                  chainIdx === chain.length - 1)
+            )
+            let skippedStaleClosedForActiveNode = false
+            const matchingTaskRows: Array<{
+              uid: string
+              number: number | null
+              status: string | null
+              createdAt: number | null
+              updatedAt: number | null
+              closedAt: number | null
+            }> = []
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
               const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
-              distinctKeys.add(m ? m[1] : `uid:${String(cr.uid ?? '')}`)
+              const rowTaskKey = m ? m[1] : null
+              distinctKeys.add(rowTaskKey ?? `uid:${String(cr.uid ?? '')}`)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
@@ -2169,6 +2235,17 @@ export function createTokenDiagnosticsEngine(deps: {
               const crCreated = parseIsoOrEpochMs(cr.created_at)
               const crUpdated = parseIsoOrEpochMs(cr.updated_at)
               const crClosed = parseIsoOrEpochMs(cr.closed_at)
+              const isRowClosed =
+                crStatus === 'done' || crStatus === 'canceled' || crClosed !== null
+              const isStaleClosedOnActiveItemlessNode = Boolean(
+                itemNumber === null &&
+                  !target.isCompleted &&
+                  isRowClosed &&
+                  (isActiveItemlessNode || !target.taskKey || rowTaskKey !== target.taskKey)
+              )
+              if (isStaleClosedOnActiveItemlessNode) {
+                skippedStaleClosedForActiveNode = true
+              }
               if (crCreated !== null) {
                 siblings.push({
                   uid: crUid,
@@ -2179,16 +2256,48 @@ export function createTokenDiagnosticsEngine(deps: {
                   closedAt: crClosed
                 })
               }
-              if (!uid && crUid && chatRows.length === 1) {
-                uid = crUid
-                itemNumber = itemNumber ?? crNum
-                status = status ?? crStatus
-                createdAt = crCreated
-                updatedAt = crUpdated
-                closedAt = crClosed
+              if (
+                crUid &&
+                target.taskKey &&
+                rowTaskKey === target.taskKey &&
+                !isStaleClosedOnActiveItemlessNode
+              ) {
+                matchingTaskRows.push({
+                  uid: crUid,
+                  number: crNum,
+                  status: crStatus,
+                  createdAt: crCreated,
+                  updatedAt: crUpdated,
+                  closedAt: crClosed
+                })
+              }
+              if (!uid && crUid && chatRows.length === 1 && !isKnownHomeSession) {
+                const hasTaskConflict = Boolean(
+                  target.taskKey && rowTaskKey && rowTaskKey !== target.taskKey
+                )
+                if (!hasTaskConflict && !isStaleClosedOnActiveItemlessNode) {
+                  uid = crUid
+                  itemNumber = itemNumber ?? crNum
+                  status = status ?? crStatus
+                  createdAt = crCreated
+                  updatedAt = crUpdated
+                  closedAt = crClosed
+                }
               }
             }
-            if (distinctKeys.size > 1) {
+            if (!uid && matchingTaskRows.length === 1) {
+              const matchedRow = matchingTaskRows[0]
+              uid = matchedRow.uid
+              itemNumber = itemNumber ?? matchedRow.number
+              status = status ?? matchedRow.status
+              createdAt = matchedRow.createdAt
+              updatedAt = matchedRow.updatedAt
+              closedAt = matchedRow.closedAt
+            }
+            if (
+              distinctKeys.size > 1 ||
+              (skippedStaleClosedForActiveNode && siblings.length > 0)
+            ) {
               isSharedHomeByDb = true
             }
             if (siblings.length > 0 && !chatSiblingsByChatId.has(chatId)) {
@@ -2236,7 +2345,7 @@ export function createTokenDiagnosticsEngine(deps: {
     }
     const homeSessionIdsToQuery = new Set<string>()
     for (const node of chain) {
-      if (node.roleKind !== 'bot') continue
+      if (node.roleKind !== 'bot' || node.reusedSession) continue
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) continue
@@ -2308,6 +2417,9 @@ export function createTokenDiagnosticsEngine(deps: {
         round: node.round || 1,
         hopOrder: i
       })
+      if (node.reusedSession) {
+        continue
+      }
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) {
@@ -2318,7 +2430,7 @@ export function createTokenDiagnosticsEngine(deps: {
       )
       let window: TimeWindow | null = null
       if (isHome) {
-        const startAnchorMs = dbInfo?.createdAt ?? node.handedOffAt
+        const startAnchorMs = dbInfo?.createdAt ?? node.handedOffAt ?? target.updatedAt ?? null
         if (startAnchorMs !== null && startAnchorMs !== undefined) {
           const turns = turnsBySessionId.get(chatId) ?? []
           const siblings = chatSiblingsByChatId.get(chatId) ?? []
@@ -2423,9 +2535,11 @@ export function createTokenDiagnosticsEngine(deps: {
           }
 
           const windowStartMs =
-            leftFenceMs <= startAnchorMs
+            !dbInfo?.uid && Number.isFinite(leftFenceMs)
               ? Math.max(naturalStartMs, leftFenceMs)
-              : startAnchorMs
+              : leftFenceMs <= startAnchorMs
+                ? Math.max(naturalStartMs, leftFenceMs)
+                : startAnchorMs
 
           let isOpenItem: boolean
           if (dbInfo && dbInfo.uid) {
@@ -2449,11 +2563,19 @@ export function createTokenDiagnosticsEngine(deps: {
             isOpenItem = !isClosedOnNode && isActiveOnNode
           }
 
+          const maxEndBeforeNext =
+            nextSibling && nextSibling.createdAt !== null
+              ? Math.max(startAnchorMs, nextSibling.createdAt - 1)
+              : Number.POSITIVE_INFINITY
+          const clampedCurrBaseEndMs = Math.min(currBaseEndMs, maxEndBeforeNext)
           const rightFenceMs =
             nextSibling && nextSibling.createdAt !== null
-              ? Math.max(
-                  currBaseEndMs,
-                  resolveNaturalStartMs(nextSibling.createdAt, null) - 1
+              ? Math.min(
+                  maxEndBeforeNext,
+                  Math.max(
+                    clampedCurrBaseEndMs,
+                    resolveNaturalStartMs(nextSibling.createdAt, null) - 1
+                  )
                 )
               : null
 
@@ -3560,11 +3682,12 @@ export function createTokenDiagnosticsEngine(deps: {
           break
         }
         try {
+          const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
           const { candidates } = await resolveSessionsForTarget(target)
           if (candidates.length === 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
-              aggregateBadgeFromSummaries(target.pipelineKey, [])
+              aggregateBadgeFromSummaries(target.pipelineKey, [], reusedMeta)
             )
             continue
           }
@@ -3607,7 +3730,7 @@ export function createTokenDiagnosticsEngine(deps: {
           if (summaryItems.length > 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
-              aggregateBadgeFromSummaries(target.pipelineKey, summaryItems)
+              aggregateBadgeFromSummaries(target.pipelineKey, summaryItems, reusedMeta)
             )
           }
         } catch {
@@ -3628,6 +3751,7 @@ export function createTokenDiagnosticsEngine(deps: {
     },
 
     async diagnosePipeline(target: TokenPipelineTarget): Promise<PipelineTokenDiagnosisDetail> {
+      const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
       const { candidates } = await resolveSessionsForTarget(target)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
       const evaluations: SessionEvaluation[] = []
@@ -3648,7 +3772,8 @@ export function createTokenDiagnosticsEngine(deps: {
           summary: e.summary,
           nodeLabel: e.candidate.nodeLabel,
           affiliation: e.candidate.affiliation
-        }))
+        })),
+        reusedMeta
       )
 
       const sourcesSet = new Set<string>()

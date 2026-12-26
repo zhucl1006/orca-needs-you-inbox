@@ -1433,6 +1433,132 @@ export function extractTaskNamespace(taskKey: string | null | undefined): string
   return match?.[1] ?? null
 }
 
+const NON_TASK_TECH_PREFIXES = new Set([
+  'UTF',
+  'SHA',
+  'ISO',
+  'HTTP',
+  'HTTPS',
+  'RFC',
+  'CVE',
+  'ECMA',
+  'IEEE',
+  'ANSI',
+  'ASCII',
+  'PR',
+  'MR'
+])
+
+const AGILE_TICKET_TYPES = new Set([
+  'REQ',
+  'BUG',
+  'TASK',
+  'FEAT',
+  'EPIC',
+  'STORY',
+  'ISSUE',
+  'TICKET',
+  'HOTFIX',
+  'INC',
+  'PROJ'
+])
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function containsTokenBounded(upperText: string, token: string): boolean {
+  if (!token) {
+    return false
+  }
+  const re = new RegExp(`(?<![A-Z0-9_-])${escapeRegExpLiteral(token)}(?![A-Z0-9_-])`)
+  return re.test(upperText)
+}
+
+/**
+ * Returns true when `text` explicitly references one or more foreign task keys
+ * (bracketed `[TASK-123]`, same-prefix/namespace siblings, or agile ticket IDs like `REQ-40`)
+ * while NOT referencing `currentTaskKey` (or its agile short suffix such as `REQ-42`).
+ */
+export function hasForeignTaskReferenceOnly(
+  text: string | null | undefined,
+  currentTaskKey: string | null | undefined
+): boolean {
+  if (typeof text !== 'string' || !text.trim() || typeof currentTaskKey !== 'string' || !currentTaskKey.trim()) {
+    return false
+  }
+  const normTask = currentTaskKey.trim().toUpperCase()
+  const upperText = text.toUpperCase()
+  if (containsTokenBounded(upperText, normTask)) {
+    return false
+  }
+
+  const shortSuffixMatch = /(?:^|-)([A-Z]+)-(\d+)$/.exec(normTask)
+  const shortSuffix =
+    shortSuffixMatch && AGILE_TICKET_TYPES.has(shortSuffixMatch[1])
+      ? `${shortSuffixMatch[1]}-${shortSuffixMatch[2]}`
+      : null
+  if (shortSuffix && containsTokenBounded(upperText, shortSuffix)) {
+    return false
+  }
+
+  const isForeignCandidate = (candRaw: string): boolean => {
+    const cand = candRaw.trim().toUpperCase()
+    if (!cand || cand === normTask || (shortSuffix && cand === shortSuffix)) {
+      return false
+    }
+    const prefix = cand.split('-')[0] ?? ''
+    if (NON_TASK_TECH_PREFIXES.has(prefix)) {
+      return false
+    }
+    return true
+  }
+
+  const bracketRe = /\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/g
+  let m: RegExpExecArray | null
+  while ((m = bracketRe.exec(upperText)) !== null) {
+    if (isForeignCandidate(m[1])) {
+      return true
+    }
+  }
+
+  const stemMatch = /^([A-Z][A-Z0-9_-]*?)-\d+$/.exec(normTask)
+  if (stemMatch?.[1] && !NON_TASK_TECH_PREFIXES.has(stemMatch[1])) {
+    const sameStemRe = new RegExp(
+      `(?<![A-Z0-9_-])(${escapeRegExpLiteral(stemMatch[1])}-\\d+)(?![A-Z0-9_-])`,
+      'g'
+    )
+    while ((m = sameStemRe.exec(upperText)) !== null) {
+      if (isForeignCandidate(m[1])) {
+        return true
+      }
+    }
+  }
+
+  const ns = extractTaskNamespace(normTask)
+  if (ns && ns.length >= 2 && !NON_TASK_TECH_PREFIXES.has(ns)) {
+    const sameNsRe = new RegExp(
+      `(?<![A-Z0-9_-])(${escapeRegExpLiteral(ns)}-(?:[A-Z0-9]+-)*\\d+)(?![A-Z0-9_-])`,
+      'g'
+    )
+    while ((m = sameNsRe.exec(upperText)) !== null) {
+      if (isForeignCandidate(m[1])) {
+        return true
+      }
+    }
+  }
+
+  const agileBareRe =
+    /(?<![A-Z0-9_-])((?:[A-Z][A-Z0-9]+-)*(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+)(?![A-Z0-9_-])/g
+  while ((m = agileBareRe.exec(upperText)) !== null) {
+    if (isForeignCandidate(m[1])) {
+      return true
+    }
+  }
+
+  return false
+}
+
 export function parseTitleBotPrefix(
   title: string,
   botsByNameLower: ReadonlyMap<string, RawBotSummary>
@@ -1809,6 +1935,7 @@ export type WorktreePodRecord = {
   linkedItemUids: string[]
   explicitItemNumbers?: number[]
   explicitScopedItemKeys?: string[]
+  externalLinks?: InboxExternalLink[]
   dispatchRef?: string | null
 }
 
@@ -1861,11 +1988,13 @@ function extractLinkedItems(
   uids: string[]
   explicitNumbers: number[]
   explicitScopedKeys: string[]
+  externalLinks: InboxExternalLink[]
 } {
   const numbers: number[] = []
   const uids: string[] = []
   const explicitNumbers: number[] = []
   const explicitScopedKeys: string[] = []
+  const rawExternalLinks: RawItemLink[] = []
   const addFromObj = (val: unknown, isExplicitBotItem: boolean): void => {
     if (typeof val === 'number' && Number.isFinite(val)) {
       numbers.push(val)
@@ -1929,6 +2058,20 @@ function extractLinkedItems(
         isExternalArtifactType ||
         (hasHttpUrl && !hasBotItemIdentity)
 
+      if (isExternalTrackerRef && hasHttpUrl) {
+        const rawLabel =
+          typeof obj.label === 'string' && obj.label.trim()
+            ? obj.label.trim()
+            : typeof obj.title === 'string' && obj.title.trim()
+              ? obj.title.trim()
+              : undefined
+        rawExternalLinks.push({
+          url: rawUrl,
+          ...(rawType ? { kind: rawType } : {}),
+          ...(rawLabel ? { label: rawLabel } : {})
+        })
+      }
+
       const num =
         typeof obj.number === 'number' && Number.isFinite(obj.number) ? obj.number : null
       if (num !== null && !isExternalTrackerRef) {
@@ -1957,7 +2100,13 @@ function extractLinkedItems(
     }
   }
   addFromObj(rawEntry.linkedIssue, false)
-  return { numbers, uids, explicitNumbers, explicitScopedKeys }
+  return {
+    numbers,
+    uids,
+    explicitNumbers,
+    explicitScopedKeys,
+    externalLinks: rawExternalLinks.length > 0 ? extractExternalLinks(rawExternalLinks, []) : []
+  }
 }
 
 function extractAgentDispatchMeta(agent: RawWorktreeAgent): {
@@ -2112,6 +2261,7 @@ export function normalizeLocalWorktrees(
     linkedItemUids: string[]
     explicitItemNumbers: number[]
     explicitScopedItemKeys: string[]
+    externalLinks: InboxExternalLink[]
     dispatchRef: string | null
   }
 
@@ -2234,6 +2384,7 @@ export function normalizeLocalWorktrees(
         linkedItemUids: linked.uids,
         explicitItemNumbers: linked.explicitNumbers,
         explicitScopedItemKeys: linked.explicitScopedKeys,
+        externalLinks: linked.externalLinks,
         dispatchRef: dispatchMeta.dispatchRef
       })
     }
@@ -2312,6 +2463,7 @@ export function normalizeLocalWorktrees(
       linkedItemUids: draft.linkedItemUids,
       explicitItemNumbers: draft.explicitItemNumbers,
       explicitScopedItemKeys: draft.explicitScopedItemKeys,
+      ...(draft.externalLinks.length > 0 ? { externalLinks: draft.externalLinks } : {}),
       dispatchRef: draft.dispatchRef
     }
   })
@@ -2617,6 +2769,31 @@ function extractItemDispatchRefs(rawItem: RawBotItem | null | undefined): string
   return refs
 }
 
+function extractItemClaimedChildTaskKeys(rawItem: RawBotItem | null | undefined): string[] {
+  if (!rawItem || !Array.isArray(rawItem.links)) {
+    return []
+  }
+  const keys: string[] = []
+  for (const link of rawItem.links) {
+    if (!link || typeof link !== 'object' || link.kind !== 'dispatch') {
+      continue
+    }
+    const titleTk = typeof link.title === 'string' ? extractTaskKey(link.title) : null
+    if (titleTk) {
+      keys.push(titleTk)
+    }
+    const rawPrRef =
+      link.pr && typeof link.pr === 'object' && typeof link.pr.ref === 'string'
+        ? link.pr.ref.trim()
+        : ''
+    const branchTk = rawPrRef ? extractBranchTaskKey(rawPrRef) : null
+    if (branchTk) {
+      keys.push(branchTk)
+    }
+  }
+  return keys
+}
+
 function mergeNodeWorkerPods(
   livePods: readonly WorkerPod[],
   dispatchPods: readonly WorkerPod[]
@@ -2806,7 +2983,9 @@ export function buildRelayChain(params: {
   chatLookup?: ReadonlyMap<string, ChatLookupEntry>
   itemsByChatId?: ReadonlyMap<string, RawBotItem>
   itemsByBotTaskKey?: ReadonlyMap<string, RawBotItem>
+  sharedOrOccupiedChatIds?: ReadonlySet<string>
   clusterItems?: readonly ClusterBoundItem[]
+  currentRawItem?: RawBotItem | null
   taskKey?: string | null
   podRecords?: readonly WorktreePodRecord[]
   workingChatIds?: ReadonlySet<string>
@@ -3104,12 +3283,12 @@ export function buildRelayChain(params: {
     if (!target.chatId && currentActor.chatId) {
       target.chatId = currentActor.chatId
     }
-    if (target.handedOffAt === null || existingCurrentIdx === hops.length - 1) {
+    if (params.currentRawItem || target.handedOffAt === null || existingCurrentIdx === hops.length - 1) {
       target.handedOffAt = currentHandedAt
     }
     if (
       params.currentSummary &&
-      (!target.handoffSummary || existingCurrentIdx === hops.length - 1)
+      (params.currentRawItem || !target.handoffSummary || existingCurrentIdx === hops.length - 1)
     ) {
       target.handoffSummary = params.currentSummary
     }
@@ -3135,6 +3314,7 @@ export function buildRelayChain(params: {
 
   // Bind each hop's own RawBotItem independently (AC-02)
   const boundItemByHopIdx = new Map<number, RawBotItem>()
+  const reusedSharedChatHopIdxs = new Set<number>()
   const clusterItemsByChatId = new Map<string, RawBotItem>()
   const clusterItemsByBotId = new Map<string, RawBotItem>()
   for (const ci of sortedClusterItems) {
@@ -3142,6 +3322,59 @@ export function buildRelayChain(params: {
       clusterItemsByChatId.set(ci.chatId, ci.rawItem)
     }
     clusterItemsByBotId.set(ci.bot.id, ci.rawItem)
+  }
+  if (params.currentRawItem) {
+    const hopChatEntry =
+      params.currentChatId && params.chatLookup
+        ? params.chatLookup.get(params.currentChatId)?.chat
+        : undefined
+    const isCurrentChatHome = Boolean(
+      hopChatEntry?.home === true || params.currentRawItem.chat?.kind === 'home'
+    )
+    if (params.currentChatId && !isCurrentChatHome) {
+      clusterItemsByChatId.set(params.currentChatId, params.currentRawItem)
+    }
+    clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+  }
+
+  const isPodLinkedToRawItem = (rawItem: RawBotItem): boolean => {
+    const rUid = typeof rawItem.uid === 'string' ? rawItem.uid.trim() : ''
+    const rNum = typeof rawItem.number === 'number' && Number.isFinite(rawItem.number) ? rawItem.number : null
+    for (const rec of params.podRecords ?? []) {
+      if (rUid && rec.linkedItemUids.includes(rUid)) {
+        return true
+      }
+      if (
+        rNum !== null &&
+        ((rec.explicitItemNumbers ?? []).includes(rNum) || rec.linkedItemNumbers.includes(rNum))
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const canBindFallbackChatItem = (rawItem: RawBotItem): boolean => {
+    if (!params.taskKey) {
+      return true
+    }
+    const rawTitle = typeof rawItem.title === 'string' ? rawItem.title.trim() : ''
+    const itemTk = extractTaskKey(rawTitle)
+    if (itemTk && itemTk !== params.taskKey) {
+      return false
+    }
+    if (hasForeignTaskReferenceOnly(rawTitle, params.taskKey)) {
+      return false
+    }
+    if (
+      !params.terminalStatus &&
+      (rawItem.status === 'done' || rawItem.status === 'canceled') &&
+      itemTk !== params.taskKey &&
+      !isPodLinkedToRawItem(rawItem)
+    ) {
+      return false
+    }
+    return true
   }
 
   for (let idx = 0; idx < hops.length; idx++) {
@@ -3151,10 +3384,21 @@ export function buildRelayChain(params: {
     }
     const isLatestForBot = !hop.botId || latestHopIdxByBotId.get(hop.botId) === idx
     let hopItem: RawBotItem | undefined
+    let rejectedForeignChatItem = false
     if (hop.chatId) {
-      hopItem =
-        clusterItemsByChatId.get(hop.chatId) ??
-        (params.itemsByChatId ? params.itemsByChatId.get(hop.chatId) : undefined)
+      const directClusterItem = clusterItemsByChatId.get(hop.chatId)
+      if (directClusterItem) {
+        hopItem = directClusterItem
+      } else if (params.itemsByChatId) {
+        const fallbackItem = params.itemsByChatId.get(hop.chatId)
+        if (fallbackItem) {
+          if (canBindFallbackChatItem(fallbackItem)) {
+            hopItem = fallbackItem
+          } else {
+            rejectedForeignChatItem = true
+          }
+        }
+      }
       // If a Bot reused the same chatId across R1 -> R2, attach its active open item only to its latest round
       if (
         hopItem &&
@@ -3174,10 +3418,27 @@ export function buildRelayChain(params: {
     }
     if (hopItem) {
       boundItemByHopIdx.set(idx, hopItem)
+    } else if (hop.chatId) {
+      const hopChatEntry = params.chatLookup?.get(hop.chatId)?.chat
+      const hopChatTitle =
+        hopChatEntry?.home !== true && typeof hopChatEntry?.title === 'string'
+          ? hopChatEntry.title.trim()
+          : ''
+      const hopChatTk = extractTaskKey(hopChatTitle)
+      if (
+        rejectedForeignChatItem ||
+        Boolean(params.sharedOrOccupiedChatIds?.has(hop.chatId)) ||
+        (params.taskKey &&
+          ((hopChatTk && hopChatTk !== params.taskKey) ||
+            hasForeignTaskReferenceOnly(hopChatTitle, params.taskKey)))
+      ) {
+        reusedSharedChatHopIdxs.add(idx)
+      }
     }
   }
 
   const podsByHopIdx = new Map<number, WorkerPod[]>()
+  const podLinksByHopIdx = new Map<number, InboxExternalLink[]>()
   for (const rec of params.podRecords ?? []) {
     let targetIdx = -1
     if (rec.linkedItemNumbers.length > 0 || rec.linkedItemUids.length > 0) {
@@ -3197,10 +3458,30 @@ export function buildRelayChain(params: {
         }
       }
     }
+    const hasExplicitRecItemBinding =
+      rec.linkedItemNumbers.length > 0 || rec.linkedItemUids.length > 0
+    const isHopBoundToConflictingItem = (hopIdx: number): boolean => {
+      if (!hasExplicitRecItemBinding) {
+        return false
+      }
+      const bItem = boundItemByHopIdx.get(hopIdx)
+      if (!bItem) {
+        return false
+      }
+      const bNum = typeof bItem.number === 'number' ? bItem.number : null
+      const bUid = typeof bItem.uid === 'string' ? bItem.uid.trim() : ''
+      const matchesNum = bNum !== null && rec.linkedItemNumbers.includes(bNum)
+      const matchesUid = Boolean(bUid && rec.linkedItemUids.includes(bUid))
+      return !matchesNum && !matchesUid
+    }
     if (targetIdx < 0 && (rec.parentChatId || rec.agentChatId)) {
       for (let i = hops.length - 1; i >= 0; i--) {
         const hChat = hops[i].chatId
-        if (hChat && (hChat === rec.parentChatId || hChat === rec.agentChatId)) {
+        if (
+          hChat &&
+          (hChat === rec.parentChatId || hChat === rec.agentChatId) &&
+          !isHopBoundToConflictingItem(i)
+        ) {
           targetIdx = i
           break
         }
@@ -3208,7 +3489,7 @@ export function buildRelayChain(params: {
     }
     if (targetIdx < 0 && rec.botId) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].botId === rec.botId) {
+        if (hops[i].botId === rec.botId && !isHopBoundToConflictingItem(i)) {
           targetIdx = i
           break
         }
@@ -3216,7 +3497,7 @@ export function buildRelayChain(params: {
     }
     if (targetIdx < 0) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].roleKind === 'bot') {
+        if (hops[i].roleKind === 'bot' && !isHopBoundToConflictingItem(i)) {
           targetIdx = i
           break
         }
@@ -3226,6 +3507,10 @@ export function buildRelayChain(params: {
       const list = podsByHopIdx.get(targetIdx) ?? []
       list.push(rec.pod)
       podsByHopIdx.set(targetIdx, list)
+      if (rec.externalLinks && rec.externalLinks.length > 0) {
+        const prevLinks = podLinksByHopIdx.get(targetIdx) ?? []
+        podLinksByHopIdx.set(targetIdx, mergeLinks(prevLinks, rec.externalLinks))
+      }
     }
   }
 
@@ -3302,22 +3587,50 @@ export function buildRelayChain(params: {
     const hopChat =
       hop.chatId && params.chatLookup ? params.chatLookup.get(hop.chatId)?.chat : undefined
     const isHomeNode = Boolean(hopChat?.home === true || hopItem?.chat?.kind === 'home')
+    const hopChatRawTitleForCheck =
+      hopChat?.home !== true && typeof hopChat?.title === 'string' ? hopChat.title.trim() : ''
+    const hopChatTitleTk = extractTaskKey(hopChatRawTitleForCheck)
+    const hasForeignChatTitle = Boolean(
+      params.taskKey &&
+        ((hopChatTitleTk && hopChatTitleTk !== params.taskKey) ||
+          hasForeignTaskReferenceOnly(hopChatRawTitleForCheck, params.taskKey))
+    )
+    const isCrossTaskReusedChat =
+      !isHomeNode && (reusedSharedChatHopIdxs.has(idx) || hasForeignChatTitle)
+    const canKeepSharedChatText = (txt: string | null | undefined): boolean => {
+      if (!txt || !txt.trim()) {
+        return false
+      }
+      if (!params.taskKey) {
+        return true
+      }
+      if (hasForeignTaskReferenceOnly(txt, params.taskKey)) {
+        return false
+      }
+      if (isCrossTaskReusedChat) {
+        return containsTokenBounded(txt.toUpperCase(), params.taskKey.toUpperCase())
+      }
+      return true
+    }
 
     const rawItemTitle =
       typeof hopItem?.title === 'string' && hopItem.title.trim() ? hopItem.title.trim() : ''
     const cleanItemTitle = rawItemTitle
       ? cleanPipelineTitle(rawItemTitle, params.taskKey ?? null, params.botsByNameLower)
       : ''
-    const rawChatTitle =
+    const candidateChatTitle =
       hopChat?.home !== true && typeof hopChat?.title === 'string' && hopChat.title.trim()
         ? hopChat.title.trim()
         : ''
+    const rawChatTitle = canKeepSharedChatText(candidateChatTitle) ? candidateChatTitle : ''
     const cleanChatTitle = rawChatTitle
       ? cleanPipelineTitle(rawChatTitle, params.taskKey ?? null, params.botsByNameLower)
       : ''
-    const lastAsked = cleanSystemPromptText(hopChat?.lastAsked)
-      ? truncateSingleLine(cleanSystemPromptText(hopChat?.lastAsked), MAX_HANDOFF_SUMMARY_CHARS)
-      : ''
+    const rawLastAskedText = cleanSystemPromptText(hopChat?.lastAsked)
+    const lastAsked =
+      rawLastAskedText && canKeepSharedChatText(rawLastAskedText)
+        ? truncateSingleLine(rawLastAskedText, MAX_HANDOFF_SUMMARY_CHARS)
+        : ''
 
     let assignmentSummary: string | null = null
     if (hop.roleKind === 'owner') {
@@ -3325,19 +3638,24 @@ export function buildRelayChain(params: {
     } else if (isCurrentBotLatestHop && params.currentAssignmentSummary && !cleanItemTitle) {
       assignmentSummary = params.currentAssignmentSummary
     } else {
+      const safeIncomingSubject =
+        hop.incomingSubject && !hasForeignTaskReferenceOnly(hop.incomingSubject, params.taskKey)
+          ? hop.incomingSubject
+          : null
       assignmentSummary =
         cleanItemTitle ||
         (isCurrentBotLatestHop ? params.currentAssignmentSummary ?? null : null) ||
-        hop.incomingSubject ||
+        safeIncomingSubject ||
         cleanChatTitle ||
         lastAsked ||
         null
     }
 
-    const chatLastSaid =
+    const rawChatLastSaid =
       typeof hopChat?.lastSaid === 'string' && hopChat.lastSaid.trim()
         ? hopChat.lastSaid.trim()
         : null
+    const chatLastSaid = canKeepSharedChatText(rawChatLastSaid) ? rawChatLastSaid : null
     const itemCloseNote =
       typeof hopItem?.closeNote === 'string' && hopItem.closeNote.trim()
         ? hopItem.closeNote.trim()
@@ -3371,10 +3689,17 @@ export function buildRelayChain(params: {
           (isCurrentBotLatestHop ? params.currentWaitingNote ?? null : null)
         : null
 
+    const podHopLinks = podLinksByHopIdx.get(idx) ?? []
+    const safeEventLinks = params.taskKey
+      ? hop.links.filter((l) => !hasForeignTaskReferenceOnly(l.label, params.taskKey))
+      : hop.links
     const itemLinks = hopItem ? extractExternalLinks(hopItem.links, [itemCloseNote ?? '']) : []
     const mergedHopLinks = mergeLinks(
-      hop.links,
-      mergeLinks(itemLinks, extractExternalLinks(undefined, [outputMarkdown ?? '']))
+      podHopLinks,
+      mergeLinks(
+        safeEventLinks,
+        mergeLinks(itemLinks, extractExternalLinks(undefined, [outputMarkdown ?? '']))
+      )
     )
 
     const delegatedFrom = idx > 0 ? hops[idx - 1].displayName : null
@@ -3616,6 +3941,7 @@ function matchPodRecordsForTask(params: {
   itemUids: ReadonlySet<string>
   scopedBotItemKeys?: ReadonlySet<string>
   dispatchRefs?: ReadonlySet<string>
+  claimedChildTaskKeys?: ReadonlySet<string>
   conflictingChatTaskKeys?: ReadonlyMap<string, ReadonlySet<string>>
   singleBotIdForFallback: string | null
   botItemCount: number
@@ -3662,8 +3988,15 @@ function matchPodRecordsForTask(params: {
         rec.taskKey &&
         params.conflictingChatTaskKeys?.get(matchedChatId)?.has(rec.taskKey)
     )
+    const isClaimedUmbrellaChild = Boolean(
+      rec.taskKey && params.claimedChildTaskKeys?.has(rec.taskKey)
+    )
+    const canClaimByChat =
+      byChat &&
+      !yieldedToExactChatSibling &&
+      (!hasTaskKeyConflict || isClaimedUmbrellaChild)
     const hasStrongAttribution =
-      byItemUid || byDispatchRef || byScopedItemNum || (byChat && !yieldedToExactChatSibling)
+      byItemUid || byDispatchRef || byScopedItemNum || canClaimByChat
 
     if (hasTaskKeyConflict && !hasStrongAttribution) {
       continue
@@ -3695,6 +4028,7 @@ function mergeOrphanPodsIntoActivePipeline(
   }
   const nodes = targetPipe.relayChain
   const extraByNodeIdx = new Map<number, WorkerPod[]>()
+  const extraLinksByNodeIdx = new Map<number, InboxExternalLink[]>()
 
   for (const rec of extraRecs) {
     let targetIdx = -1
@@ -3750,6 +4084,10 @@ function mergeOrphanPodsIntoActivePipeline(
       const list = extraByNodeIdx.get(targetIdx) ?? []
       list.push(rec.pod)
       extraByNodeIdx.set(targetIdx, list)
+      if (rec.externalLinks && rec.externalLinks.length > 0) {
+        const prevLinks = extraLinksByNodeIdx.get(targetIdx) ?? []
+        extraLinksByNodeIdx.set(targetIdx, mergeLinks(prevLinks, rec.externalLinks))
+      }
     }
   }
 
@@ -3779,6 +4117,12 @@ function mergeOrphanPodsIntoActivePipeline(
       node.visualState = 'working'
       node.waitingNote = null
     }
+  }
+
+  for (const [nodeIdx, addedLinks] of extraLinksByNodeIdx.entries()) {
+    const node = nodes[nodeIdx]
+    node.links = mergeLinks(node.links ?? [], addedLinks)
+    targetPipe.externalLinks = mergeLinks(targetPipe.externalLinks ?? [], addedLinks)
   }
 
   const allChainPods = nodes.flatMap((n) => n.workerPods ?? [])
@@ -3917,6 +4261,12 @@ export function aggregateDualZoneState(params: {
 
   const itemsByChatId = new Map<string, RawBotItem>()
   const itemsByBotTaskKey = new Map<string, RawBotItem>()
+  const knownChatItems: Array<{
+    chatId: string
+    itemNumber: number | null
+    uid: string | null
+    taskKey: string | null
+  }> = []
 
   const getItemTimestamp = (rawItem: RawBotItem): number =>
     Math.max(
@@ -3964,6 +4314,16 @@ export function aggregateDualZoneState(params: {
       if (!prev || getItemTimestamp(pair.rawItem) >= getItemTimestamp(prev)) {
         itemsByChatId.set(cleanChatId, pair.rawItem)
       }
+      const rawNum =
+        typeof pair.rawItem.number === 'number' && Number.isFinite(pair.rawItem.number)
+          ? pair.rawItem.number
+          : null
+      knownChatItems.push({
+        chatId: cleanChatId,
+        itemNumber: rawNum,
+        uid: uid || null,
+        taskKey: tk
+      })
     }
     if (tk) {
       const btk = `${pair.bot.id}::${tk}`
@@ -3984,6 +4344,14 @@ export function aggregateDualZoneState(params: {
       if (!chatTaskKeyByChatId.has(item.chatId)) {
         chatTaskKeyByChatId.set(item.chatId, tk)
       }
+    }
+    if (!homeFlag && item.chatId) {
+      knownChatItems.push({
+        chatId: item.chatId,
+        itemNumber: typeof item.number === 'number' && Number.isFinite(item.number) ? item.number : null,
+        uid: item.uid || null,
+        taskKey: tk
+      })
     }
     if (!homeFlag && !itemsByChatId.has(item.chatId)) {
       itemsByChatId.set(item.chatId, {
@@ -4617,6 +4985,7 @@ export function aggregateDualZoneState(params: {
     const itemUids = new Set(cluster.allEntries.map((e) => e.uid).filter(Boolean))
     const scopedBotItemKeys = new Set<string>()
     const dispatchRefs = new Set<string>()
+    const claimedChildTaskKeys = new Set<string>()
     for (const e of cluster.allEntries) {
       if (e.number !== null) {
         scopedBotItemKeys.add(`${e.bot.id}::${e.number}`)
@@ -4624,11 +4993,25 @@ export function aggregateDualZoneState(params: {
       for (const dRef of extractItemDispatchRefs(e.rawItem)) {
         dispatchRefs.add(dRef)
       }
+      for (const childTk of extractItemClaimedChildTaskKeys(e.rawItem)) {
+        claimedChildTaskKeys.add(childTk)
+      }
     }
-    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs }
+    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys }
   }
 
+  type ChatTaskClaim = {
+    taskKey: string | null
+    claimedChildTaskKeys: ReadonlySet<string>
+  }
   const upperOccupiedChatIds = new Set<string>()
+  const upperChatClaimsByChatId = new Map<string, ChatTaskClaim[]>()
+  const recordUpperChatClaim = (cid: string, claim: ChatTaskClaim): void => {
+    upperOccupiedChatIds.add(cid)
+    const list = upperChatClaimsByChatId.get(cid) ?? []
+    list.push(claim)
+    upperChatClaimsByChatId.set(cid, list)
+  }
   const upperOccupiedItemUids = new Set<string>()
   const upperOccupiedScopedItems = new Set<string>()
   const upperOccupiedDispatchRefs = new Set<string>()
@@ -4649,12 +5032,16 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs } =
+    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
       collectClusterAttributionSets(cluster)
     const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const upperClaim: ChatTaskClaim = {
+      taskKey: cluster.taskKey,
+      claimedChildTaskKeys
+    }
 
     for (const cid of cluster.nonHomeChatIds) {
-      upperOccupiedChatIds.add(cid)
+      recordUpperChatClaim(cid, upperClaim)
     }
     for (const uid of itemUids) {
       upperOccupiedItemUids.add(uid)
@@ -4674,6 +5061,7 @@ export function aggregateDualZoneState(params: {
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
+      claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
       singleBotIdForFallback: singleBotId,
       botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
@@ -4702,13 +5090,14 @@ export function aggregateDualZoneState(params: {
         itemsByChatId,
         itemsByBotTaskKey,
         clusterItems: cluster.clusterBoundItems,
+        currentRawItem: needCand.rawItem,
         taskKey: cluster.taskKey,
         podRecords: matchedPodRecs,
         workingChatIds
       })
       for (const node of relayChain) {
         if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat) {
-          upperOccupiedChatIds.add(node.chatId)
+          recordUpperChatClaim(node.chatId, upperClaim)
         }
         if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
           upperOccupiedScopedItems.add(`${node.botId}::${node.itemNumber}`)
@@ -4859,6 +5248,18 @@ export function aggregateDualZoneState(params: {
     })
 
   const activeIdxByChatId = new Map<string, number>()
+  const activeIndicesByChatId = new Map<string, number[]>()
+  const activeClaimedChildTaskKeysByIdx = new Map<number, ReadonlySet<string>>()
+  const recordActiveChatIdx = (cid: string, pIdx: number): void => {
+    if (!activeIdxByChatId.has(cid)) {
+      activeIdxByChatId.set(cid, pIdx)
+    }
+    const list = activeIndicesByChatId.get(cid) ?? []
+    if (!list.includes(pIdx)) {
+      list.push(pIdx)
+      activeIndicesByChatId.set(cid, list)
+    }
+  }
   const activeIdxByItemUid = new Map<string, number>()
   const activeIdxByScopedItem = new Map<string, number>()
   const activeIdxByDispatchRef = new Map<string, number>()
@@ -4869,7 +5270,7 @@ export function aggregateDualZoneState(params: {
     }
     seenLowerKeys.add(cluster.pipelineKey)
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs } =
+    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
       collectClusterAttributionSets(cluster)
     const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
 
@@ -4881,6 +5282,7 @@ export function aggregateDualZoneState(params: {
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
+      claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
       singleBotIdForFallback: singleBotId,
       botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
@@ -5033,10 +5435,9 @@ export function aggregateDualZoneState(params: {
       updatedAt
     })
 
+    activeClaimedChildTaskKeysByIdx.set(pipeIdx, claimedChildTaskKeys)
     for (const cid of cluster.nonHomeChatIds) {
-      if (!activeIdxByChatId.has(cid)) {
-        activeIdxByChatId.set(cid, pipeIdx)
-      }
+      recordActiveChatIdx(cid, pipeIdx)
     }
     for (const uid of itemUids) {
       if (!activeIdxByItemUid.has(uid)) {
@@ -5054,8 +5455,8 @@ export function aggregateDualZoneState(params: {
       }
     }
     for (const node of relayChain) {
-      if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat && !activeIdxByChatId.has(node.chatId)) {
-        activeIdxByChatId.set(node.chatId, pipeIdx)
+      if (node.roleKind === 'bot' && node.chatId && !node.isHomeChat) {
+        recordActiveChatIdx(node.chatId, pipeIdx)
       }
       if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
         const sk = `${node.botId}::${node.itemNumber}`
@@ -5073,6 +5474,54 @@ export function aggregateDualZoneState(params: {
   }
 
   // 3. Build Middle Zone entries for active WorkerPods without a matching Bot Item
+  const isPodTaskCompatibleWithOwner = (
+    podTaskKey: string | null,
+    ownerTaskKey: string | null,
+    claimedChildren?: ReadonlySet<string>
+  ): boolean => {
+    if (!podTaskKey || !ownerTaskKey || podTaskKey === ownerTaskKey) {
+      return true
+    }
+    return Boolean(claimedChildren?.has(podTaskKey))
+  }
+
+  const findCompatibleActiveIdxByChatId = (
+    cid: string,
+    podTaskKey: string | null
+  ): number | null => {
+    const indices = activeIndicesByChatId.get(cid)
+    if (!indices || indices.length === 0) {
+      return null
+    }
+    for (const idx of indices) {
+      const pipe = activePipelines[idx]
+      if (
+        pipe &&
+        isPodTaskCompatibleWithOwner(
+          podTaskKey,
+          pipe.taskKey,
+          activeClaimedChildTaskKeysByIdx.get(idx)
+        )
+      ) {
+        return idx
+      }
+    }
+    return null
+  }
+
+  const isChatOccupiedByCompatibleUpper = (
+    cid: string,
+    podTaskKey: string | null
+  ): boolean => {
+    const claims = upperChatClaimsByChatId.get(cid)
+    if (!claims || claims.length === 0) {
+      return false
+    }
+    return claims.some((claim) =>
+      isPodTaskCompatibleWithOwner(podTaskKey, claim.taskKey, claim.claimedChildTaskKeys)
+    )
+  }
+
   const findDirectActivePipelineIdxForPod = (rec: WorktreePodRecord): number | null => {
     const cleanDisp = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
     if (cleanDisp && activeIdxByDispatchRef.has(cleanDisp)) {
@@ -5097,13 +5546,15 @@ export function aggregateDualZoneState(params: {
       }
     }
     if (rec.parentChatId && !isChatHome(rec.parentChatId, undefined, chatLookup)) {
-      if (activeIdxByChatId.has(rec.parentChatId)) {
-        return activeIdxByChatId.get(rec.parentChatId)!
+      const matchedParentIdx = findCompatibleActiveIdxByChatId(rec.parentChatId, rec.taskKey)
+      if (matchedParentIdx !== null) {
+        return matchedParentIdx
       }
     }
     if (rec.agentChatId && !isChatHome(rec.agentChatId, undefined, chatLookup)) {
-      if (activeIdxByChatId.has(rec.agentChatId)) {
-        return activeIdxByChatId.get(rec.agentChatId)!
+      const matchedAgentIdx = findCompatibleActiveIdxByChatId(rec.agentChatId, rec.taskKey)
+      if (matchedAgentIdx !== null) {
+        return matchedAgentIdx
       }
     }
     return null
@@ -5131,14 +5582,14 @@ export function aggregateDualZoneState(params: {
     if (
       rec.parentChatId &&
       !isChatHome(rec.parentChatId, undefined, chatLookup) &&
-      upperOccupiedChatIds.has(rec.parentChatId)
+      isChatOccupiedByCompatibleUpper(rec.parentChatId, rec.taskKey)
     ) {
       return true
     }
     if (
       rec.agentChatId &&
       !isChatHome(rec.agentChatId, undefined, chatLookup) &&
-      upperOccupiedChatIds.has(rec.agentChatId)
+      isChatOccupiedByCompatibleUpper(rec.agentChatId, rec.taskKey)
     ) {
       return true
     }
@@ -5211,6 +5662,12 @@ export function aggregateDualZoneState(params: {
     orphanPodsByGroup.set(groupKey, group)
   }
 
+  const stage3SharedOrOccupiedChatIds = new Set<string>([
+    ...Array.from(itemsByChatId.keys()),
+    ...Array.from(upperOccupiedChatIds),
+    ...Array.from(activeIdxByChatId.keys())
+  ])
+
   for (const group of orphanPodsByGroup.values()) {
     const head = group[0]
     const bot = head.botId
@@ -5227,16 +5684,17 @@ export function aggregateDualZoneState(params: {
       chatLookup,
       chatTaskKeyByChatId
     })
+    const taskKey = discoveredTaskKey ?? head.taskKey
 
     // Stage 3 fallback guard (AC-02): if this orphan pod has no distinct unoccupied Bot chat session
-    // of its own and its discovered chain/coordinator chat belongs to an existing Stage 2/1 card,
+    // of its own and its discovered chain/coordinator chat belongs to a task-compatible existing Stage 2/1 card,
     // merge into that Stage 2 card (or skip for Stage 1) instead of creating a duplicate card.
     const hasDistinctUnoccupiedBotChat = Boolean(
       head.parentChatId &&
         !isChatHome(head.parentChatId, undefined, chatLookup) &&
         chatLookup.has(head.parentChatId) &&
-        !activeIdxByChatId.has(head.parentChatId) &&
-        !upperOccupiedChatIds.has(head.parentChatId)
+        findCompatibleActiveIdxByChatId(head.parentChatId, taskKey) === null &&
+        !isChatOccupiedByCompatibleUpper(head.parentChatId, taskKey)
     )
     if (!hasDistinctUnoccupiedBotChat) {
       const candidateEventChats: string[] = []
@@ -5273,11 +5731,12 @@ export function aggregateDualZoneState(params: {
       let matchedExistingActiveIdx: number | null = null
       let matchedUpperOccupied = false
       for (const cid of candidateEventChats) {
-        if (activeIdxByChatId.has(cid)) {
-          matchedExistingActiveIdx = activeIdxByChatId.get(cid)!
+        const compatActiveIdx = findCompatibleActiveIdxByChatId(cid, taskKey)
+        if (compatActiveIdx !== null) {
+          matchedExistingActiveIdx = compatActiveIdx
           break
         }
-        if (upperOccupiedChatIds.has(cid)) {
+        if (isChatOccupiedByCompatibleUpper(cid, taskKey)) {
           matchedUpperOccupied = true
         }
       }
@@ -5290,7 +5749,6 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const taskKey = discoveredTaskKey ?? head.taskKey
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
     const pipelineKey = extractPipelineKey({
       taskKey,
@@ -5327,6 +5785,7 @@ export function aggregateDualZoneState(params: {
       chatLookup,
       itemsByChatId: stage3ItemsByChatId,
       itemsByBotTaskKey: stage3ItemsByBotTaskKey,
+      sharedOrOccupiedChatIds: stage3SharedOrOccupiedChatIds,
       taskKey,
       podRecords: group,
       workingChatIds
@@ -5549,10 +6008,570 @@ export function aggregateDualZoneState(params: {
     return a.pipelineKey.localeCompare(b.pipelineKey)
   })
 
-  return {
-    items: sortInboxItems(enrichedItems),
+  const finalItems = sortInboxItems(enrichedItems)
+  const finalCompleted = completedPipelines.slice(0, MAX_COMPLETED_PIPELINES)
+
+  annotateSharedSessionsAcrossPipelines({
+    items: finalItems,
     activePipelines,
-    completedPipelines: completedPipelines.slice(0, MAX_COMPLETED_PIPELINES)
+    completedPipelines: finalCompleted,
+    chatTitleByChatId,
+    knownChatItems
+  })
+
+  return {
+    items: finalItems,
+    activePipelines,
+    completedPipelines: finalCompleted
+  }
+}
+
+export function annotateSharedSessionsAcrossPipelines(params: {
+  items: InboxItem[]
+  activePipelines: ActivePipelineItem[]
+  completedPipelines: CompletedPipelineItem[]
+  chatTitleByChatId?: ReadonlyMap<string, string>
+  knownChatItems?: ReadonlyArray<{
+    chatId: string | null | undefined
+    itemNumber?: number | null
+    uid?: string | null
+    taskKey?: string | null
+  }>
+}): void {
+  const stripSharedNodeFlags = (chain: readonly RelayNode[]): RelayNode[] =>
+    chain.map((node) => {
+      if (
+        node.sharedSession === undefined &&
+        node.reusedSession === undefined &&
+        node.primaryPipelineKey === undefined &&
+        node.primaryTaskKey === undefined
+      ) {
+        return node
+      }
+      const cleanNode: RelayNode = { ...node }
+      delete cleanNode.sharedSession
+      delete cleanNode.reusedSession
+      delete cleanNode.primaryPipelineKey
+      delete cleanNode.primaryTaskKey
+      return cleanNode
+    })
+
+  // Step 1: Idempotent reset of previous shared/reused node annotations & disambiguated item pipelineKey suffixes
+  for (let i = 0; i < params.items.length; i++) {
+    const it = params.items[i]
+    const suffix = `:item:${it.uid}`
+    const basePk =
+      typeof it.pipelineKey === 'string' && it.pipelineKey.endsWith(suffix)
+        ? it.pipelineKey.slice(0, -suffix.length)
+        : it.pipelineKey
+    const cleanChain = it.relayChain ? stripSharedNodeFlags(it.relayChain) : it.relayChain
+    if (basePk !== it.pipelineKey || cleanChain !== it.relayChain) {
+      params.items[i] = {
+        ...it,
+        ...(basePk !== undefined ? { pipelineKey: basePk } : {}),
+        ...(cleanChain !== undefined ? { relayChain: cleanChain } : {})
+      }
+    }
+  }
+  for (let i = 0; i < params.activePipelines.length; i++) {
+    const p = params.activePipelines[i]
+    const cleanChain = stripSharedNodeFlags(p.relayChain)
+    if (cleanChain !== p.relayChain) {
+      params.activePipelines[i] = { ...p, relayChain: cleanChain }
+    }
+  }
+  for (let i = 0; i < params.completedPipelines.length; i++) {
+    const p = params.completedPipelines[i]
+    const cleanChain = stripSharedNodeFlags(p.relayChain)
+    if (cleanChain !== p.relayChain) {
+      params.completedPipelines[i] = { ...p, relayChain: cleanChain }
+    }
+  }
+
+  // Step 2: Disambiguate duplicate `pipelineKey` across multiple `Needs You` items (or cross-zone collisions)
+  // so `worker.ts` & `panel` never overwrite distinct per-card Token badges under the same key.
+  const reservedLowerKeys = new Set<string>()
+  for (const p of params.activePipelines) {
+    reservedLowerKeys.add(p.pipelineKey)
+  }
+  for (const p of params.completedPipelines) {
+    reservedLowerKeys.add(p.pipelineKey)
+  }
+  const itemIndicesByPk = new Map<string, number[]>()
+  for (let i = 0; i < params.items.length; i++) {
+    const pk = params.items[i].pipelineKey ?? `needs:${params.items[i].uid}`
+    const list = itemIndicesByPk.get(pk) ?? []
+    list.push(i)
+    itemIndicesByPk.set(pk, list)
+  }
+  for (const [pk, idxs] of itemIndicesByPk.entries()) {
+    if (idxs.length <= 1 && !reservedLowerKeys.has(pk)) {
+      continue
+    }
+    const sortedIdxs = [...idxs].sort((ia, ib) => {
+      const a = params.items[ia]
+      const b = params.items[ib]
+      const numA = typeof a.number === 'number' && Number.isFinite(a.number) ? a.number : Number.POSITIVE_INFINITY
+      const numB = typeof b.number === 'number' && Number.isFinite(b.number) ? b.number : Number.POSITIVE_INFINITY
+      if (numA !== numB) return numA - numB
+      if (a.askedAt !== b.askedAt) return a.askedAt - b.askedAt
+      return a.uid.localeCompare(b.uid)
+    })
+    const startDisambiguateAt = reservedLowerKeys.has(pk) ? 0 : 1
+    for (let k = startDisambiguateAt; k < sortedIdxs.length; k++) {
+      const targetIdx = sortedIdxs[k]
+      const it = params.items[targetIdx]
+      params.items[targetIdx] = {
+        ...it,
+        pipelineKey: `${pk}:item:${it.uid}`
+      }
+    }
+  }
+
+  type CardEntry = {
+    cardKey: string
+    zone: 'needs' | 'active' | 'completed'
+    idx: number
+    pipelineKey: string
+    taskKey: string | null
+    cardItemNumber: number | null
+    updatedAt: number
+    getChain: () => RelayNode[]
+    setChain: (next: RelayNode[]) => void
+    getLinks: () => InboxExternalLink[]
+    setLinks: (next: InboxExternalLink[]) => void
+  }
+
+  const cards: CardEntry[] = []
+  for (let i = 0; i < params.items.length; i++) {
+    const it = params.items[i]
+    if (!it.relayChain || it.relayChain.length === 0) {
+      continue
+    }
+    cards.push({
+      cardKey: `needs:${it.uid}`,
+      zone: 'needs',
+      idx: i,
+      pipelineKey: it.pipelineKey ?? `needs:${it.uid}`,
+      taskKey: it.taskKey ?? null,
+      cardItemNumber: typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null,
+      updatedAt: it.updatedAt,
+      getChain: () => params.items[i].relayChain ?? [],
+      setChain: (next) => {
+        params.items[i] = { ...params.items[i], relayChain: next }
+      },
+      getLinks: () => params.items[i].externalLinks ?? [],
+      setLinks: (next) => {
+        params.items[i] = { ...params.items[i], externalLinks: next }
+      }
+    })
+  }
+  for (let i = 0; i < params.activePipelines.length; i++) {
+    const p = params.activePipelines[i]
+    if (!p.relayChain || p.relayChain.length === 0) {
+      continue
+    }
+    cards.push({
+      cardKey: `active:${p.pipelineKey}`,
+      zone: 'active',
+      idx: i,
+      pipelineKey: p.pipelineKey,
+      taskKey: p.taskKey,
+      cardItemNumber:
+        typeof p.itemNumber === 'number' && Number.isFinite(p.itemNumber) ? p.itemNumber : null,
+      updatedAt: p.updatedAt,
+      getChain: () => params.activePipelines[i].relayChain,
+      setChain: (next) => {
+        params.activePipelines[i] = { ...params.activePipelines[i], relayChain: next }
+      },
+      getLinks: () => params.activePipelines[i].externalLinks,
+      setLinks: (next) => {
+        params.activePipelines[i] = { ...params.activePipelines[i], externalLinks: next }
+      }
+    })
+  }
+  for (let i = 0; i < params.completedPipelines.length; i++) {
+    const p = params.completedPipelines[i]
+    if (!p.relayChain || p.relayChain.length === 0) {
+      continue
+    }
+    cards.push({
+      cardKey: `completed:${p.pipelineKey}`,
+      zone: 'completed',
+      idx: i,
+      pipelineKey: p.pipelineKey,
+      taskKey: p.taskKey,
+      cardItemNumber:
+        typeof p.itemNumber === 'number' && Number.isFinite(p.itemNumber) ? p.itemNumber : null,
+      updatedAt: p.updatedAt,
+      getChain: () => params.completedPipelines[i].relayChain,
+      setChain: (next) => {
+        params.completedPipelines[i] = { ...params.completedPipelines[i], relayChain: next }
+      },
+      getLinks: () => params.completedPipelines[i].externalLinks,
+      setLinks: (next) => {
+        params.completedPipelines[i] = { ...params.completedPipelines[i], externalLinks: next }
+      }
+    })
+  }
+
+  type SessionCardOccurrence = {
+    cardIdx: number
+    nodeIndices: number[]
+    anyHomeNode: boolean
+    nodeItemNumbers: number[]
+    hasOpenBoundItem: boolean
+    minNodeItemNumber: number
+    minTimestamp: number
+  }
+  // Keyed strictly by unique `cardIdx` (NOT `pipelineKey`) so multi-card Needs You clusters never collide.
+  const occurrencesBySession = new Map<string, Map<number, SessionCardOccurrence>>()
+
+  for (let cIdx = 0; cIdx < cards.length; cIdx++) {
+    const card = cards[cIdx]
+    const chain = card.getChain()
+    for (let nIdx = 0; nIdx < chain.length; nIdx++) {
+      const node = chain[nIdx]
+      if (node.roleKind !== 'bot' || typeof node.chatId !== 'string' || !node.chatId.trim()) {
+        continue
+      }
+      const sessionKey = normalizeChatId(node.chatId.replace(/^(?:chat:|orca_session_id:)/i, ''))
+      if (!sessionKey) {
+        continue
+      }
+      let byCard = occurrencesBySession.get(sessionKey)
+      if (!byCard) {
+        byCard = new Map<number, SessionCardOccurrence>()
+        occurrencesBySession.set(sessionKey, byCard)
+      }
+      const nodeNum =
+        typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+          ? node.itemNumber
+          : null
+      const isNodeOpenBound =
+        nodeNum !== null &&
+        card.zone !== 'completed' &&
+        node.itemStatus !== 'done' &&
+        node.itemStatus !== 'canceled'
+      const nodeTs =
+        typeof node.handedOffAt === 'number' && Number.isFinite(node.handedOffAt) && node.handedOffAt > 0
+          ? node.handedOffAt
+          : card.updatedAt > 0
+            ? card.updatedAt
+            : Number.MAX_SAFE_INTEGER
+
+      const existing = byCard.get(cIdx)
+      if (!existing) {
+        byCard.set(cIdx, {
+          cardIdx: cIdx,
+          nodeIndices: [nIdx],
+          anyHomeNode: Boolean(node.isHomeChat),
+          nodeItemNumbers: nodeNum !== null ? [nodeNum] : [],
+          hasOpenBoundItem: isNodeOpenBound,
+          minNodeItemNumber: nodeNum !== null ? nodeNum : Number.POSITIVE_INFINITY,
+          minTimestamp: nodeTs
+        })
+      } else {
+        existing.nodeIndices.push(nIdx)
+        if (node.isHomeChat) {
+          existing.anyHomeNode = true
+        }
+        if (isNodeOpenBound) {
+          existing.hasOpenBoundItem = true
+        }
+        if (nodeNum !== null) {
+          if (!existing.nodeItemNumbers.includes(nodeNum)) {
+            existing.nodeItemNumbers.push(nodeNum)
+          }
+          if (nodeNum < existing.minNodeItemNumber) {
+            existing.minNodeItemNumber = nodeNum
+          }
+        }
+        if (nodeTs < existing.minTimestamp) {
+          existing.minTimestamp = nodeTs
+        }
+      }
+    }
+  }
+
+  type NodeSharedPatch = {
+    sharedSession: true
+    reusedSession?: true
+    primaryPipelineKey?: string
+    primaryTaskKey?: string | null
+    foreignUrlsToScrub?: ReadonlySet<string>
+  }
+  const patchesByCardAndNode = new Map<number, Map<number, NodeSharedPatch>>()
+  const setNodePatch = (cIdx: number, nIdx: number, patch: NodeSharedPatch): void => {
+    let nodeMap = patchesByCardAndNode.get(cIdx)
+    if (!nodeMap) {
+      nodeMap = new Map<number, NodeSharedPatch>()
+      patchesByCardAndNode.set(cIdx, nodeMap)
+    }
+    nodeMap.set(nIdx, patch)
+  }
+
+  const knownNumsBySession = new Map<string, Set<number>>()
+  const knownSliceKeysBySession = new Map<string, Set<string>>()
+  for (const ki of params.knownChatItems ?? []) {
+    if (typeof ki.chatId !== 'string' || !ki.chatId.trim()) {
+      continue
+    }
+    const sk = normalizeChatId(ki.chatId.replace(/^(?:chat:|orca_session_id:)/i, ''))
+    if (!sk) {
+      continue
+    }
+    const num =
+      typeof ki.itemNumber === 'number' && Number.isFinite(ki.itemNumber) ? ki.itemNumber : null
+    if (num !== null) {
+      let numSet = knownNumsBySession.get(sk)
+      if (!numSet) {
+        numSet = new Set<number>()
+        knownNumsBySession.set(sk, numSet)
+      }
+      numSet.add(num)
+    }
+    const sliceKey = ki.taskKey
+      ? `task:${ki.taskKey}`
+      : num !== null
+        ? `item:${num}`
+        : typeof ki.uid === 'string' && ki.uid.trim()
+          ? `uid:${ki.uid.trim()}`
+          : null
+    if (sliceKey) {
+      let sliceSet = knownSliceKeysBySession.get(sk)
+      if (!sliceSet) {
+        sliceSet = new Set<string>()
+        knownSliceKeysBySession.set(sk, sliceSet)
+      }
+      sliceSet.add(sliceKey)
+    }
+  }
+
+  for (const [sessionKey, byCard] of occurrencesBySession.entries()) {
+    if (byCard.size < 2) {
+      continue
+    }
+    const entries = Array.from(byCard.values())
+    const isHomeSession = entries.some((e) => e.anyHomeNode)
+    const distinctBoundItemNums = new Set<number>(knownNumsBySession.get(sessionKey) ?? [])
+    const distinctSliceKeys = new Set<string>(knownSliceKeysBySession.get(sessionKey) ?? [])
+    for (const e of entries) {
+      const tk = cards[e.cardIdx].taskKey
+      for (const num of e.nodeItemNumbers) {
+        distinctBoundItemNums.add(num)
+        distinctSliceKeys.add(tk ? `task:${tk}` : `item:${num}`)
+      }
+      if (tk && e.nodeItemNumbers.length === 0 && distinctBoundItemNums.size > 0) {
+        // Note: item-less cards do not register a DB `items` row slice key of their own
+      }
+    }
+
+    // If every card is a Home Chat card with its own distinct Bot Item number, `token-diagnostics`
+    // already slices non-overlapping item windows without any reuse overlap.
+    const visibleBoundNums = new Set<number>()
+    for (const e of entries) {
+      for (const num of e.nodeItemNumbers) {
+        visibleBoundNums.add(num)
+      }
+    }
+    if (
+      isHomeSession &&
+      entries.every((e) => e.anyHomeNode && e.nodeItemNumbers.length > 0) &&
+      visibleBoundNums.size === entries.reduce((acc, e) => acc + e.nodeItemNumbers.length, 0)
+    ) {
+      continue
+    }
+
+    const chatTitle = params.chatTitleByChatId?.get(sessionKey) ?? ''
+    const chatTitleTaskKey = extractTaskKey(chatTitle)
+
+    entries.sort((a, b) => {
+      const cardA = cards[a.cardIdx]
+      const cardB = cards[b.cardIdx]
+      const hasBoundNodeItemA = Number.isFinite(a.minNodeItemNumber) ? 1 : 0
+      const hasBoundNodeItemB = Number.isFinite(b.minNodeItemNumber) ? 1 : 0
+      if (hasBoundNodeItemB !== hasBoundNodeItemA) {
+        return hasBoundNodeItemB - hasBoundNodeItemA
+      }
+      const matchChatTitleA = Boolean(chatTitleTaskKey && cardA.taskKey === chatTitleTaskKey) ? 1 : 0
+      const matchChatTitleB = Boolean(chatTitleTaskKey && cardB.taskKey === chatTitleTaskKey) ? 1 : 0
+      if (matchChatTitleB !== matchChatTitleA) {
+        return matchChatTitleB - matchChatTitleA
+      }
+      const hasCardItemA = cardA.cardItemNumber !== null ? 1 : 0
+      const hasCardItemB = cardB.cardItemNumber !== null ? 1 : 0
+      if (hasCardItemB !== hasCardItemA) {
+        return hasCardItemB - hasCardItemA
+      }
+      if (a.minNodeItemNumber !== b.minNodeItemNumber) {
+        return a.minNodeItemNumber - b.minNodeItemNumber
+      }
+      if (a.minTimestamp !== b.minTimestamp) {
+        return a.minTimestamp - b.minTimestamp
+      }
+      return cardA.cardKey.localeCompare(cardB.cardKey)
+    })
+
+    // Non-Home sessions that host >=2 distinct Bot Item numbers across >=2 distinct slice keys
+    // (distinct TaskIDs or distinct untagged items, mirroring `token-diagnostics` `rowTaskKey ?? uid`)
+    // trigger `isSharedHomeByDb = true` time-window slicing in `token-diagnostics`, so each distinct
+    // bound item slice owns its own time window and `item_links` dispatches without evaporating to 0.
+    const canSliceDistinctBoundItems =
+      isHomeSession || (distinctBoundItemNums.size >= 2 && distinctSliceKeys.size >= 2)
+
+    const primaryOcc = entries[0]
+    const claimedItemNums = new Set<number>()
+    const claimedTaskKeys = new Set<string>()
+    let hasPrimaryCounted = false
+    let hasActiveOpenWindowOwner = false
+    let activeOpenWindowOwnerOcc: SessionCardOccurrence | null = null
+
+    for (const occ of entries) {
+      const card = cards[occ.cardIdx]
+      let shouldCountOwnWindow = false
+
+      if (occ.nodeItemNumbers.length > 0) {
+        const allUnclaimed = occ.nodeItemNumbers.every((n) => !claimedItemNums.has(n))
+        const hasClaimedSameTaskKey = Boolean(card.taskKey && claimedTaskKeys.has(card.taskKey))
+        if (!hasPrimaryCounted || (canSliceDistinctBoundItems && allUnclaimed && !hasClaimedSameTaskKey)) {
+          shouldCountOwnWindow = true
+          hasPrimaryCounted = true
+          for (const n of occ.nodeItemNumbers) {
+            claimedItemNums.add(n)
+          }
+          if (card.taskKey) {
+            claimedTaskKeys.add(card.taskKey)
+          }
+          if (occ.hasOpenBoundItem) {
+            hasActiveOpenWindowOwner = true
+            activeOpenWindowOwnerOcc = activeOpenWindowOwnerOcc ?? occ
+          }
+        }
+      } else if (!hasPrimaryCounted) {
+        shouldCountOwnWindow = true
+        hasPrimaryCounted = true
+        if (card.zone !== 'completed') {
+          hasActiveOpenWindowOwner = true
+          activeOpenWindowOwnerOcc = occ
+        }
+      } else if (
+        (isHomeSession || canSliceDistinctBoundItems) &&
+        !hasActiveOpenWindowOwner &&
+        card.zone !== 'completed'
+      ) {
+        // Reused Home / multi-item sliced session after all prior bound items closed: allow the first
+        // active item-less card to own the post-close open time window (`leftFenceMs` in token-diagnostics).
+        shouldCountOwnWindow = true
+        hasActiveOpenWindowOwner = true
+        activeOpenWindowOwnerOcc = occ
+      }
+
+      if (shouldCountOwnWindow) {
+        for (const nIdx of occ.nodeIndices) {
+          setNodePatch(occ.cardIdx, nIdx, {
+            sharedSession: true
+          })
+        }
+        continue
+      }
+
+      const ownerOcc = activeOpenWindowOwnerOcc ?? primaryOcc
+      const ownerCard = cards[ownerOcc.cardIdx]
+      const ownerDisplayTaskKey =
+        ownerCard.taskKey ??
+        (ownerCard.cardItemNumber !== null ? `#${ownerCard.cardItemNumber}` : null)
+
+      const foreignUrls = new Set<string>()
+      for (const otherOcc of entries) {
+        if (otherOcc.cardIdx === occ.cardIdx) {
+          continue
+        }
+        const otherCard = cards[otherOcc.cardIdx]
+        if (card.taskKey && otherCard.taskKey && card.taskKey === otherCard.taskKey) {
+          continue
+        }
+        for (const l of otherCard.getLinks()) {
+          foreignUrls.add(l.url)
+        }
+        const otherChain = otherCard.getChain()
+        for (const oIdx of otherOcc.nodeIndices) {
+          for (const l of otherChain[oIdx]?.links ?? []) {
+            foreignUrls.add(l.url)
+          }
+        }
+      }
+
+      for (const nIdx of occ.nodeIndices) {
+        setNodePatch(occ.cardIdx, nIdx, {
+          sharedSession: true,
+          reusedSession: true,
+          primaryPipelineKey: ownerCard.pipelineKey,
+          primaryTaskKey: ownerDisplayTaskKey,
+          foreignUrlsToScrub: foreignUrls
+        })
+      }
+    }
+  }
+
+  for (const [cIdx, nodeMap] of patchesByCardAndNode.entries()) {
+    const card = cards[cIdx]
+    const chain = card.getChain()
+    const ownNonReusedUrls = new Set<string>()
+    for (let i = 0; i < chain.length; i++) {
+      const patch = nodeMap.get(i)
+      if (!patch?.reusedSession) {
+        for (const l of chain[i].links ?? []) {
+          ownNonReusedUrls.add(l.url)
+        }
+      }
+    }
+
+    const scrubbedUrls = new Set<string>()
+    const nextChain = chain.map((node, i) => {
+      const patch = nodeMap.get(i)
+      if (!patch) {
+        return node
+      }
+      if (!patch.reusedSession) {
+        return {
+          ...node,
+          sharedSession: true
+        }
+      }
+      let nextNodeLinks = node.links
+      if (patch.foreignUrlsToScrub && patch.foreignUrlsToScrub.size > 0 && nextNodeLinks.length > 0) {
+        nextNodeLinks = nextNodeLinks.filter((l) => {
+          if (patch.foreignUrlsToScrub!.has(l.url) && !ownNonReusedUrls.has(l.url)) {
+            scrubbedUrls.add(l.url)
+            return false
+          }
+          return true
+        })
+      }
+      return {
+        ...node,
+        links: nextNodeLinks,
+        sharedSession: true,
+        reusedSession: true,
+        primaryPipelineKey: patch.primaryPipelineKey ?? null,
+        primaryTaskKey: patch.primaryTaskKey ?? null
+      }
+    })
+    card.setChain(nextChain)
+
+    if (scrubbedUrls.size > 0) {
+      const remainingNodeUrls = new Set<string>()
+      for (const n of nextChain) {
+        for (const l of n.links ?? []) {
+          remainingNodeUrls.add(l.url)
+        }
+      }
+      const filteredCardLinks = card
+        .getLinks()
+        .filter((l) => !scrubbedUrls.has(l.url) || remainingNodeUrls.has(l.url))
+      card.setLinks(filteredCardLinks)
+    }
   }
 }
 

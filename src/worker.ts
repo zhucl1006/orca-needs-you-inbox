@@ -16,6 +16,7 @@ import {
 import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
+  annotateSharedSessionsAcrossPipelines,
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
@@ -1725,6 +1726,69 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           mergedCompletedPipelines = [...aggregated.completedPipelines, ...preservedCompleted]
             .sort((a, b) => b.updatedAt - a.updatedAt)
             .slice(0, MAX_COMPLETED_PIPELINES)
+
+          const partialChatTitleByChatId = new Map<string, string>()
+          for (const chats of chatsByBotId.values()) {
+            for (const c of chats) {
+              if (c.home !== true && typeof c.id === 'string' && typeof c.title === 'string' && c.title.trim()) {
+                const cid = normalizeChatId(c.id)
+                if (cid && !partialChatTitleByChatId.has(cid)) {
+                  partialChatTitleByChatId.set(cid, c.title.trim())
+                }
+              }
+            }
+          }
+          const partialKnownChatItems: Array<{
+            chatId: string
+            itemNumber: number | null
+            uid: string | null
+            taskKey: string | null
+          }> = []
+          for (const pair of [...botRawPairs, ...botActivePairs, ...botClosedPairs]) {
+            const rChat = pair.rawItem.chat
+            if (!rChat || rChat.kind === 'home' || typeof rChat.id !== 'string') {
+              continue
+            }
+            const cid = normalizeChatId(rChat.id)
+            if (!cid) {
+              continue
+            }
+            const rTitle = typeof pair.rawItem.title === 'string' ? pair.rawItem.title : ''
+            const rChatTitle =
+              (typeof rChat.title === 'string' ? rChat.title : '') ||
+              (partialChatTitleByChatId.get(cid) ?? '')
+            partialKnownChatItems.push({
+              chatId: cid,
+              itemNumber:
+                typeof pair.rawItem.number === 'number' && Number.isFinite(pair.rawItem.number)
+                  ? pair.rawItem.number
+                  : null,
+              uid: typeof pair.rawItem.uid === 'string' && pair.rawItem.uid.trim() ? pair.rawItem.uid.trim() : null,
+              taskKey: extractTaskKey(rTitle, rChatTitle)
+            })
+          }
+          for (const it of aggregated.items) {
+            if (!it.chatId) {
+              continue
+            }
+            const cid = normalizeChatId(it.chatId)
+            if (!cid) {
+              continue
+            }
+            partialKnownChatItems.push({
+              chatId: cid,
+              itemNumber: typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null,
+              uid: it.uid || null,
+              taskKey: it.taskKey ?? extractTaskKey(it.title, partialChatTitleByChatId.get(cid) ?? '')
+            })
+          }
+          annotateSharedSessionsAcrossPipelines({
+            items: aggregated.items,
+            activePipelines: mergedActivePipelines,
+            completedPipelines: mergedCompletedPipelines,
+            chatTitleByChatId: partialChatTitleByChatId,
+            knownChatItems: partialKnownChatItems
+          })
         }
 
         const nextSnapshot: InboxSnapshot = {

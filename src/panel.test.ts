@@ -6588,4 +6588,386 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-49 (AC-01, AC-02 & AC-03): panel labels reused parent session clearly without double-counting Token, keeps open-chat jump working, isolates foreign PRs, and preserves drafts', async () => {
+    const NOW = 1_700_700_000_000
+
+    const pendingItem = makeItem({
+      uid: 'uid-req-49-draft',
+      number: 90,
+      botId: 'bot-pm',
+      botName: 'pm-bot',
+      chatId: 'chat-pm-90',
+      title: '[PROJ-REQ-90] 待拍板草稿保护校验',
+      taskKey: 'PROJ-REQ-90',
+      pipelineKey: 'task:PROJ-REQ-90'
+    })
+
+    const reusedWithWorkerPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-REQ-42',
+      taskKey: 'PROJ-REQ-42',
+      title: '优化共享会话去重与防串台',
+      status: 'worker_running',
+      currentBotId: 'bot-lead',
+      currentBotName: 'lead-bot',
+      currentChatId: 'chat-lead-351',
+      itemNumber: null,
+      updatedAt: NOW - 15_000,
+      waitingNote: null,
+      externalLinks: [
+        {
+          kind: 'pr',
+          label: 'PR #15',
+          url: 'https://github.com/example/repo/pull/15'
+        }
+      ],
+      workerPods: [
+        {
+          podId: 'pod-req-42',
+          status: 'running',
+          agentName: 'antigravity',
+          branch: 'dev-bot/task-proj-req-42',
+          taskSummary: '[PROJ-REQ-42] 优化共享会话去重与防串台',
+          startedAt: NOW - 20_000,
+          terminalHandle: 'term-42',
+          worktreeId: 'wt-42',
+          workspaceKind: 'worktree',
+          hostId: 'local'
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 25_000,
+          handoffSummary: '发起需求',
+          links: []
+        },
+        {
+          nodeId: 'bot-lead:1',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-lead-351',
+          chatAvailable: true,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: '[PROJ-REQ-42] 优化共享会话去重与防串台',
+          assignmentSummary: '优化共享会话去重与防串台',
+          outputMarkdown: '[PROJ-REQ-42] Worker 正在执行修复',
+          itemNumber: null,
+          itemStatus: null,
+          sharedSession: true,
+          reusedSession: true,
+          primaryPipelineKey: 'task:PROJ-REQ-44',
+          primaryTaskKey: 'PROJ-REQ-44',
+          workerPods: [
+            {
+              podId: 'pod-req-42',
+              status: 'running',
+              agentName: 'antigravity',
+              branch: 'dev-bot/task-proj-req-42',
+              taskSummary: '[PROJ-REQ-42] 优化共享会话去重与防串台',
+              startedAt: NOW - 20_000,
+              terminalHandle: 'term-42',
+              worktreeId: 'wt-42',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ],
+          links: [
+            {
+              kind: 'pr',
+              label: 'PR #15',
+              url: 'https://github.com/example/repo/pull/15'
+            }
+          ]
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-REQ-42',
+        tone: 'healthy',
+        llmCalls: 3,
+        peakNodeCalls: 3,
+        peakNodeLabel: 'lead-bot/antigravity',
+        callAlertTone: 'healthy',
+        totalInputTokens: 45_000,
+        totalOutputTokens: 1_500,
+        totalCacheReadTokens: 36_000,
+        peakContextTokens: 18_000,
+        over200kCalls: 0,
+        cacheHitRate: 100,
+        overallCacheHitRate: 80,
+        warmLlmCalls: 2,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        reusedSessionCount: 1,
+        reusedPrimaryTaskKeys: ['PROJ-REQ-44']
+      }
+    }
+
+    const reusedZeroOwnBillPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-REQ-45',
+      taskKey: 'PROJ-REQ-45',
+      title: '刚启动尚未落盘专属账单的子任务',
+      status: 'worker_running',
+      currentBotId: 'bot-lead',
+      currentBotName: 'lead-bot',
+      currentChatId: 'chat-lead-351',
+      itemNumber: null,
+      updatedAt: NOW - 10_000,
+      waitingNote: null,
+      externalLinks: [],
+      workerPods: [],
+      relayChain: [
+        {
+          nodeId: 'bot-lead:0',
+          roleKind: 'bot',
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-lead-351',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '刚启动尚未落盘专属账单的子任务',
+          assignmentSummary: '刚启动尚未落盘专属账单的子任务',
+          sharedSession: true,
+          reusedSession: true,
+          primaryPipelineKey: 'task:PROJ-REQ-44',
+          primaryTaskKey: 'PROJ-REQ-44',
+          links: []
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-REQ-45',
+        tone: 'unavailable',
+        llmCalls: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        peakContextTokens: 0,
+        over200kCalls: 0,
+        cacheHitRate: null,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        reusedSessionCount: 1,
+        reusedPrimaryTaskKeys: ['PROJ-REQ-44']
+      }
+    }
+
+    const primaryCompletedPipe = {
+      pipelineKey: 'task:PROJ-REQ-44',
+      taskKey: 'PROJ-REQ-44',
+      title: '协调归档结案',
+      status: 'done' as const,
+      currentBotId: 'bot-lead',
+      currentBotName: 'lead-bot',
+      currentChatId: 'chat-lead-351',
+      itemNumber: 351,
+      closeNote: '已完成 PR #14 归档结案',
+      completedAt: NOW - 60_000,
+      updatedAt: NOW - 60_000,
+      externalLinks: [
+        {
+          kind: 'pr' as const,
+          label: 'PR #14',
+          url: 'https://github.com/example/repo/pull/14'
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'bot-lead:0',
+          roleKind: 'bot' as const,
+          botId: 'bot-lead',
+          displayName: 'lead-bot',
+          visualState: 'completed' as const,
+          round: 1,
+          chatId: 'chat-lead-351',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '已完成 PR #14 归档结案',
+          assignmentSummary: '协调归档结案',
+          outputMarkdown: '已完成 PR #14 归档结案',
+          itemNumber: 351,
+          itemStatus: 'done' as const,
+          sharedSession: true,
+          links: [
+            {
+              kind: 'pr' as const,
+              label: 'PR #14',
+              url: 'https://github.com/example/repo/pull/14'
+            }
+          ]
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-REQ-44',
+        tone: 'healthy' as const,
+        llmCalls: 9,
+        peakNodeCalls: 9,
+        peakNodeLabel: 'lead-bot',
+        callAlertTone: 'healthy' as const,
+        totalInputTokens: 1_170_000,
+        totalOutputTokens: 4_100,
+        totalCacheReadTokens: 1_150_000,
+        peakContextTokens: 165_000,
+        over200kCalls: 0,
+        cacheHitRate: 98.3,
+        overallCacheHitRate: 98.3,
+        warmLlmCalls: 8,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: []
+      }
+    }
+
+    const openedChats: Array<{ botId: string; chatId: string }> = []
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [pendingItem],
+            activePipelines: [reusedWithWorkerPipe, reusedZeroOwnBillPipe],
+            completedPipelines: [primaryCompletedPipe]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.openChat': (raw) => {
+          openedChats.push(raw as { botId: string; chatId: string })
+          return { ok: true }
+        },
+        'inbox.getTokenDiagnosis': (raw) => {
+          const pk = (raw as { pipelineKey: string }).pipelineKey
+          if (pk === 'task:PROJ-REQ-42') {
+            return {
+              pipelineKey: 'task:PROJ-REQ-42',
+              taskKey: 'PROJ-REQ-42',
+              title: reusedWithWorkerPipe.title,
+              badge: reusedWithWorkerPipe.tokenBadge!,
+              sources: ['Claude Code'],
+              cacheHitCount: 1,
+              totalSessionsCount: 1,
+              degradedNodes: [],
+              nodeCallsBreakdown: [
+                {
+                  nodeLabel: 'lead-bot/antigravity',
+                  llmCalls: 3,
+                  peakSessionCalls: 3,
+                  baselineLimit: 25,
+                  tone: 'healthy'
+                }
+              ],
+              cacheBreakpoints: [],
+              spikes: [],
+              nodeModels: [
+                {
+                  nodeLabel: 'lead-bot/antigravity',
+                  provider: 'claude',
+                  model: 'claude-sonnet-4-6',
+                  tier: 'standard',
+                  llmCalls: 3,
+                  totalInputTokens: 45_000,
+                  totalOutputTokens: 1_500,
+                  cacheReadTokens: 36_000,
+                  cacheHitRate: 80,
+                  thinkingTokens: 0,
+                  thinkingRatioPct: 0,
+                  quality: 'exact',
+                  sourceHint: null,
+                  tierHint: null
+                }
+              ],
+              optimizationPrompt: '# PROJ-REQ-42 Prompt'
+            }
+          }
+          throw new Error(`unexpected pipelineKey: ${pk}`)
+        },
+        'inbox.getAgentsMdContext': () => ({ repos: [], inferredRepoId: null, diagnosticRules: [] })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Expand completed zone as well so both primary and reused cards are visible in DOM
+    if (ctrl.getState().collapsedZones.completed) {
+      ctrl.toggleZone('completed')
+    }
+    ctrl.setDraft('uid-req-49-draft', '跨会话切换草稿保留')
+
+    const sliceCard = (cardKey: string) => {
+      const marker = `data-card-key="${cardKey}"`
+      const start = html.indexOf(marker)
+      assert.ok(start >= 0, `card ${cardKey} must exist`)
+      const end = html.indexOf('</article>', start)
+      return html.slice(start, end + '</article>'.length)
+    }
+
+    const req42HtmlBefore = sliceCard('active:task:PROJ-REQ-42')
+    const req45Html = sliceCard('active:task:PROJ-REQ-45')
+    const req44Html = sliceCard('completed:task:PROJ-REQ-44')
+
+    // 1. Reused parent node displays concise badge + clear Chinese explanation without double-counting 9 calls / 1.18M
+    assert.ok(req42HtmlBefore.includes('node-reused-tag'))
+    assert.ok(req42HtmlBefore.includes('复用会话'))
+    assert.ok(
+      req42HtmlBefore.includes('复用协调会话 · Token 已计入主链路 PROJ-REQ-44（不重复计费）'),
+      'Node Inspector must clearly explain reused session Token attribution'
+    )
+    assert.ok(req42HtmlBefore.includes('🟢 3 呼'), 'badge shows only REQ-42 own 3 worker calls, not 9+3=12')
+    assert.equal(req42HtmlBefore.includes('9 呼'), false)
+    assert.equal(req42HtmlBefore.includes('PR #14'), false, 'foreign PR #14 must not appear on REQ-42 card')
+    assert.ok(req42HtmlBefore.includes('PR #15'), 'REQ-42 own worker PR #15 renders cleanly')
+
+    // 2. Zero-own-bill reused card displays clear reused badge instead of misleading duplicate count
+    assert.ok(req45Html.includes('🔗 复用会话 · 已计主链'))
+    assert.ok(req45Html.includes('复用协调会话 · Token 已计入主链路 PROJ-REQ-44（不重复计费）'))
+
+    // 3. Primary owner card `PROJ-REQ-44 #351` retains its 9 calls & PR #14 without reused warning
+    assert.ok(req44Html.includes('🟢 9 呼'))
+    assert.ok(req44Html.includes('#351'))
+    assert.ok(req44Html.includes('PR #14'))
+    assert.equal(req44Html.includes('inspector-reused-note'), false)
+
+    // 4. Open-chat button on reused parent session remains enabled and jumps to `chat-lead-351`
+    assert.match(
+      req42HtmlBefore,
+      /data-action="open-chat"\s+data-bot-id="bot-lead"\s+data-chat-id="chat-lead-351"[\s\S]*?>↗ 打开该会话<\/button>/
+    )
+    await ctrl.openChat('bot-lead', 'chat-lead-351')
+    assert.deepEqual(openedChats, [{ botId: 'bot-lead', chatId: 'chat-lead-351' }])
+
+    // 5. Opening Token drawer on reused card shows `.drawer-reused-banner` & accurate 46.5k total (not 1.18M), zero currency symbols, and preserves drafts
+    await ctrl.toggleTokenDrawer('active:task:PROJ-REQ-42', 'task:PROJ-REQ-42')
+    await flushMicrotasks()
+    const req42HtmlAfter = sliceCard('active:task:PROJ-REQ-42')
+    assert.ok(req42HtmlAfter.includes('drawer-reused-banner'))
+    assert.ok(
+      req42HtmlAfter.includes('共享父会话 Token 已计入主链路 PROJ-REQ-44（不重复计费）')
+    )
+    assert.ok(req42HtmlAfter.includes('共 3 次调用'))
+    assert.ok(req42HtmlAfter.includes('46.5k'))
+    assert.equal(req42HtmlAfter.includes('1.18M'), false)
+    assert.equal(html.includes('inspector-token-'), false)
+    assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false)
+    assert.equal(ctrl.getState().draftsByUid['uid-req-49-draft'], '跨会话切换草稿保留')
+
+    ctrl.dispose()
+  })
 })
