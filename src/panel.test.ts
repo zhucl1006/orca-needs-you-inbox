@@ -1923,6 +1923,10 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('Step #9'))
     assert.ok(html.includes('read_file'))
     assert.ok(html.includes('[REDACTED]'))
+    // Healthy metric (modelThinking) folds into green summary bar by default (REQ-48 AC-02)
+    assert.ok(html.includes('1 项指标正常'))
+    assert.equal(html.includes('gemini-4-hydrogen'), false, 'healthy modelThinking folds by default until expanded')
+    ctrl.toggleHealthyMetrics('needs:uid-22-needs')
     assert.ok(html.includes('gemini-4-hydrogen'))
     assert.ok(html.includes('N/A'), 'null thinkingRatioPct must render N/A instead of 0%')
     assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, 'UI must contain zero currency symbols')
@@ -2117,9 +2121,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('🟠 24 呼 · 1 项关注'))
     assert.ok(html.includes('🟠 3 呼 · 0% 缓存'))
 
-    // Drawer 1: null cacheHitRate -> renders N/A and NEVER "缓存连续命中良好"
+    // Drawer 1: null cacheHitRate -> folds into healthy summary bar as 缓存 N/A, expands to >N/A< and NEVER "缓存连续命中良好"
     await ctrl.toggleTokenDrawer('active:task:PROJ-23-NULL', 'task:PROJ-23-NULL')
     await flushMicrotasks()
+    assert.ok(html.includes('缓存 N/A'))
+    ctrl.toggleHealthyMetrics('active:task:PROJ-23-NULL')
     assert.ok(html.includes('>N/A<'))
     assert.equal(html.includes('缓存连续命中良好'), false, 'null cacheHitRate must not claim healthy cache hits')
     await ctrl.toggleTokenDrawer('active:task:PROJ-23-NULL', 'task:PROJ-23-NULL')
@@ -2264,6 +2270,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       'open drawer must automatically re-fetch diagnosis when snapshot badge advances from 0 to 4 calls'
     )
     assert.ok(html.includes('🟢 4 呼 · 87% 缓存'))
+    assert.ok(html.includes('5 项指标正常'), 'healthy 4-call chain folds into 5-item summary bar by default')
+    ctrl.toggleHealthyMetrics('active:task:PROJ-24')
     assert.ok(
       html.includes('整链共 4 次 · 单节点峰值 4 次（dev-bot）') ||
         html.includes('4 次（健康 &lt;20）') ||
@@ -2597,6 +2605,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('Developer (0 次 · 峰值 51.0k)'), 'non-exceeded node must list 0 count and its peak tokens')
     assert.ok(html.includes('项目经理 (0 次 · 峰值 35.3k)'), 'all non-exceeded nodes must list their peak tokens')
 
+    // llmCalls is healthy on PROJ-25-UI-RICH (experiential 35 <= 40), so expand healthy fold to inspect Module 2 details
+    ctrl.toggleHealthyMetrics('active:task:PROJ-25-UI-RICH')
     assert.ok(html.includes('整链共 67 次 · 单节点峰值 35 次（体验官）'), 'Module 2 must format total calls and single-node peak with node label')
     assert.ok(html.includes('跨站拆棒重在控制单会话步数而非限制整链总步数'), 'Module 2 sub/tooltip must explain per-session baseline rationale')
 
@@ -2609,14 +2619,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('TTL 自然过期 2 次'), 'Module 3 must show TTL natural expiry count')
     assert.ok(html.includes('热执行前缀击穿 1 次'), 'Module 3 must show hot prefix break count')
 
-    // 2. Open all-single-call cold-start drawer: verify "首轮冷启动（无热轮次）"
+    // 2. Open all-single-call cold-start drawer: healthy summary bar shows 首轮冷启动, expanding shows "首轮冷启动（无热轮次）"
     await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-COLD', 'task:PROJ-25-UI-COLD')
     await flushMicrotasks()
+    assert.ok(html.includes('首轮冷启动'))
+    ctrl.toggleHealthyMetrics('active:task:PROJ-25-UI-COLD')
     assert.ok(html.includes('首轮冷启动（无热轮次）'), 'all-single-call chain must render 首轮冷启动（无热轮次）')
 
-    // 3. Open 0-call empty drawer: verify graceful fallback without empty parentheses
+    // 3. Open 0-call empty drawer: expand healthy metrics to verify graceful fallback without empty parentheses
     await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-ZERO', 'task:PROJ-25-UI-ZERO')
     await flushMicrotasks()
+    ctrl.toggleHealthyMetrics('active:task:PROJ-25-UI-ZERO')
     assert.ok(html.includes('整链共 0 次 · 单节点峰值 0 次（暂无活跃节点）'), '0-call chain must gracefully render fallback peak node text')
 
     ctrl.dispose()
@@ -2810,9 +2823,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         return fullHtml.slice(start, end + '</section>'.length)
       }
 
-      // Case 1: Healthy merged Developer (15+15=30) + 体验官 (35)
+      // Case 1: Healthy merged Developer (15+15=30) + 体验官 (35) -> defaults to 5-healthy folded summary bar, expands cleanly
       await ctrl.toggleTokenDrawer('active:task:PROJ-25-E2E-HEALTHY', 'task:PROJ-25-E2E-HEALTHY')
       await flushMicrotasks()
+      assert.ok(extractOpenDrawerHtml(html).includes('5 项指标正常'), 'All-green chain folds into 5-item healthy summary bar by default')
+      ctrl.toggleHealthyMetrics('active:task:PROJ-25-E2E-HEALTHY')
       const healthyDrawerHtml = extractOpenDrawerHtml(html)
 
       assert.equal(healthyDetail.badge.alerts.includes('high_calls'), false)
@@ -4583,16 +4598,13 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       'settled pod with activatable worktreeId must remain enabled'
     )
 
-    // AC-05: Node Inspector synchronously displays selected node (bot-dev:2, R2) Token summary + explanatory tooltips BEFORE opening drawer!
-    assert.ok(html.includes('inspector-token-summary'), 'Node Inspector must synchronously render per-node token summary')
-    assert.ok(html.includes('42.0k'), 'bot-dev:2 R2 total tokens (40k + 2k = 42.0k) rendered in Node Inspector')
-    assert.ok(html.includes('30.0k'), 'bot-dev:2 R2 cacheRead tokens (30.0k) rendered in Node Inspector')
-    assert.match(html, /inspector-token-summary[\s\S]*?title="[^"]*缓存命中[^"]*"/, 'Node Inspector token metrics must provide explanatory tooltips')
+    // REQ-48 AC-01: Node Inspector keeps clean business view without per-node Token block (.inspector-token-*)
+    assert.equal(html.includes('inspector-token-summary'), false, 'Node Inspector must not render retired inspector-token-summary')
+    assert.equal(html.includes('本棒 Token'), false, 'Node Inspector must not render retired 本棒 Token block')
 
-    // Switching to bot-dev:1 (R1) updates Node Inspector token summary to R1 + attached child worker (63.5k total, 45.0k cacheRead)
+    // Switching to bot-dev:1 (R1) and back to bot-dev:2 (R2) stays free of inspector-token-summary
     ctrl.selectNode('active:task:PROJ-34', 'bot-dev:1')
-    assert.ok(html.includes('63.5k'), 'bot-dev:1 R1 total tokens (63.5k) rendered when switching node')
-    assert.ok(html.includes('45.0k'), 'bot-dev:1 R1 cacheRead tokens (45.0k) rendered when switching node')
+    assert.equal(html.includes('inspector-token-summary'), false)
 
     // Switch back to bot-dev:2 to test AC-02 focus loading & viewport floating toast
     ctrl.selectNode('active:task:PROJ-34', 'bot-dev:2')
@@ -4645,14 +4657,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('114.0k'), 'chain cacheRead absolute value (114.0k) must render in drawer')
     assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, 'drawer must contain zero currency or fee symbols')
 
-    // AC-04: Per-bot aggregated table (dev-bot aggregated 100.0k input / 5.5k output / 75.0k cacheRead (75%) / 105.5k total + R1/R2 + 3 models)
-    assert.ok(html.includes('bot-token-breakdown'), 'per-bot token breakdown table/section must render')
-    assert.ok(html.includes('100.0k'), 'dev-bot aggregated input (100.0k) rendered')
-    assert.ok(html.includes('105.5k'), 'dev-bot aggregated total (105.5k) rendered')
-    assert.ok(html.includes('75.0k'), 'dev-bot aggregated cacheRead (75.0k) rendered')
+    // AC-04 (updated per REQ-48 AC-04): Per-bot aggregated table defaults to collapsed, expands on toggleBotBreakdown
+    assert.ok(html.includes('bot-token-breakdown'), 'per-bot token breakdown section must render')
+    assert.equal(html.includes('bot-breakdown-group'), false, 'per-bot breakdown rows must be collapsed by default')
+    ctrl.toggleBotBreakdown('active:task:PROJ-34')
+    assert.ok(html.includes('100.0k'), 'dev-bot aggregated input (100.0k) rendered once expanded')
+    assert.ok(html.includes('105.5k'), 'dev-bot aggregated total (105.5k) rendered once expanded')
+    assert.ok(html.includes('75.0k'), 'dev-bot aggregated cacheRead (75.0k) rendered once expanded')
     assert.ok(html.includes('claude-opus-4-6'))
     assert.ok(html.includes('claude-haiku-4-5'))
-    // AC-04: Metric 5 nodeModels renders totalInputTokens (50.0k for opus) instead of omitting input tokens
+    // Expand healthy metrics to inspect Metric 5 nodeModels totalInputTokens (50.0k for opus)
+    ctrl.toggleHealthyMetrics('active:task:PROJ-34')
     assert.ok(html.includes('总输入 50.0k') || html.includes('输入 50.0k'), 'nodeModels must render totalInputTokens (50.0k)')
 
     ctrl.dispose()
@@ -4990,88 +5005,35 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // 1) Before opening drawer: 0-token R2 (dev:2) has NO inspector-token-summary, while R1 (dev:1) renders 53.0k
-    assert.equal(
-      html.includes('inspector-token-summary'),
-      false,
-      '0-token R2 node must not render inspector-token-summary before drawer opens'
-    )
+    // Updated per REQ-48 AC-01 & AC-04: Node Inspector never renders inspector-token-summary across any node/round/fallback,
+    // while Token drawer consolidates all per-bot token breakdown in its collapsible section.
+    assert.equal(html.includes('inspector-token-summary'), false)
     ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:1')
-    assert.ok(
-      html.includes('inspector-token-summary') && html.includes('53.0k'),
-      'R1 node must render its own 53.0k token summary before drawer opens'
-    )
+    assert.equal(html.includes('inspector-token-summary'), false, 'R1 Node Inspector also stays clean without 本棒 Token')
     ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:2')
-    assert.equal(
-      html.includes('inspector-token-summary'),
-      false,
-      'switching back to 0-token R2 node clears inspector-token-summary before drawer opens'
-    )
 
-    // 2) After opening drawer (detail.botSummaries loaded): 0-token R2 MUST STILL NOT leak R1 53.0k into inspector-token-summary
     await ctrl.toggleTokenDrawer('active:task:PROJ-34-R2-ZERO', 'task:PROJ-34-R2-ZERO')
     await flushMicrotasks()
-    assert.equal(
-      html.includes('inspector-token-summary'),
-      false,
-      '0-token R2 node must NEVER leak R1 53.0k token summary after opening Token diagnosis drawer'
-    )
-    assert.ok(
-      html.includes('bot-token-breakdown'),
-      'Token drawer itself still renders bot-token-breakdown'
-    )
-    // Switching to R1 while drawer is open still renders R1 53.0k in Node Inspector
+    assert.equal(html.includes('inspector-token-summary'), false)
+    assert.ok(html.includes('bot-token-breakdown'), 'Token drawer renders collapsible bot-token-breakdown')
+    assert.equal(html.includes('bot-breakdown-group'), false, 'bot-token-breakdown is collapsed by default')
+    ctrl.toggleBotBreakdown('active:task:PROJ-34-R2-ZERO')
+    assert.ok(html.includes('53.0k'), 'expanding bot-token-breakdown shows 53.0k in Token drawer')
     ctrl.selectNode('active:task:PROJ-34-R2-ZERO', 'dev:1')
-    assert.ok(
-      html.includes('inspector-token-summary') && html.includes('53.0k'),
-      'R1 node must render its 53.0k token summary while Token drawer is open'
-    )
+    assert.equal(html.includes('inspector-token-summary'), false)
 
-    // 3) Shared chatId across R1/R2 renders 跨轮共用会话累计 on both sdev:2 and sdev:1 before and after opening drawer
-    currentPipe = sharedChatPipe
-    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
-    assert.ok(
-      html.includes('跨轮共用会话累计'),
-      'shared-chatId R2 node renders shared session aggregate before drawer opens'
-    )
-    await ctrl.toggleTokenDrawer('active:task:PROJ-34-SHARED', 'task:PROJ-34-SHARED')
-    await flushMicrotasks()
-    assert.ok(
-      html.includes('跨轮共用会话累计'),
-      'shared-chatId R2 node preserves shared session aggregate after drawer opens'
-    )
-    ctrl.selectNode('active:task:PROJ-34-SHARED', 'sdev:1')
-    assert.ok(
-      html.includes('跨轮共用会话累计'),
-      'shared-chatId R1 node also renders shared session aggregate label after drawer opens'
-    )
-
-    // 4) Legacy snapshot without nodeSummaries/relayNodeSummaries checks byBot.nodeIds ownership and refuses bleed onto ldev:2
-    currentPipe = legacyPipe
-    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
-    await ctrl.toggleTokenDrawer('active:task:PROJ-34-LEGACY', 'task:PROJ-34-LEGACY')
-    await flushMicrotasks()
-    assert.equal(
-      html.includes('inspector-token-summary'),
-      false,
-      'legacy fallback to botSummaries must reject 0-token R2 node absent from byBot.nodeIds'
-    )
-    ctrl.selectNode('active:task:PROJ-34-LEGACY', 'ldev:1')
-    assert.ok(
-      html.includes('inspector-token-summary') && html.includes('53.0k'),
-      'legacy fallback to botSummaries still renders R1 node present in byBot.nodeIds'
-    )
-
-    // 5) Explicit empty authoritative list ([]) never penetrates into stale botSummaries
-    currentPipe = emptyAuthoritativePipe
-    bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
-    await ctrl.toggleTokenDrawer('active:task:PROJ-34-EMPTY-AUTH', 'task:PROJ-34-EMPTY-AUTH')
-    await flushMicrotasks()
-    assert.equal(
-      html.includes('inspector-token-summary'),
-      false,
-      'explicit empty relayNodeSummaries/nodeSummaries must return null without penetrating to botSummaries'
-    )
+    for (const [pipe, cardKey, pKey] of [
+      [sharedChatPipe, 'active:task:PROJ-34-SHARED', 'task:PROJ-34-SHARED'],
+      [legacyPipe, 'active:task:PROJ-34-LEGACY', 'task:PROJ-34-LEGACY'],
+      [emptyAuthoritativePipe, 'active:task:PROJ-34-EMPTY-AUTH', 'task:PROJ-34-EMPTY-AUTH']
+    ] as const) {
+      currentPipe = pipe
+      bridge.emit('inbox.updated', makeSnapshot({ activePipelines: [currentPipe] }))
+      assert.equal(html.includes('inspector-token-summary'), false)
+      await ctrl.toggleTokenDrawer(cardKey, pKey)
+      await flushMicrotasks()
+      assert.equal(html.includes('inspector-token-summary'), false)
+    }
 
     ctrl.dispose()
   })
@@ -5323,7 +5285,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       'expanded drawer-title must not duplicate input token total already displayed in KPI cards'
     )
 
-    // 2) Same-name lead-bot rows are merged into 1 bot-breakdown-group (2 groups total: lead-bot + qa-bot)
+    // 2) Bot breakdown defaults to collapsed (REQ-48 AC-04); once expanded, same-name lead-bot rows merge into 1 group alongside qa-bot
+    assert.equal(html.split('<div class="bot-breakdown-group">').length - 1, 0, 'bot breakdown must be collapsed by default')
+    ctrl.toggleBotBreakdown('needs:uid-bug-47')
     const groups = html.split('<div class="bot-breakdown-group">').slice(1)
     assert.equal(groups.length, 2, 'split lead-bot entries must merge into 1 row alongside qa-bot')
 
@@ -5356,8 +5320,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       'single-model qa-bot input token value (30.0k) must appear only once in its row'
     )
 
-    // 3) Top 4 KPI cards + fingerprintCache pill render as clickable explainer triggers with ? icon
-    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput', 'fingerprintCache']) {
+    // 3) Top 4 KPI cards render as clickable explainer triggers with ? icon; noisy 指纹缓存命中 badge is removed from header (REQ-48 AC-05)
+    assert.equal(html.includes('指纹缓存命中'), false, 'internal fingerprintCache debug badge must not render in drawer header')
+    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput']) {
       assert.match(
         html,
         new RegExp(`data-action="toggle-metric-explainer"[\\s\\S]*?data-metric-key="${key}"`),
@@ -5367,7 +5332,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('kpi-help-icon'), 'top KPI cards must show visual ? help icon')
 
     // Click each top explainer to open, verify content & zero currency symbols, and click same key to toggle close
-    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput', 'fingerprintCache']) {
+    for (const key of ['kpiTotal', 'kpiInput', 'kpiCacheRead', 'kpiOutput']) {
       ctrl.toggleMetricExplainer('needs:uid-bug-47', key)
       assert.equal(ctrl.getState().hasOpenMetricExplainer, true)
       assert.ok(html.includes('explainer-popover'), `clicking ${key} must open explainer-popover`)
@@ -5375,7 +5340,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     }
 
     // Clicking the currently active metric toggles it closed
-    ctrl.toggleMetricExplainer('needs:uid-bug-47', 'fingerprintCache')
+    ctrl.toggleMetricExplainer('needs:uid-bug-47', 'kpiOutput')
     assert.equal(ctrl.getState().hasOpenMetricExplainer, false)
     assert.equal(html.includes('class="explainer-popover"'), false)
 
@@ -5914,26 +5879,31 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     const cardASlice = extractCardHtml(html, 'needs:uid-qa-a')
     const cardBSlice = extractCardHtml(html, 'needs:uid-qa-b')
 
+    // Both cards default to collapsed bot-token-breakdown & clean Node Inspector without inspector-token-summary (REQ-48 AC-01 & AC-04)
+    assert.equal(cardASlice.includes('inspector-token-summary'), false)
+    assert.equal(cardASlice.split('<div class="bot-breakdown-group">').length - 1, 0)
+    assert.equal(cardBSlice.split('<div class="bot-breakdown-group">').length - 1, 0)
+
+    ctrl.toggleBotBreakdown('needs:uid-qa-a')
+    ctrl.toggleBotBreakdown('needs:uid-qa-b')
+    const expandedCardASlice = extractCardHtml(html, 'needs:uid-qa-a')
+    const expandedCardBSlice = extractCardHtml(html, 'needs:uid-qa-b')
+
     // B1 check on Card A: bot-a, bot-b, and ambiguous name:review-bot render as 3 separate groups!
     assert.equal(
-      cardASlice.split('<div class="bot-breakdown-group">').length - 1,
+      expandedCardASlice.split('<div class="bot-breakdown-group">').length - 1,
       3,
       'bot-a, bot-b, and ambiguous null-botId review-bot must stay 3 separate rows in Card A'
     )
-    // Node Inspector on selected b:1 ('bot-b') must render bot-b (31.0k total) and NOT match bot-a (52.0k) via displayName!
-    assert.match(
-      cardASlice,
-      /inspector-token-summary[\s\S]*?合计 <strong>31\.0k<\/strong>/,
-      'selected node b:1 (bot-b) must resolve bot-b 31.0k instead of matching bot-a 52.0k by displayName'
-    )
+    assert.ok(expandedCardASlice.includes('31.0k') && expandedCardASlice.includes('52.0k'))
 
     // B1 check on Card B (nodeModels fallback): reverse-order lead-bot merges into 1 row (60.0k input), while bot:bot-x & bot:bot-y stay 2 rows -> 3 groups total!
     assert.equal(
-      cardBSlice.split('<div class="bot-breakdown-group">').length - 1,
+      expandedCardBSlice.split('<div class="bot-breakdown-group">').length - 1,
       3,
       'nodeModels fallback must merge reverse-order null+bot-lead into 1 row while isolating bot:bot-x and bot:bot-y'
     )
-    assert.ok(cardBSlice.includes('60.0k'), 'reverse-order lead-bot sums 20k + 40k = 60.0k input')
+    assert.ok(expandedCardBSlice.includes('60.0k'), 'reverse-order lead-bot sums 20k + 40k = 60.0k input')
 
     // B2 check 1: Cross-card mutual exclusion on toggleMetricExplainer
     ctrl.toggleMetricExplainer('needs:uid-qa-a', 'kpiTotal')
@@ -6016,6 +5986,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         if (match) {
           return currentTriggerInstances.get(`${match[1]}::${match[2]}`) ?? null
         }
+        const foldMatch = sel.match(
+          /data-action="(toggle-healthy-metrics|toggle-bot-breakdown|toggle-prompt-preview)"\].*data-card-key="([^"]+)"/
+        )
+        if (foldMatch) {
+          return currentTriggerInstances.get(`${foldMatch[2]}::${foldMatch[1]}`) ?? null
+        }
         return null
       },
       querySelectorAll() {
@@ -6041,18 +6017,33 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         let m: RegExpExecArray | null
         while ((m = tagRegex.exec(nextHtml)) !== null) {
           const attrs = m[1]
-          if (!attrs.includes('data-action="toggle-metric-explainer"')) continue
-          const cMatch = attrs.match(/data-card-key="([^"]+)"/)
-          const mMatch = attrs.match(/data-metric-key="([^"]+)"/)
-          if (cMatch && mMatch) {
-            currentTriggerInstances.set(
-              `${cMatch[1]}::${mMatch[1]}`,
-              new FocusableMockElement('BUTTON', {
-                action: 'toggle-metric-explainer',
-                cardKey: cMatch[1],
-                metricKey: mMatch[1]
-              })
+          if (attrs.includes('data-action="toggle-metric-explainer"')) {
+            const cMatch = attrs.match(/data-card-key="([^"]+)"/)
+            const mMatch = attrs.match(/data-metric-key="([^"]+)"/)
+            if (cMatch && mMatch) {
+              currentTriggerInstances.set(
+                `${cMatch[1]}::${mMatch[1]}`,
+                new FocusableMockElement('BUTTON', {
+                  action: 'toggle-metric-explainer',
+                  cardKey: cMatch[1],
+                  metricKey: mMatch[1]
+                })
+              )
+            }
+          } else {
+            const foldAct = attrs.match(
+              /data-action="(toggle-healthy-metrics|toggle-bot-breakdown|toggle-prompt-preview)"/
             )
+            const cMatch = attrs.match(/data-card-key="([^"]+)"/)
+            if (foldAct && cMatch) {
+              currentTriggerInstances.set(
+                `${cMatch[1]}::${foldAct[1]}`,
+                new FocusableMockElement('BUTTON', {
+                  action: foldAct[1],
+                  cardKey: cMatch[1]
+                })
+              )
+            }
           }
         }
       }
@@ -6135,11 +6126,22 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         'focus remains on kpiTotal trigger button after collapsing'
       )
 
-      // 3) Open fingerprintCache explainer, move focus away (e.g. inside popover), press Escape -> closes & returns focus to fingerprintCache trigger!
-      const fpBtn = currentTriggerInstances.get('needs:uid-qa-a::fingerprintCache')!
-      fpBtn.focus()
-      fireClick(fpBtn)
-      assert.ok(rawHtml.includes('诊断引擎指纹缓存命中说明'))
+      // 3) Expand healthy metrics via keyboard (focus preserved on toggle-healthy-metrics!), then open diagnostic ? button (llmCalls), move focus away, press Escape -> returns focus to circular ? button!
+      const healthyFoldBtn = currentTriggerInstances.get('needs:uid-qa-a::toggle-healthy-metrics')!
+      assert.ok(healthyFoldBtn, 'healthy summary toggle button must exist')
+      healthyFoldBtn.focus()
+      fireClick(healthyFoldBtn)
+      assert.equal(
+        mockDoc.activeElement,
+        currentTriggerInstances.get('needs:uid-qa-a::toggle-healthy-metrics'),
+        'renderToDom MUST preserve keyboard focus on toggle-healthy-metrics button across expand'
+      )
+
+      const callsHelpBtn = currentTriggerInstances.get('needs:uid-qa-a::llmCalls')!
+      assert.ok(callsHelpBtn, 'circular ? info-trigger button for llmCalls must exist after expanding healthy metrics')
+      callsHelpBtn.focus()
+      fireClick(callsHelpBtn)
+      assert.ok(rawHtml.includes('指标 ②：LLM 呼叫次数'))
       mockDoc.activeElement = new FocusableMockElement('DIV') // focus moved off trigger
       for (const cb of docListeners.get('keydown') ?? []) {
         cb({ key: 'Escape', preventDefault() {} })
@@ -6147,8 +6149,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       assert.equal(rawHtml.includes('class="explainer-popover"'), false)
       assert.equal(
         mockDoc.activeElement,
-        currentTriggerInstances.get('needs:uid-qa-a::fingerprintCache'),
-        'Escape must return keyboard focus to the fingerprintCache trigger button'
+        currentTriggerInstances.get('needs:uid-qa-a::llmCalls'),
+        'Escape must return keyboard focus to the diagnostic metric ? trigger button'
       )
 
       // 4) Open kpiCacheRead explainer, activate close-metric-explainer ("收起 ✕") -> closes & returns focus to kpiCacheRead trigger!
@@ -6173,5 +6175,417 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     } finally {
       Object.assign(g, saved)
     }
+  })
+
+  test('REQ-48 (AC-01 ~ AC-05): retires Node Inspector per-node Token block, prioritizes abnormal metrics while folding healthy metrics into a single green summary bar, compacts breakpoint rows without 断层诱因 prefix, collapses per-bot breakdown by default, strips internal debug copy, softens ? triggers, and preserves drafts', async () => {
+    const NOW = 1_700_800_000_000
+    const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+    assert.equal(/cursor:\s*help\b/.test(cssText), false, 'AC-01: zero static cursor: help in styles.css')
+    assert.equal(cssText.includes('.inspector-token-'), false, 'AC-01: retired .inspector-token-* CSS removed')
+
+    const mixedItem = makeItem({
+      uid: 'uid-req-48',
+      number: 48,
+      taskKey: 'PROJ-48',
+      pipelineKey: 'task:PROJ-48',
+      title: '[PROJ-48] 精简流程卡片并重构 Token 全景面板',
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      questions: [
+        {
+          prompt: '是否按异常优先折叠方案推进？',
+          multi: true,
+          options: [{ label: '确认推进' }, { label: '同步回归单测' }]
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-dev-48',
+          chatAvailable: true,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: null,
+          assignmentSummary: '重构面板信息架构',
+          links: [{ kind: 'pr', label: 'PR #27', url: 'https://github.com/example/repo/pull/27' }]
+        },
+        {
+          nodeId: 'qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-qa-48',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: null,
+          links: []
+        }
+      ],
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-48',
+        tone: 'warning',
+        llmCalls: 38,
+        totalInputTokens: 640_000,
+        totalOutputTokens: 20_000,
+        totalCacheReadTokens: 480_000,
+        peakContextTokens: 86_600,
+        over200kCalls: 0,
+        cacheHitRate: 62.5,
+        overallCacheHitRate: 75,
+        warmLlmCalls: 36,
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 1,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: ['high_calls', 'low_cache'],
+        peakNodeCalls: 31,
+        peakNodeLabel: 'dev-bot',
+        callAlertTone: 'warning'
+      }
+    })
+
+    const allGreenPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-48-GREEN',
+      taskKey: 'PROJ-48-GREEN',
+      title: '[PROJ-48-GREEN] 全绿灯健康执行链',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-green',
+      itemNumber: 49,
+      relayChain: [
+        {
+          nodeId: 'gdev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-green',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 5_000,
+      tokenBadge: {
+        pipelineKey: 'task:PROJ-48-GREEN',
+        tone: 'healthy',
+        llmCalls: 12,
+        totalInputTokens: 180_000,
+        totalOutputTokens: 6_000,
+        totalCacheReadTokens: 158_400,
+        peakContextTokens: 54_200,
+        over200kCalls: 0,
+        cacheHitRate: 91.5,
+        overallCacheHitRate: 88,
+        warmLlmCalls: 11,
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 0,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        peakNodeCalls: 12,
+        peakNodeLabel: 'dev-bot',
+        callAlertTone: 'healthy'
+      }
+    }
+
+    const details: Record<string, PipelineTokenDiagnosisDetail> = {
+      'task:PROJ-48': {
+        pipelineKey: 'task:PROJ-48',
+        taskKey: 'PROJ-48',
+        title: mixedItem.title,
+        badge: mixedItem.tokenBadge!,
+        sources: ['Antigravity', 'Claude Code'],
+        cacheHitCount: 3,
+        totalSessionsCount: 2,
+        degradedNodes: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'dev-bot', llmCalls: 31, peakSessionCalls: 31, baselineLimit: 25, tone: 'warning' },
+          { nodeLabel: 'qa-bot', llmCalls: 7, peakSessionCalls: 7, baselineLimit: 40, isExperiential: true, tone: 'healthy' }
+        ],
+        cacheBreakpoints: [
+          {
+            nodeLabel: 'dev-bot',
+            stepLabel: 'Step #33',
+            prevHitRatePct: 96.8,
+            currHitRatePct: 0,
+            coldInputTokens: 69_500,
+            pauseSeconds: 65,
+            category: 'hot_prefix_break',
+            deltaMs: 65_000,
+            reason: '热执行期内（间隔 65s ≤ 5m TTL）缓存骤降，疑似动态系统提示词或工具列表变更击穿前缀'
+          }
+        ],
+        spikes: [],
+        nodeModels: [
+          {
+            nodeLabel: 'dev-bot',
+            provider: 'antigravity',
+            model: 'gemini-4-carbon',
+            tier: 'heavy',
+            llmCalls: 31,
+            totalInputTokens: 520_000,
+            totalOutputTokens: 16_000,
+            cacheReadTokens: 390_000,
+            cacheHitRate: 75,
+            thinkingTokens: 8_600,
+            thinkingRatioPct: 54,
+            quality: 'exact',
+            sourceHint: null,
+            tierHint: null
+          },
+          {
+            nodeLabel: 'qa-bot',
+            provider: 'claude',
+            model: 'claude-sonnet-4-6',
+            tier: 'standard',
+            llmCalls: 7,
+            totalInputTokens: 120_000,
+            totalOutputTokens: 4_000,
+            cacheReadTokens: 90_000,
+            cacheHitRate: 75,
+            thinkingTokens: 0,
+            thinkingRatioPct: 0,
+            quality: 'exact',
+            sourceHint: null,
+            tierHint: null
+          }
+        ],
+        botSummaries: [
+          {
+            botKey: 'bot:bot-dev-a',
+            botId: 'bot-dev-a',
+            displayName: 'dev-bot',
+            nodeIds: ['dev:1'],
+            rounds: [1],
+            llmCalls: 31,
+            totalInputTokens: 520_000,
+            totalOutputTokens: 16_000,
+            cacheReadTokens: 390_000,
+            cacheHitRate: 75,
+            totalTokens: 536_000,
+            quality: 'exact',
+            models: [
+              {
+                provider: 'antigravity',
+                model: 'gemini-4-carbon',
+                tier: 'heavy',
+                llmCalls: 31,
+                totalInputTokens: 520_000,
+                totalOutputTokens: 16_000,
+                cacheReadTokens: 390_000,
+                cacheHitRate: 75,
+                totalTokens: 536_000,
+                thinkingTokens: 8_600,
+                thinkingRatioPct: 54,
+                quality: 'exact',
+                scopeLabels: ['R1']
+              }
+            ]
+          },
+          {
+            botKey: 'bot:bot-dev-b',
+            botId: 'bot-dev-b',
+            displayName: 'dev-bot',
+            nodeIds: ['qa:1'],
+            rounds: [1],
+            llmCalls: 7,
+            totalInputTokens: 120_000,
+            totalOutputTokens: 4_000,
+            cacheReadTokens: 90_000,
+            cacheHitRate: 75,
+            totalTokens: 124_000,
+            quality: 'exact',
+            models: [
+              {
+                provider: 'claude',
+                model: 'claude-sonnet-4-6',
+                tier: 'standard',
+                llmCalls: 7,
+                totalInputTokens: 120_000,
+                totalOutputTokens: 4_000,
+                cacheReadTokens: 90_000,
+                cacheHitRate: 75,
+                totalTokens: 124_000,
+                thinkingTokens: 0,
+                thinkingRatioPct: 0,
+                quality: 'exact',
+                scopeLabels: ['R1']
+              }
+            ]
+          }
+        ],
+        optimizationPrompt: '# PROJ-48 Prompt'
+      },
+      'task:PROJ-48-GREEN': {
+        pipelineKey: 'task:PROJ-48-GREEN',
+        taskKey: 'PROJ-48-GREEN',
+        title: allGreenPipe.title,
+        badge: allGreenPipe.tokenBadge!,
+        sources: ['Claude Code'],
+        cacheHitCount: 1,
+        totalSessionsCount: 1,
+        degradedNodes: [],
+        nodeCallsBreakdown: [
+          { nodeLabel: 'dev-bot', llmCalls: 12, peakSessionCalls: 12, baselineLimit: 25, tone: 'healthy' }
+        ],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [
+          {
+            nodeLabel: 'dev-bot',
+            provider: 'claude',
+            model: 'claude-sonnet-4-6',
+            tier: 'standard',
+            llmCalls: 12,
+            totalInputTokens: 180_000,
+            totalOutputTokens: 6_000,
+            cacheReadTokens: 158_400,
+            cacheHitRate: 88,
+            thinkingTokens: 1_800,
+            thinkingRatioPct: 30,
+            quality: 'exact',
+            sourceHint: null,
+            tierHint: null
+          }
+        ],
+        optimizationPrompt: '# PROJ-48-GREEN Prompt'
+      }
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [mixedItem],
+            activePipelines: [allGreenPipe]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': (raw) => details[(raw as { pipelineKey: string }).pipelineKey],
+        'inbox.getAgentsMdContext': () => ({ repos: [], defaultRepoId: null, diagnosticRules: [] })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    const sliceCard = (cardKey: string) => {
+      const marker = `data-card-key="${cardKey}"`
+      const start = html.indexOf(marker)
+      assert.ok(start >= 0, `card ${cardKey} must exist`)
+      const end = html.indexOf('</article>', start)
+      return html.slice(start, end + '</article>'.length)
+    }
+
+    // Enter draft & multi-select choices on mixedItem before any drawer/fold interaction
+    ctrl.setDraft('uid-req-48', '保留自定义审批草稿零丢失')
+    ctrl.toggleMultiOptionByIndex('uid-req-48', 0, 0, true)
+    ctrl.toggleMultiOptionByIndex('uid-req-48', 0, 1, true)
+
+    // AC-01: Node Inspector renders core business info (承接事项, PR #27) and ZERO 本棒 Token / inspector-token-*
+    assert.ok(html.includes('重构面板信息架构'))
+    assert.ok(html.includes('PR #27'))
+    assert.equal(html.includes('inspector-token-'), false)
+    assert.equal(html.includes('本棒 Token'), false)
+    assert.equal(html.includes('cursor: help'), false)
+
+    // Open mixed drawer (2 abnormal: llmCalls + cacheHit; 3 healthy: over200k + spikes + modelThinking)
+    await ctrl.toggleTokenDrawer('needs:uid-req-48', 'task:PROJ-48')
+    await flushMicrotasks()
+    let mixedHtml = sliceCard('needs:uid-req-48')
+
+    // AC-01 still holds after drawer detail loads & across node switches
+    ctrl.selectNode('needs:uid-req-48', 'qa:1')
+    assert.equal(html.includes('inspector-token-'), false)
+    ctrl.selectNode('needs:uid-req-48', 'dev:1')
+    mixedHtml = sliceCard('needs:uid-req-48')
+
+    // AC-02 (mixed): Only 2 abnormal .metric-box cards render by default; 3 healthy items fold into 1 green summary bar
+    assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 2, 'only 2 abnormal metrics render expanded by default')
+    assert.ok(mixedHtml.includes('LLM 呼叫次数'))
+    assert.ok(mixedHtml.includes('Prompt Cache 命中率（热轮次）'))
+    assert.ok(
+      mixedHtml.includes('3 项指标正常（峰值 86.6k · 0 突刺 · Thinking 43%）'),
+      '3 healthy metrics fold into compact green summary bar with peak, spikes, and weighted Thinking %'
+    )
+    assert.match(mixedHtml, /data-action="toggle-healthy-metrics"[\s\S]*?aria-expanded="false"/)
+
+    // AC-03: Compact single-line breakpoint row without "断层诱因：" prefix, preserving Step, type, interval, hit-rate drop, and cold input
+    assert.equal(mixedHtml.includes('断层诱因'), false, 'redundant 断层诱因： prefix must be removed')
+    assert.ok(mixedHtml.includes('is-compact-line'))
+    assert.ok(mixedHtml.includes('Step #33'))
+    assert.ok(mixedHtml.includes('🔴热执行前缀击穿'))
+    assert.ok(mixedHtml.includes('间隔 65s'))
+    assert.ok(mixedHtml.includes('96.8%→0% (+69.5k 冷输入)'))
+
+    // AC-04: Bot breakdown defaults to collapsed with node & call summary; expanding reveals PR #26 distinct-botId isolation & single-model inline deduplication
+    assert.ok(mixedHtml.includes('按 Bot 节点消耗明细（2 节点 · 38 次调用）'))
+    assert.match(mixedHtml, /data-action="toggle-bot-breakdown"[\s\S]*?aria-expanded="false"/)
+    assert.equal(mixedHtml.includes('bot-breakdown-group'), false, 'bot breakdown rows hidden while collapsed')
+
+    ctrl.toggleBotBreakdown('needs:uid-req-48')
+    mixedHtml = sliceCard('needs:uid-req-48')
+    assert.match(mixedHtml, /data-action="toggle-bot-breakdown"[\s\S]*?aria-expanded="true"/)
+    const botGroups = mixedHtml.split('<div class="bot-breakdown-group">').slice(1)
+    assert.equal(botGroups.length, 2, 'same-name dev-bot with distinct botId (bot-dev-a vs bot-dev-b) must stay 2 separate rows')
+    assert.ok(botGroups[0].includes('bot-inline-model') && !botGroups[0].includes('bot-model-subrow'))
+    assert.equal((botGroups[0].match(/520\.0k/g) ?? []).length, 1, 'single-model input 520.0k appears only once')
+
+    // Expand & collapse healthy metrics; verify explainer inside healthy metric cleans up when healthy section collapses
+    ctrl.toggleHealthyMetrics('needs:uid-req-48')
+    mixedHtml = sliceCard('needs:uid-req-48')
+    assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 5, 'expanding healthy bar reveals all 5 metric boxes')
+    ctrl.toggleMetricExplainer('needs:uid-req-48', 'modelThinking')
+    assert.equal(ctrl.getState().hasOpenMetricExplainer, true)
+    ctrl.toggleHealthyMetrics('needs:uid-req-48')
+    mixedHtml = sliceCard('needs:uid-req-48')
+    assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 2)
+    assert.equal(ctrl.getState().hasOpenMetricExplainer, false, 'collapsing healthy fold must clear open explainer inside it')
+
+    // AC-02 (all-green chain): 0 abnormal metric boxes by default, single green summary bar for all 5 metrics, expandable on click
+    await ctrl.toggleTokenDrawer('active:task:PROJ-48-GREEN', 'task:PROJ-48-GREEN')
+    await flushMicrotasks()
+    let greenHtml = sliceCard('active:task:PROJ-48-GREEN')
+    assert.equal((greenHtml.match(/<div class="metric-box\b/g) ?? []).length, 0, 'all-green chain renders 0 expanded metric boxes by default')
+    assert.ok(greenHtml.includes('5 项指标正常（峰值 54.2k · 峰值 12 呼 · 缓存 91.5% · 0 突刺 · Thinking 30%）'))
+    ctrl.toggleHealthyMetrics('active:task:PROJ-48-GREEN')
+    greenHtml = sliceCard('active:task:PROJ-48-GREEN')
+    assert.equal((greenHtml.match(/<div class="metric-box\b/g) ?? []).length, 5, 'all-green summary bar expands to 5 metric boxes on click')
+
+    // AC-05: Zero internal debug copy, softened circular ? button (no "? 说明"), zero currency symbols, and 100% draft/selection preservation
+    assert.equal(html.includes('三级模型回退解析'), false)
+    assert.equal(html.includes('resumeCursor'), false)
+    assert.equal(html.includes('journal_items'), false)
+    assert.equal(html.includes('指纹缓存命中'), false)
+    assert.equal(html.includes('>? 说明<'), false, 'noisy "? 说明" pill text must be replaced by circular "?" icon button')
+    assert.match(html, /class="info-trigger[^"]*"[^>]*>\?<\/button>/)
+    assert.equal(/[$¥]|\b(?:USD|RMB)\b/.test(html), false, 'zero currency or fee conversion symbols')
+
+    assert.equal(ctrl.getState().draftsByUid['uid-req-48'], '保留自定义审批草稿零丢失')
+    assert.deepEqual(ctrl.getState().selectionsByUid['uid-req-48'], {
+      0: ['确认推进', '同步回归单测']
+    })
+
+    ctrl.dispose()
   })
 })

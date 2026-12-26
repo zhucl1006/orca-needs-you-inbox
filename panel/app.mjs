@@ -39,6 +39,8 @@ export function bootstrapPanel() {
     let activeDraftState = null
     /** @type {{ cardKey: string; metricKey: string } | null} */
     let explainerFocusTarget = pendingExplainerFocus
+    /** @type {{ action: string; cardKey: string } | null} */
+    let foldFocusTarget = null
     pendingExplainerFocus = null
 
     if (activeEl instanceof HTMLTextAreaElement && activeEl.dataset.draftUid) {
@@ -58,6 +60,18 @@ export function bootstrapPanel() {
       explainerFocusTarget = {
         cardKey: activeEl.dataset.cardKey,
         metricKey: activeEl.dataset.metricKey
+      }
+    } else if (
+      !explainerFocusTarget &&
+      activeEl instanceof HTMLElement &&
+      (activeEl.dataset?.action === 'toggle-healthy-metrics' ||
+        activeEl.dataset?.action === 'toggle-bot-breakdown' ||
+        activeEl.dataset?.action === 'toggle-prompt-preview') &&
+      activeEl.dataset.cardKey
+    ) {
+      foldFocusTarget = {
+        action: activeEl.dataset.action,
+        cardKey: activeEl.dataset.cardKey
       }
     }
 
@@ -82,6 +96,12 @@ export function bootstrapPanel() {
       const restoredBtn = root.querySelector(btnSelector)
       if (restoredBtn instanceof HTMLElement && !(/** @type {any} */ (restoredBtn).disabled)) {
         restoredBtn.focus({ preventScroll: true })
+      }
+    } else if (foldFocusTarget) {
+      const foldSelector = `button[data-action="${escapeCssAttr(foldFocusTarget.action)}"][data-card-key="${escapeCssAttr(foldFocusTarget.cardKey)}"]`
+      const restoredFoldBtn = root.querySelector(foldSelector)
+      if (restoredFoldBtn instanceof HTMLElement && !(/** @type {any} */ (restoredFoldBtn).disabled)) {
+        restoredFoldBtn.focus({ preventScroll: true })
       }
     }
 
@@ -416,6 +436,24 @@ export function bootstrapPanel() {
       ev.preventDefault()
       pendingExplainerFocus = captureOpenExplainerFocusTarget()
       ctrl.closeMetricExplainer()
+      return
+    }
+
+    if (action === 'toggle-healthy-metrics') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      if (cardKey) {
+        ctrl.toggleHealthyMetrics(cardKey)
+      }
+      return
+    }
+
+    if (action === 'toggle-bot-breakdown') {
+      ev.preventDefault()
+      const cardKey = actionEl.dataset.cardKey ?? ''
+      if (cardKey) {
+        ctrl.toggleBotBreakdown(cardKey)
+      }
       return
     }
 
