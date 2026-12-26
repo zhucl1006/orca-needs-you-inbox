@@ -3,7 +3,12 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { normalizeChatId, toEpochMs } from './domain.ts'
+import {
+  buildItemSliceKey,
+  extractItemOwnTaskKey,
+  normalizeChatId,
+  toEpochMs
+} from './domain.ts'
 import {
   deriveDiagnosticGuardrailRules,
   formatGuardrailRulesMarkdown
@@ -1380,20 +1385,151 @@ type ReusedSessionBadgeMeta = {
   reusedPrimaryTaskKeys: string[]
 }
 
+function cleanDispatchId(rawRef: string | null | undefined): string {
+  if (typeof rawRef !== 'string' || !rawRef.trim()) {
+    return ''
+  }
+  return rawRef.trim().replace(/^dispatch:/i, '').trim()
+}
+
+type SharedPrimaryClaimContext = {
+  claimedScopedItems: Set<string>
+  reusedScopedItemWinnerByKey: Map<string, string>
+  claimedDispatchIdsByChatId: Map<string, Set<string>>
+  claimedPodIdsByChatId: Map<string, Set<string>>
+  postCloseCandidateTaskKeyByChatId: Map<string, { pipelineKey: string; taskKey: string }>
+}
+
+function buildSharedPrimaryClaimContext(
+  targets: readonly TokenPipelineTarget[]
+): SharedPrimaryClaimContext {
+  const claimedScopedItems = new Set<string>()
+  const reusedScopedCandidates = new Map<string, string[]>()
+  const claimedDispatchIdsByChatId = new Map<string, Set<string>>()
+  const claimedPodIdsByChatId = new Map<string, Set<string>>()
+  const postCloseCandidateTaskKeyByChatId = new Map<
+    string,
+    { pipelineKey: string; taskKey: string }
+  >()
+
+  const recordPrimaryPod = (chatKey: string, pod: WorkerPod): void => {
+    let podSet = claimedPodIdsByChatId.get(chatKey)
+    if (!podSet) {
+      podSet = new Set<string>()
+      claimedPodIdsByChatId.set(chatKey, podSet)
+    }
+    if (pod.podId) {
+      podSet.add(pod.podId)
+    }
+    const cleanRef = cleanDispatchId(pod.dispatchRef)
+    if (cleanRef) {
+      let dispSet = claimedDispatchIdsByChatId.get(chatKey)
+      if (!dispSet) {
+        dispSet = new Set<string>()
+        claimedDispatchIdsByChatId.set(chatKey, dispSet)
+      }
+      dispSet.add(cleanRef)
+    }
+  }
+
+  for (const t of targets) {
+    const chain = t.relayChain ?? []
+    const hasAnyReusedBotNode = chain.some((n) => n.roleKind === 'bot' && Boolean(n.reusedSession))
+    const primaryChatKeysInTarget = new Set<string>()
+
+    for (const n of chain) {
+      if (n.roleKind !== 'bot') {
+        continue
+      }
+      const chatKey = stripSessionPrefix(n.chatId)
+      if (n.postCloseOpenWindowCandidate && chatKey && typeof t.taskKey === 'string' && t.taskKey.trim()) {
+        const prev = postCloseCandidateTaskKeyByChatId.get(chatKey)
+        if (!prev || t.pipelineKey.localeCompare(prev.pipelineKey) < 0) {
+          postCloseCandidateTaskKeyByChatId.set(chatKey, {
+            pipelineKey: t.pipelineKey,
+            taskKey: t.taskKey.trim()
+          })
+        }
+      }
+
+      if (!n.reusedSession) {
+        if (
+          n.botId &&
+          typeof n.itemNumber === 'number' &&
+          Number.isFinite(n.itemNumber)
+        ) {
+          claimedScopedItems.add(`${n.botId}::${n.itemNumber}`)
+        }
+        if (chatKey) {
+          primaryChatKeysInTarget.add(chatKey)
+          for (const pod of n.workerPods ?? []) {
+            recordPrimaryPod(chatKey, pod)
+          }
+        }
+      } else if (
+        !n.reusedItemLinksClaimed &&
+        n.botId &&
+        typeof n.itemNumber === 'number' &&
+        Number.isFinite(n.itemNumber)
+      ) {
+        const sk = `${n.botId}::${n.itemNumber}`
+        const list = reusedScopedCandidates.get(sk) ?? []
+        list.push(t.pipelineKey)
+        reusedScopedCandidates.set(sk, list)
+      }
+    }
+
+    if (!hasAnyReusedBotNode && primaryChatKeysInTarget.size > 0) {
+      for (const chatKey of primaryChatKeysInTarget) {
+        for (const pod of t.workerPods ?? []) {
+          recordPrimaryPod(chatKey, pod)
+        }
+      }
+    }
+  }
+
+  const reusedScopedItemWinnerByKey = new Map<string, string>()
+  for (const [sk, pKeys] of reusedScopedCandidates.entries()) {
+    if (claimedScopedItems.has(sk) || pKeys.length === 0) {
+      continue
+    }
+    const sorted = [...pKeys].sort((a, b) => a.localeCompare(b))
+    reusedScopedItemWinnerByKey.set(sk, sorted[0])
+  }
+
+  return {
+    claimedScopedItems,
+    reusedScopedItemWinnerByKey,
+    claimedDispatchIdsByChatId,
+    claimedPodIdsByChatId,
+    postCloseCandidateTaskKeyByChatId
+  }
+}
+
 function extractTargetReusedSessionMeta(
-  chain: readonly RelayNode[] | undefined
+  chain: readonly RelayNode[] | undefined,
+  promotedOpenWindowNodes?: ReadonlySet<string>,
+  promotedPrimaryTaskKeyByChatId?: ReadonlyMap<string, string>
 ): ReusedSessionBadgeMeta {
   const seenReusedSessions = new Set<string>()
   const primaryKeys: string[] = []
   const seenPrimaryKeys = new Set<string>()
   for (const node of chain ?? []) {
-    if (node.roleKind !== 'bot' || !node.reusedSession) {
+    if (
+      node.roleKind !== 'bot' ||
+      !node.reusedSession ||
+      promotedOpenWindowNodes?.has(node.nodeId)
+    ) {
       continue
     }
-    const sessionKey = stripSessionPrefix(node.chatId) ?? `node:${node.nodeId}`
+    const rawChatKey = stripSessionPrefix(node.chatId)
+    const sessionKey = rawChatKey ?? `node:${node.nodeId}`
     seenReusedSessions.add(sessionKey)
-    if (typeof node.primaryTaskKey === 'string' && node.primaryTaskKey.trim()) {
-      const cleanKey = node.primaryTaskKey.trim()
+    const effectivePrimaryKey =
+      (rawChatKey ? promotedPrimaryTaskKeyByChatId?.get(rawChatKey) : undefined) ??
+      node.primaryTaskKey
+    if (typeof effectivePrimaryKey === 'string' && effectivePrimaryKey.trim()) {
+      const cleanKey = effectivePrimaryKey.trim()
       if (!seenPrimaryKeys.has(cleanKey)) {
         seenPrimaryKeys.add(cleanKey)
         primaryKeys.push(cleanKey)
@@ -1913,11 +2049,13 @@ export function createTokenDiagnosticsEngine(deps: {
   }
 
   const resolveSessionsForTarget = async (
-    target: TokenPipelineTarget
+    target: TokenPipelineTarget,
+    claimCtx?: SharedPrimaryClaimContext
   ): Promise<{
     candidates: SessionCandidate[]
     worktreeSelectors: string[]
     localPaths: string[]
+    reusedMeta: ReusedSessionBadgeMeta
   }> => {
     const nowMs = now()
     const botDbExists = Boolean(await fileStatOrNull(botItemsDbPath))
@@ -2108,6 +2246,12 @@ export function createTokenDiagnosticsEngine(deps: {
       closedAt: number | null
     }
     const chatSiblingsByChatId = new Map<string, DbChatSiblingItem[]>()
+    const promotedOpenWindowNodes = new Set<string>()
+    const promotedPrimaryTaskKeyByChatId = new Map<string, string>()
+    const priorPrimaryItemUids = new Set<string>()
+    const priorPrimarySeedDispatchIds = new Set<string>()
+    const reusedNodeAllowedDispatchIds = new Map<string, Set<string>>()
+    const linkedItemUidsByDispatchId = new Map<string, Set<string>>()
     const botRowsFromDb = new Map<
       string,
       {
@@ -2122,12 +2266,27 @@ export function createTokenDiagnosticsEngine(deps: {
       }
     >()
 
+    for (const node of chain) {
+      if (node.roleKind !== 'bot' || !node.reusedSession) {
+        continue
+      }
+      const ck = stripSessionPrefix(node.chatId)
+      if (ck && claimCtx?.claimedDispatchIdsByChatId.has(ck)) {
+        for (const d of claimCtx.claimedDispatchIdsByChatId.get(ck)!) {
+          priorPrimarySeedDispatchIds.add(d)
+        }
+      }
+    }
+
     if (botDbExists) {
       withReadOnlySqlite(botItemsDbPath, (db) => {
         const itemCols = getTableColumns(db, 'items')
         if (!itemCols.has('uid')) {
           return
         }
+        const linkCols = getTableColumns(db, 'item_links')
+        const hasItemLinks = linkCols.has('item_uid') && linkCols.has('ref')
+        const hasLinkKind = linkCols.has('kind')
         const statusSel = itemCols.has('status') ? ', status' : ''
         const numberSel = itemCols.has('number') ? ', number' : ''
         const byBotNumStmt = db.prepare(
@@ -2136,13 +2295,101 @@ export function createTokenDiagnosticsEngine(deps: {
         const byChatStmt = db.prepare(
           `SELECT uid${numberSel}, title${statusSel}, created_at, updated_at, closed_at FROM items WHERE chat_id = ?`
         )
-        const linksStmt = db.prepare(
-          "SELECT ref FROM item_links WHERE item_uid = ? AND kind = 'dispatch'"
-        )
+        const linksStmt = hasItemLinks
+          ? db.prepare(
+              hasLinkKind
+                ? "SELECT ref FROM item_links WHERE item_uid = ? AND kind = 'dispatch'"
+                : 'SELECT ref FROM item_links WHERE item_uid = ?'
+            )
+          : null
+
+        if (hasItemLinks) {
+          const allDispatchLinksStmt = db.prepare(
+            hasLinkKind
+              ? "SELECT item_uid, ref FROM item_links WHERE kind = 'dispatch'"
+              : 'SELECT item_uid, ref FROM item_links'
+          )
+          for (const lr of allDispatchLinksStmt.all() as Array<Record<string, unknown>>) {
+            const iUid = typeof lr.item_uid === 'string' ? lr.item_uid.trim() : ''
+            const dId = cleanDispatchId(lr.ref as string | undefined)
+            if (!iUid || !dId) {
+              continue
+            }
+            let set = linkedItemUidsByDispatchId.get(dId)
+            if (!set) {
+              set = new Set<string>()
+              linkedItemUidsByDispatchId.set(dId, set)
+            }
+            set.add(iUid)
+          }
+        }
+
+        const queryDistinctChatRows = (
+          cid: string | null,
+          rawCol: string | null
+        ): Array<Record<string, unknown>> => {
+          if (!cid && !rawCol) {
+            return []
+          }
+          const queryKeys = Array.from(
+            new Set(
+              [cid, cid ? `orca_session_id:${cid}` : null, rawCol].filter(
+                (x): x is string => typeof x === 'string' && x.length > 0
+              )
+            )
+          )
+          const seenUids = new Set<string>()
+          const rows: Array<Record<string, unknown>> = []
+          for (const qk of queryKeys) {
+            for (const r of byChatStmt.all(qk) as Array<Record<string, unknown>>) {
+              const rUid = typeof r.uid === 'string' ? r.uid : ''
+              if (rUid && seenUids.has(rUid)) {
+                continue
+              }
+              if (rUid) {
+                seenUids.add(rUid)
+              }
+              rows.push(r)
+            }
+          }
+          return rows
+        }
+
+        const inspectChatPostClosePromotion = (rows: readonly Record<string, unknown>[]): boolean => {
+          if (rows.length === 0) {
+            return false
+          }
+          const sliceKeys = new Set<string>()
+          let allClosed = true
+          for (const pr of rows) {
+            const prTitle = typeof pr.title === 'string' ? pr.title : ''
+            const prTk = extractItemOwnTaskKey(prTitle)
+            const prNum =
+              typeof pr.number === 'number' && Number.isFinite(pr.number) ? pr.number : null
+            const prSliceKey = buildItemSliceKey({
+              itemOwnTaskKey: prTk,
+              itemNumber: prNum,
+              uid: typeof pr.uid === 'string' ? pr.uid : null
+            })
+            if (prSliceKey) {
+              sliceKeys.add(prSliceKey)
+            }
+            const prStatus =
+              typeof pr.status === 'string' && pr.status.trim()
+                ? pr.status.trim().toLowerCase()
+                : null
+            const prClosed = parseIsoOrEpochMs(pr.closed_at)
+            const isPrClosed = prStatus === 'done' || prStatus === 'canceled' || prClosed !== null
+            if (!isPrClosed) {
+              allClosed = false
+            }
+          }
+          return sliceKeys.size >= 2 && allClosed
+        }
 
         for (let chainIdx = 0; chainIdx < chain.length; chainIdx++) {
           const node = chain[chainIdx]
-          if (node.roleKind !== 'bot' || node.reusedSession) {
+          if (node.roleKind !== 'bot') {
             continue
           }
           let uid: string | null = null
@@ -2156,6 +2403,115 @@ export function createTokenDiagnosticsEngine(deps: {
           let createdAt: number | null = null
           let updatedAt: number | null = null
           let closedAt: number | null = null
+
+          if (node.reusedSession) {
+            const ownRow =
+              node.botId && itemNumber !== null ? byBotNumStmt.get(node.botId, itemNumber) : null
+            const ownUid = ownRow && typeof ownRow.uid === 'string' ? ownRow.uid : ''
+            const ownCreated = ownRow ? parseIsoOrEpochMs(ownRow.created_at) : null
+            if (ownRow && typeof ownRow.chat_id === 'string' && ownRow.chat_id.trim()) {
+              rawChatCol = rawChatCol ?? ownRow.chat_id.trim()
+              chatId = chatId ?? stripSessionPrefix(ownRow.chat_id)
+            }
+
+            const probeRows = queryDistinctChatRows(chatId, rawChatCol)
+            const isChatPostClosePromotable = inspectChatPostClosePromotion(probeRows)
+            if (
+              isChatPostClosePromotable &&
+              chatId &&
+              claimCtx?.postCloseCandidateTaskKeyByChatId.has(chatId)
+            ) {
+              promotedPrimaryTaskKeyByChatId.set(
+                chatId,
+                claimCtx.postCloseCandidateTaskKeyByChatId.get(chatId)!.taskKey
+              )
+            }
+
+            if (
+              node.postCloseOpenWindowCandidate &&
+              itemNumber === null &&
+              !target.isCompleted &&
+              chatId &&
+              isChatPostClosePromotable
+            ) {
+              promotedOpenWindowNodes.add(node.nodeId)
+            } else {
+              if (chatId && claimCtx?.claimedDispatchIdsByChatId.has(chatId)) {
+                for (const d of claimCtx.claimedDispatchIdsByChatId.get(chatId)!) {
+                  priorPrimarySeedDispatchIds.add(d)
+                }
+              }
+
+              const scopedKey =
+                node.botId && itemNumber !== null ? `${node.botId}::${itemNumber}` : null
+              const claimedByPrimaryOrPeer = Boolean(
+                node.reusedItemLinksClaimed ||
+                  (scopedKey && claimCtx?.claimedScopedItems.has(scopedKey)) ||
+                  (scopedKey &&
+                    claimCtx?.reusedScopedItemWinnerByKey.has(scopedKey) &&
+                    claimCtx.reusedScopedItemWinnerByKey.get(scopedKey) !== target.pipelineKey)
+              )
+              const hasUnclaimedOwnRow = Boolean(ownUid && !claimedByPrimaryOrPeer)
+
+              for (const pr of probeRows) {
+                const prUid = typeof pr.uid === 'string' ? pr.uid : ''
+                if (!prUid) {
+                  continue
+                }
+                const prNum =
+                  typeof pr.number === 'number' && Number.isFinite(pr.number) ? pr.number : null
+                const prCreated = parseIsoOrEpochMs(pr.created_at)
+                let isPriorPrimary = false
+                if (!hasUnclaimedOwnRow) {
+                  isPriorPrimary = true
+                } else if (prUid !== ownUid) {
+                  if (prNum !== null && itemNumber !== null) {
+                    isPriorPrimary = prNum < itemNumber
+                  } else if ((prCreated ?? 0) !== (ownCreated ?? 0)) {
+                    isPriorPrimary = (prCreated ?? 0) < (ownCreated ?? 0)
+                  } else {
+                    isPriorPrimary = prUid.localeCompare(ownUid) < 0
+                  }
+                }
+                if (isPriorPrimary) {
+                  priorPrimaryItemUids.add(prUid)
+                  if (linksStmt) {
+                    for (const pl of linksStmt.all(prUid)) {
+                      const cleanPriorRef = cleanDispatchId(pl.ref as string | undefined)
+                      if (cleanPriorRef) {
+                        priorPrimarySeedDispatchIds.add(cleanPriorRef)
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (hasUnclaimedOwnRow) {
+                itemUidsToQuery.add(ownUid)
+                const allowedSet = new Set<string>()
+                reusedNodeAllowedDispatchIds.set(node.nodeId, allowedSet)
+                if (linksStmt) {
+                  const links = linksStmt.all(ownUid)
+                  for (const l of links) {
+                    const cleanOwnRef = cleanDispatchId(l.ref as string | undefined)
+                    if (!cleanOwnRef || priorPrimarySeedDispatchIds.has(cleanOwnRef)) {
+                      continue
+                    }
+                    allowedSet.add(cleanOwnRef)
+                    addDispatchRef(cleanOwnRef, node.displayName, {
+                      nodeId: node.nodeId,
+                      botId: node.botId ?? null,
+                      botDisplayName: node.displayName,
+                      round: node.round || 1,
+                      hopOrder: chainIdx,
+                      scopeHint: 'Worker'
+                    })
+                  }
+                }
+              }
+              continue
+            }
+          }
 
           if (node.botId && itemNumber !== null) {
             const row = byBotNumStmt.get(node.botId, itemNumber)
@@ -2222,12 +2578,18 @@ export function createTokenDiagnosticsEngine(deps: {
             }> = []
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
-              const m = titleStr.match(/\[([A-Z][A-Z0-9_-]{1,39}-\d+)\]/)
-              const rowTaskKey = m ? m[1] : null
-              distinctKeys.add(rowTaskKey ?? `uid:${String(cr.uid ?? '')}`)
+              const rowTaskKey = extractItemOwnTaskKey(titleStr)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
+              const rowSliceKey = buildItemSliceKey({
+                itemOwnTaskKey: rowTaskKey,
+                itemNumber: crNum,
+                uid: crUid
+              })
+              if (rowSliceKey) {
+                distinctKeys.add(rowSliceKey)
+              }
               const crStatus =
                 typeof cr.status === 'string' && cr.status.trim()
                   ? cr.status.trim().toLowerCase()
@@ -2312,16 +2674,18 @@ export function createTokenDiagnosticsEngine(deps: {
 
           if (uid) {
             itemUidsToQuery.add(uid)
-            const links = linksStmt.all(uid)
-            for (const l of links) {
-              addDispatchRef(l.ref as string | undefined, node.displayName, {
-                nodeId: node.nodeId,
-                botId: node.botId ?? null,
-                botDisplayName: node.displayName,
-                round: node.round || 1,
-                hopOrder: chainIdx,
-                scopeHint: 'Worker'
-              })
+            if (linksStmt) {
+              const links = linksStmt.all(uid)
+              for (const l of links) {
+                addDispatchRef(l.ref as string | undefined, node.displayName, {
+                  nodeId: node.nodeId,
+                  botId: node.botId ?? null,
+                  botDisplayName: node.displayName,
+                  round: node.round || 1,
+                  hopOrder: chainIdx,
+                  scopeHint: 'Worker'
+                })
+              }
             }
           }
 
@@ -2345,7 +2709,12 @@ export function createTokenDiagnosticsEngine(deps: {
     }
     const homeSessionIdsToQuery = new Set<string>()
     for (const node of chain) {
-      if (node.roleKind !== 'bot' || node.reusedSession) continue
+      if (
+        node.roleKind !== 'bot' ||
+        (node.reusedSession && !promotedOpenWindowNodes.has(node.nodeId))
+      ) {
+        continue
+      }
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) continue
@@ -2405,10 +2774,91 @@ export function createTokenDiagnosticsEngine(deps: {
       })
     }
 
+    const handledPodIds = new Set<string>()
+    const rejectedReusedPodIds = new Set<string>()
+    const rejectedReusedDispatchIds = new Set<string>()
+    const allAllowedReusedDispatchIds = new Set<string>()
+    for (const allowedSet of reusedNodeAllowedDispatchIds.values()) {
+      for (const d of allowedSet) {
+        allAllowedReusedDispatchIds.add(d)
+      }
+    }
+
+    const canKeepPodForReusedNode = (node: RelayNode, pod: WorkerPod): boolean => {
+      const cleanRef = cleanDispatchId(pod.dispatchRef)
+      const chatKey = stripSessionPrefix(node.chatId)
+      if (cleanRef && priorPrimarySeedDispatchIds.has(cleanRef)) {
+        return false
+      }
+      if (chatKey && pod.podId && claimCtx?.claimedPodIdsByChatId.get(chatKey)?.has(pod.podId)) {
+        return false
+      }
+      const nodeNum =
+        typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
+          ? node.itemNumber
+          : null
+      const scopedKey = node.botId && nodeNum !== null ? `${node.botId}::${nodeNum}` : null
+      if (
+        node.reusedItemLinksClaimed ||
+        (scopedKey && claimCtx?.claimedScopedItems.has(scopedKey)) ||
+        (scopedKey &&
+          claimCtx?.reusedScopedItemWinnerByKey.has(scopedKey) &&
+          claimCtx.reusedScopedItemWinnerByKey.get(scopedKey) !== target.pipelineKey)
+      ) {
+        return false
+      }
+      const isSameTaskOrBoundReusedNode =
+        nodeNum !== null ||
+        Boolean(target.taskKey && node.primaryTaskKey && target.taskKey === node.primaryTaskKey)
+      if (isSameTaskOrBoundReusedNode) {
+        if (botDbExists) {
+          return Boolean(
+            cleanRef && reusedNodeAllowedDispatchIds.get(node.nodeId)?.has(cleanRef)
+          )
+        }
+        return Boolean(pod.worktreeId === null && cleanRef)
+      }
+      return true
+    }
+
     for (let i = 0; i < chain.length; i++) {
       const node = chain[i]
       if (node.roleKind !== 'bot') {
         continue
+      }
+      if (node.reusedSession && !promotedOpenWindowNodes.has(node.nodeId)) {
+        const keptPods: WorkerPod[] = []
+        for (const pod of node.workerPods ?? []) {
+          if (canKeepPodForReusedNode(node, pod)) {
+            keptPods.push(pod)
+            if (pod.podId) {
+              handledPodIds.add(pod.podId)
+            }
+          } else {
+            if (pod.podId) {
+              rejectedReusedPodIds.add(pod.podId)
+            }
+            const cleanRef = cleanDispatchId(pod.dispatchRef)
+            if (cleanRef && !allAllowedReusedDispatchIds.has(cleanRef)) {
+              rejectedReusedDispatchIds.add(cleanRef)
+            }
+          }
+        }
+        if (keptPods.length > 0) {
+          collectPods(keptPods, node.displayName, {
+            nodeId: node.nodeId,
+            botId: node.botId ?? null,
+            displayName: node.displayName,
+            round: node.round || 1,
+            hopOrder: i
+          })
+        }
+        continue
+      }
+      for (const pod of node.workerPods ?? []) {
+        if (pod.podId) {
+          handledPodIds.add(pod.podId)
+        }
       }
       collectPods(node.workerPods, node.displayName, {
         nodeId: node.nodeId,
@@ -2417,9 +2867,6 @@ export function createTokenDiagnosticsEngine(deps: {
         round: node.round || 1,
         hopOrder: i
       })
-      if (node.reusedSession) {
-        continue
-      }
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) {
@@ -2631,7 +3078,31 @@ export function createTokenDiagnosticsEngine(deps: {
       })
     }
 
-    collectPods(target.workerPods, 'worker')
+    const botNodesInChain = chain.filter((n) => n.roleKind === 'bot')
+    const allBotsAreUnpromotedReused =
+      botNodesInChain.length > 0 &&
+      botNodesInChain.every((n) => Boolean(n.reusedSession) && !promotedOpenWindowNodes.has(n.nodeId))
+    const filteredTargetPods = (target.workerPods ?? []).filter((pod) => {
+      if (pod.podId && (handledPodIds.has(pod.podId) || rejectedReusedPodIds.has(pod.podId))) {
+        return false
+      }
+      const cleanRef = cleanDispatchId(pod.dispatchRef)
+      if (
+        cleanRef &&
+        (rejectedReusedDispatchIds.has(cleanRef) || priorPrimarySeedDispatchIds.has(cleanRef))
+      ) {
+        return false
+      }
+      if (allBotsAreUnpromotedReused) {
+        return botNodesInChain.some((n) => canKeepPodForReusedNode(n, pod))
+      }
+      return true
+    })
+    collectPods(filteredTargetPods, 'worker')
+
+    const hasUnpromotedReusedBotNode = botNodesInChain.some(
+      (n) => Boolean(n.reusedSession) && !promotedOpenWindowNodes.has(n.nodeId)
+    )
 
     if (orchDbExists && dispatchRefsById.size > 0) {
       withReadOnlySqlite(orchDbPath, (db) => {
@@ -2648,11 +3119,85 @@ export function createTokenDiagnosticsEngine(deps: {
             )
           : null
 
+        const excludedPrimaryDispatchIds = new Set<string>()
+        const excludedPrimaryWorkerSessionIds = new Set<string>()
+        if (priorPrimarySeedDispatchIds.size > 0) {
+          const canPrimaryExpandTo = (candidateId: string): boolean => {
+            const cleanCand = cleanDispatchId(candidateId)
+            if (!cleanCand || excludedPrimaryDispatchIds.has(cleanCand)) {
+              return false
+            }
+            const linkedUids = linkedItemUidsByDispatchId.get(cleanCand)
+            if (linkedUids && linkedUids.size > 0) {
+              return Array.from(linkedUids).some((u) => priorPrimaryItemUids.has(u))
+            }
+            return true
+          }
+          const primaryQueue = Array.from(priorPrimarySeedDispatchIds)
+          while (primaryQueue.length > 0) {
+            const pDispId = cleanDispatchId(primaryQueue.shift())
+            if (!pDispId || excludedPrimaryDispatchIds.has(pDispId)) {
+              continue
+            }
+            excludedPrimaryDispatchIds.add(pDispId)
+            const pRow = byIdStmt.get(pDispId)
+            if (pRow) {
+              const pSessId = stripSessionPrefix(
+                pRow.assignee_orca_session_id as string | undefined
+              )
+              if (pSessId && !target.homeChatIds?.has(pSessId)) {
+                excludedPrimaryWorkerSessionIds.add(pSessId)
+              }
+              if (
+                typeof pRow.follow_up_of_dispatch_id === 'string' &&
+                canPrimaryExpandTo(pRow.follow_up_of_dispatch_id)
+              ) {
+                primaryQueue.push(cleanDispatchId(pRow.follow_up_of_dispatch_id))
+              }
+            }
+            if (followUpsStmt) {
+              for (const ch of followUpsStmt.all(pDispId)) {
+                if (typeof ch.id === 'string' && canPrimaryExpandTo(ch.id)) {
+                  primaryQueue.push(cleanDispatchId(ch.id))
+                }
+              }
+            }
+          }
+        }
+
+        for (const exclId of excludedPrimaryDispatchIds) {
+          dispatchRefsById.delete(exclId)
+        }
+
         const visitedDispatches = new Set<string>()
+        const canTraverseFollowUp = (rawNextId: string | undefined): boolean => {
+          const cleanNext = cleanDispatchId(rawNextId)
+          if (
+            !cleanNext ||
+            visitedDispatches.has(cleanNext) ||
+            excludedPrimaryDispatchIds.has(cleanNext)
+          ) {
+            return false
+          }
+          const linkedUids = linkedItemUidsByDispatchId.get(cleanNext)
+          if (linkedUids && linkedUids.size > 0) {
+            if (
+              itemUidsToQuery.size > 0 &&
+              !Array.from(linkedUids).some((u) => itemUidsToQuery.has(u))
+            ) {
+              return false
+            }
+            if (itemUidsToQuery.size === 0 && hasUnpromotedReusedBotNode) {
+              return false
+            }
+          }
+          return true
+        }
+
         const queue: DispatchQueryEntry[] = Array.from(dispatchRefsById.values())
         while (queue.length > 0) {
           const { dispatchId, ownerLabel, affiliation } = queue.shift()!
-          if (visitedDispatches.has(dispatchId)) {
+          if (visitedDispatches.has(dispatchId) || excludedPrimaryDispatchIds.has(dispatchId)) {
             continue
           }
           visitedDispatches.add(dispatchId)
@@ -2683,17 +3228,26 @@ export function createTokenDiagnosticsEngine(deps: {
             }
             if (sessId) {
               const isHome = Boolean(target.homeChatIds?.has(sessId))
-              addCandidate(sessId, ownerLabel, isHome, isHome ? win : null, affiliation)
+              if (isHome || !excludedPrimaryWorkerSessionIds.has(sessId)) {
+                addCandidate(sessId, ownerLabel, isHome, isHome ? win : null, affiliation)
+              }
             }
-            if (typeof row.follow_up_of_dispatch_id === 'string' && row.follow_up_of_dispatch_id.trim()) {
-              queue.push({ dispatchId: row.follow_up_of_dispatch_id.trim(), ownerLabel, affiliation })
+            if (
+              typeof row.follow_up_of_dispatch_id === 'string' &&
+              canTraverseFollowUp(row.follow_up_of_dispatch_id)
+            ) {
+              queue.push({
+                dispatchId: cleanDispatchId(row.follow_up_of_dispatch_id),
+                ownerLabel,
+                affiliation
+              })
             }
           }
           if (followUpsStmt) {
             const children = followUpsStmt.all(dispatchId)
             for (const ch of children) {
-              if (typeof ch.id === 'string' && ch.id.trim()) {
-                queue.push({ dispatchId: ch.id.trim(), ownerLabel, affiliation })
+              if (typeof ch.id === 'string' && canTraverseFollowUp(ch.id)) {
+                queue.push({ dispatchId: cleanDispatchId(ch.id), ownerLabel, affiliation })
               }
             }
           }
@@ -2713,7 +3267,12 @@ export function createTokenDiagnosticsEngine(deps: {
     return {
       candidates,
       worktreeSelectors: Array.from(worktreeSelectorSet),
-      localPaths: Array.from(localPathSet)
+      localPaths: Array.from(localPathSet),
+      reusedMeta: extractTargetReusedSessionMeta(
+        chain,
+        promotedOpenWindowNodes,
+        promotedPrimaryTaskKeyByChatId
+      )
     }
   }
 
@@ -3611,6 +4170,69 @@ export function createTokenDiagnosticsEngine(deps: {
       return { ...metrics }
     },
 
+    async readKnownChatItemsForChats(
+      chatIds: Iterable<string>
+    ): Promise<
+      Array<{
+        chatId: string
+        itemNumber: number | null
+        uid: string | null
+        taskKey: string | null
+      }>
+    > {
+      const cleanIds = Array.from(
+        new Set(
+          Array.from(chatIds)
+            .map((id) => stripSessionPrefix(id))
+            .filter((id): id is string => Boolean(id))
+        )
+      )
+      if (cleanIds.length === 0 || !(await fileStatOrNull(botItemsDbPath))) {
+        return []
+      }
+      const out: Array<{
+        chatId: string
+        itemNumber: number | null
+        uid: string | null
+        taskKey: string | null
+      }> = []
+      withReadOnlySqlite(botItemsDbPath, (db) => {
+        const itemCols = getTableColumns(db, 'items')
+        if (!itemCols.has('uid') || !itemCols.has('chat_id')) {
+          return
+        }
+        const numberSel = itemCols.has('number') ? ', number' : ''
+        const titleSel = itemCols.has('title') ? ', title' : ''
+        const byChatStmt = db.prepare(
+          `SELECT uid${numberSel}${titleSel} FROM items WHERE chat_id = ?`
+        )
+        for (const cid of cleanIds) {
+          const seenUids = new Set<string>()
+          for (const qk of [cid, `orca_session_id:${cid}`]) {
+            for (const r of byChatStmt.all(qk) as Array<Record<string, unknown>>) {
+              const rUid = typeof r.uid === 'string' && r.uid.trim() ? r.uid.trim() : null
+              if (rUid && seenUids.has(rUid)) {
+                continue
+              }
+              if (rUid) {
+                seenUids.add(rUid)
+              }
+              const rNum =
+                typeof r.number === 'number' && Number.isFinite(r.number) ? r.number : null
+              const rTitle = typeof r.title === 'string' ? r.title : ''
+              out.push({
+                chatId: cid,
+                itemNumber: rNum,
+                uid: rUid,
+                taskKey: extractItemOwnTaskKey(rTitle)
+              })
+            }
+          }
+        }
+      })
+      return out
+    },
+
     async resolveLaunchContext(target: TokenPipelineTarget): Promise<{
       worktreeSelector: string | null
       primaryProvider: string | null
@@ -3677,13 +4299,14 @@ export function createTokenDiagnosticsEngine(deps: {
       const nextPersistedCache: Record<string, TokenSummaryCacheEntry> = { ...persistedCache }
       let cacheChanged = false
 
+      const claimCtx = buildSharedPrimaryClaimContext(targets)
+
       for (const target of targets) {
         if (signal?.aborted || now() - startTime > softBudgetMs) {
           break
         }
         try {
-          const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
-          const { candidates } = await resolveSessionsForTarget(target)
+          const { candidates, reusedMeta } = await resolveSessionsForTarget(target, claimCtx)
           if (candidates.length === 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
@@ -3750,9 +4373,14 @@ export function createTokenDiagnosticsEngine(deps: {
       }
     },
 
-    async diagnosePipeline(target: TokenPipelineTarget): Promise<PipelineTokenDiagnosisDetail> {
-      const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
-      const { candidates } = await resolveSessionsForTarget(target)
+    async diagnosePipeline(
+      target: TokenPipelineTarget,
+      peerTargets?: readonly TokenPipelineTarget[]
+    ): Promise<PipelineTokenDiagnosisDetail> {
+      const claimCtx = buildSharedPrimaryClaimContext(
+        peerTargets && peerTargets.length > 0 ? peerTargets : [target]
+      )
+      const { candidates, reusedMeta } = await resolveSessionsForTarget(target, claimCtx)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
       const evaluations: SessionEvaluation[] = []
 
