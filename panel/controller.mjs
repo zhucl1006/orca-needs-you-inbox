@@ -151,21 +151,6 @@ const METRIC_EXPLAINERS = {
       }
     ]
   },
-  fingerprintCache: {
-    title: '诊断引擎指纹缓存命中说明',
-    rows: [
-      {
-        key: '徽标含义',
-        desc: '本次展开诊断面板时，因底层账单文件（mtime + size 内容指纹）未发生变化而直接命中插件内存增量缓存的会话数。',
-        strong: false
-      },
-      {
-        key: '口径区分',
-        desc: '该指标仅代表「插件诊断面板自身免重复解析本地日志的加速命中数」，与下方大模型上下文的「整链缓存命中 (cacheRead)」互不混算。',
-        strong: true
-      }
-    ]
-  },
   over200k: {
     title: '指标 ①：>200k tokens 超长上下文调用',
     what: '单次请求发给模型的总输入（含历史对话与缓存读取）跨过 200,000 tokens 水位线的调用次数与最高峰值。',
@@ -895,6 +880,12 @@ export function createPanelController(options) {
   const tokenDetailByPipelineKey = {}
   /** @type {Record<string, string | null>} */
   const openExplainerByCardKey = {}
+  /** @type {Record<string, boolean>} */
+  const healthyMetricsOpenByCardKey = {}
+  /** @type {Record<string, boolean>} */
+  const botBreakdownOpenByCardKey = {}
+  /** @type {Record<string, Set<string>>} */
+  const healthyMetricKeysByCardKey = {}
   /** @type {Record<string, boolean>} */
   const promptPreviewOpenByCardKey = {}
   /** @type {Record<string, boolean>} */
@@ -2074,298 +2065,6 @@ export function createPanelController(options) {
   }
 
   /**
-   * Resolves per-node Token summary for Node Inspector synchronously from loaded detail or lightweight badge.
-   * @param {RelayNode} node
-   * @param {readonly RelayNode[]} chain
-   * @param {string | null | undefined} pipelineKey
-   * @param {PipelineTokenBadgeSummary | null | undefined} tokenBadge
-   * @returns {(import('../src/protocol.ts').TokenRelayNodeSummary & { isSharedSessionAggregate?: boolean }) | null}
-   */
-  function resolveInspectorNodeTokenSummary(node, chain, pipelineKey, tokenBadge) {
-    if (!node || node.roleKind !== 'bot') {
-      return null
-    }
-    const detail = pipelineKey ? tokenDetailByPipelineKey[pipelineKey] : null
-    const badge = detail?.badge || tokenBadge
-    const sharedChatSiblings = node.chatId
-      ? (chain ?? []).filter(
-          (n) => n.roleKind === 'bot' && n.chatId === node.chatId && n.nodeId !== node.nodeId
-        )
-      : []
-
-    const relayList = detail ? detail.relayNodeSummaries : undefined
-    const badgeList = badge ? badge.nodeSummaries : undefined
-    if (Array.isArray(relayList) || Array.isArray(badgeList)) {
-      const authoritativeList =
-        Array.isArray(relayList) && (relayList.length > 0 || !Array.isArray(badgeList))
-          ? relayList
-          : Array.isArray(badgeList)
-            ? badgeList
-            : []
-      const exact = authoritativeList.find((s) => s.nodeId === node.nodeId)
-      if (exact) {
-        return sharedChatSiblings.length > 0
-          ? { ...exact, isSharedSessionAggregate: true }
-          : exact
-      }
-      for (const sibling of sharedChatSiblings) {
-        const sharedSummary = authoritativeList.find((s) => s.nodeId === sibling.nodeId)
-        if (sharedSummary) {
-          return {
-            ...sharedSummary,
-            nodeId: node.nodeId,
-            round: node.round || 1,
-            isSharedSessionAggregate: true
-          }
-        }
-      }
-      return null
-    }
-
-    const cleanBotId = (/** @type {unknown} */ val) =>
-      typeof val === 'string' && val.trim() ? val.trim() : null
-    const cleanBotIdFromKey = (/** @type {unknown} */ key) =>
-      typeof key === 'string' && key.startsWith('bot:') && key.slice(4).trim()
-        ? key.slice(4).trim()
-        : null
-    const nodeCleanBotId = cleanBotId(node.botId)
-    const nodeCleanName = String(node.displayName || '').trim()
-    /** @type {Map<string, Set<string>>} */
-    const chainBotIdsByName = new Map()
-    for (const hop of chain ?? []) {
-      if (hop.roleKind !== 'bot') continue
-      const hId = cleanBotId(hop.botId)
-      const hName = String(hop.displayName || '').trim()
-      if (hId && hName) {
-        let s = chainBotIdsByName.get(hName)
-        if (!s) {
-          s = new Set()
-          chainBotIdsByName.set(hName, s)
-        }
-        s.add(hId)
-      }
-    }
-    const isNodeNameAmbiguousInChain = (chainBotIdsByName.get(nodeCleanName)?.size ?? 0) >= 2
-    const matchesSameBotWithoutConflict = (
-      /** @type {string | null} */ candBotId,
-      /** @type {string} */ candName
-    ) => {
-      if (nodeCleanBotId && candBotId) {
-        return nodeCleanBotId === candBotId
-      }
-      if (isNodeNameAmbiguousInChain) {
-        return false
-      }
-      return Boolean(nodeCleanName && candName.trim() === nodeCleanName)
-    }
-
-    const sameBotHops = (chain ?? []).filter(
-      (n) =>
-        n.roleKind === 'bot' &&
-        (n.nodeId === node.nodeId ||
-          matchesSameBotWithoutConflict(cleanBotId(n.botId), String(n.displayName || '')))
-    )
-    if (detail && Array.isArray(detail.botSummaries) && detail.botSummaries.length > 0) {
-      const byBot = detail.botSummaries.find((bs) =>
-        matchesSameBotWithoutConflict(
-          cleanBotId(bs.botId) ?? cleanBotIdFromKey(bs.botKey),
-          String(bs.displayName || '')
-        )
-      )
-      if (byBot) {
-        const hasNodeIds = Array.isArray(byBot.nodeIds)
-        const directHit = hasNodeIds && byBot.nodeIds.includes(node.nodeId)
-        const sharedChatHit = hasNodeIds
-          ? sharedChatSiblings.some((sib) => byBot.nodeIds.includes(sib.nodeId))
-          : Boolean(node.chatId) &&
-            sameBotHops.length > 1 &&
-            sameBotHops.every((n) => n.chatId === node.chatId)
-        const multiNodeAllSharedChat =
-          hasNodeIds &&
-          byBot.nodeIds.length > 1 &&
-          Boolean(node.chatId) &&
-          byBot.nodeIds.every((nid) => {
-            const hop = (chain ?? []).find((n) => n.nodeId === nid)
-            return Boolean(hop && hop.chatId === node.chatId)
-          })
-        const ownedByNode = hasNodeIds
-          ? (directHit && (byBot.nodeIds.length <= 1 || multiNodeAllSharedChat)) || sharedChatHit
-          : sameBotHops.length <= 1 || sharedChatHit
-        if (ownedByNode) {
-          return {
-            nodeId: node.nodeId,
-            botId: node.botId ?? null,
-            displayName: node.displayName,
-            round: node.round || 1,
-            llmCalls: byBot.llmCalls,
-            totalInputTokens: byBot.totalInputTokens,
-            totalOutputTokens: byBot.totalOutputTokens,
-            cacheReadTokens: byBot.cacheReadTokens,
-            cacheHitRate: byBot.cacheHitRate,
-            totalTokens: byBot.totalTokens,
-            peakContextTokens: 0,
-            over200kCalls: 0,
-            quality: byBot.quality,
-            models: byBot.models.map((m) => m.model).filter((m) => m && m !== 'Unknown'),
-            isSharedSessionAggregate:
-              sharedChatSiblings.length > 0 || (Array.isArray(byBot.rounds) && byBot.rounds.length > 1)
-          }
-        }
-      }
-    }
-    if (detail && Array.isArray(detail.nodeModels) && detail.nodeModels.length > 0) {
-      const matchedModels = detail.nodeModels.filter((nm) => {
-        if (Array.isArray(nm.nodeIds) && nm.nodeIds.length > 0) {
-          return nm.nodeIds.includes(node.nodeId)
-        }
-        const baseName = (nm.botDisplayName || nm.nodeLabel || '').split('/')[0]
-        return matchesSameBotWithoutConflict(cleanBotIdFromKey(nm.botKey), baseName)
-      })
-      if (matchedModels.length > 0 && sameBotHops.length <= 1) {
-        let llmCalls = 0
-        let totalInputTokens = 0
-        let totalOutputTokens = 0
-        let cacheReadSum = 0
-        let hasCacheNum = false
-        let isEst = false
-        const models = new Set()
-        for (const nm of matchedModels) {
-          llmCalls += nm.llmCalls ?? 0
-          totalInputTokens += nm.totalInputTokens ?? 0
-          totalOutputTokens += nm.totalOutputTokens ?? 0
-          if (typeof nm.cacheReadTokens === 'number' && Number.isFinite(nm.cacheReadTokens)) {
-            cacheReadSum += nm.cacheReadTokens
-            hasCacheNum = true
-          }
-          if (nm.quality === 'estimated') {
-            isEst = true
-          }
-          if (nm.model && nm.model !== 'Unknown') {
-            models.add(nm.model)
-          }
-        }
-        const cacheReadTokens = hasCacheNum ? cacheReadSum : null
-        const cacheHitRate =
-          cacheReadTokens !== null && totalInputTokens > 0
-            ? Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
-            : null
-        return {
-          nodeId: node.nodeId,
-          botId: node.botId ?? null,
-          displayName: node.displayName,
-          round: node.round || 1,
-          llmCalls,
-          totalInputTokens,
-          totalOutputTokens,
-          cacheReadTokens,
-          cacheHitRate,
-          totalTokens: totalInputTokens + totalOutputTokens,
-          peakContextTokens: 0,
-          over200kCalls: 0,
-          quality: isEst ? 'estimated' : 'exact',
-          models: Array.from(models)
-        }
-      }
-    }
-    const botNodes = (chain ?? []).filter((n) => n.roleKind === 'bot')
-    if (
-      botNodes.length === 1 &&
-      botNodes[0].nodeId === node.nodeId &&
-      badge &&
-      badge.tone !== 'unavailable' &&
-      (badge.llmCalls ?? 0) > 0
-    ) {
-      const totalInputTokens = badge.totalInputTokens ?? 0
-      const totalOutputTokens = badge.totalOutputTokens ?? 0
-      const cacheReadTokens =
-        typeof badge.totalCacheReadTokens === 'number' && Number.isFinite(badge.totalCacheReadTokens)
-          ? badge.totalCacheReadTokens
-          : null
-      const cacheHitRate =
-        cacheReadTokens !== null && totalInputTokens > 0
-          ? Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
-          : normalizeFiniteCacheHitRate(badge.overallCacheHitRate ?? badge.cacheHitRate)
-      return {
-        nodeId: node.nodeId,
-        botId: node.botId ?? null,
-        displayName: node.displayName,
-        round: node.round || 1,
-        llmCalls: badge.llmCalls ?? 0,
-        totalInputTokens,
-        totalOutputTokens,
-        cacheReadTokens,
-        cacheHitRate,
-        totalTokens: totalInputTokens + totalOutputTokens,
-        peakContextTokens: badge.peakContextTokens ?? 0,
-        over200kCalls: badge.over200kCalls ?? 0,
-        quality: badge.isEstimated ? 'estimated' : 'exact',
-        models: []
-      }
-    }
-    return null
-  }
-
-  /**
-   * @param {(import('../src/protocol.ts').TokenRelayNodeSummary & { isSharedSessionAggregate?: boolean }) | null} nodeToken
-   * @param {RelayNode} node
-   * @returns {string}
-   */
-  function renderNodeInspectorTokenSummaryHtml(nodeToken, node) {
-    if (!nodeToken || (nodeToken.llmCalls ?? 0) <= 0) {
-      return ''
-    }
-    const approx = nodeToken.quality === 'estimated' ? '≈ ' : ''
-    const totalVal = nodeToken.totalTokens ?? (nodeToken.totalInputTokens ?? 0) + (nodeToken.totalOutputTokens ?? 0)
-    const inputVal = nodeToken.totalInputTokens ?? 0
-    const outputVal = nodeToken.totalOutputTokens ?? 0
-    const nodeCacheVal =
-      typeof nodeToken.cacheReadTokens === 'number' && Number.isFinite(nodeToken.cacheReadTokens)
-        ? nodeToken.cacheReadTokens
-        : null
-    const cacheRate = normalizeFiniteCacheHitRate(nodeToken.cacheHitRate)
-    const cacheText =
-      nodeCacheVal !== null
-        ? `${approx}${formatCompactTokens(nodeCacheVal)}${cacheRate !== null ? ` (${cacheRate}%)` : ''}`
-        : cacheRate !== null
-          ? `${approx}${cacheRate}%`
-          : 'N/A'
-    const isShared = Boolean(nodeToken.isSharedSessionAggregate)
-    const roundBadge = isShared
-      ? ' · 跨轮共用会话累计'
-      : (node.round ?? 1) > 1
-        ? ` · R${node.round}`
-        : ''
-    const scopeTitle = isShared
-      ? '当前 Bot 多轮共用同一会话，此处展示本链路该会话切片累计 Token 消耗（不双计、不做费用换算）'
-      : '当前选中 Bot 节点在本棒（含挂载子 Worker）中的 Token 消耗摘要，不做费用换算'
-    const modelsHint =
-      Array.isArray(nodeToken.models) && nodeToken.models.length > 0
-        ? `<span class="inspector-token-models" title="本棒会话及旗下子 Worker 涉及模型：${escapeHtml(nodeToken.models.join(' / '))}">${escapeHtml(nodeToken.models.join(' / '))}</span>`
-        : ''
-    const qualityTag =
-      nodeToken.quality === 'estimated'
-        ? '<span class="inspector-token-est" title="底层精确账单缺失，当前采用 contextUsage 估算口径">≈ 估算</span>'
-        : ''
-
-    return `
-      <div class="inspector-token-summary" role="group" aria-label="当前节点 Token 消耗摘要">
-        <div class="inspector-token-head">
-          <span class="inspector-label" title="${escapeHtml(scopeTitle)}">⚡ 本棒 Token${escapeHtml(roundBadge)}</span>
-          ${qualityTag}
-          ${modelsHint}
-        </div>
-        <div class="inspector-token-metrics">
-          <span class="inspector-token-pill is-total" title="合计 Token = 本棒累计输入 + 累计输出（共 ${escapeHtml(String(totalVal))} tokens，含旗下挂载子 Worker，不做费用换算）">合计 <strong>${escapeHtml(approx + formatCompactTokens(totalVal))}</strong></span>
-          <span class="inspector-token-pill" title="输入 Token：本棒发送给模型的全部上下文输入（共 ${escapeHtml(String(inputVal))} tokens，含冷输入、缓存写入与缓存命中读取）">输入 <strong>${escapeHtml(approx + formatCompactTokens(inputVal))}</strong></span>
-          <span class="inspector-token-pill" title="缓存命中（cacheRead）：本棒直接命中 Prompt Cache 复用的输入 Token 绝对值与占总输入比例，命中率越高代表前缀复用越充分">缓存命中 <strong>${escapeHtml(cacheText)}</strong></span>
-          <span class="inspector-token-pill" title="输出 Token：本棒模型生成的总输出（共 ${escapeHtml(String(outputVal))} tokens，含可见回复与 Thinking 推理 Token）">输出 <strong>${escapeHtml(approx + formatCompactTokens(outputVal))}</strong></span>
-          <span class="inspector-token-pill" title="LLM 调用次数：本棒累计发起的模型请求轮次（常规节点单会话健康基线 ≤25 次，实测类 ≤40 次）">调用 <strong>${escapeHtml(String(nodeToken.llmCalls ?? 0))} 次</strong></span>
-        </div>
-      </div>
-    `
-  }
-
-  /**
    * @param {{
    *   node: RelayNode
    *   chain: readonly RelayNode[]
@@ -2381,7 +2080,7 @@ export function createPanelController(options) {
    * @returns {string}
    */
   function renderNodeInspectorHtml(params) {
-    const { node, chain, hopIndex, nowMs, approvalItem, pipelineKey, tokenBadge } = params
+    const { node, chain, hopIndex, nowMs, approvalItem } = params
     const isApprovalNode = Boolean(
       approvalItem &&
       normalizeVisualState(node.visualState) === 'waiting_owner' &&
@@ -2471,8 +2170,6 @@ export function createPanelController(options) {
 
     const approvalHtml =
       isApprovalNode && approvalItem ? renderApprovalFormHtml(approvalItem) : ''
-    const nodeTokenSummary = resolveInspectorNodeTokenSummary(node, chain, pipelineKey, tokenBadge)
-    const nodeTokenHtml = renderNodeInspectorTokenSummaryHtml(nodeTokenSummary, node)
 
     return `
       <div class="node-inspector">
@@ -2486,7 +2183,6 @@ export function createPanelController(options) {
           </div>
           ${openChatBtnHtml}
         </div>
-        ${nodeTokenHtml}
         ${assignmentHtml}
         ${delegationHtml}
         ${waitingHtml}
@@ -3116,8 +2812,16 @@ export function createPanelController(options) {
     const isPreviewOpen = Boolean(promptPreviewOpenByCardKey[cardKey])
     const feedback = optFeedbackByPipelineKey[pipelineKey]
 
-    const over200kValTone = (b?.over200kCalls ?? 0) > 0 ? 'is-danger' : 'is-healthy'
-    const over200kBoxTone = (b?.over200kCalls ?? 0) > 0 ? 'tone-danger' : ''
+    const hasOver200kNode = Boolean(
+      detail.nodeOver200kBreakdown &&
+        detail.nodeOver200kBreakdown.some((n) =>
+          Boolean(n.isOver200k || (n.over200kCalls ?? 0) > 0 || (n.peakContextTokens ?? 0) > 200_000)
+        )
+    )
+    const isOver200kAbnormal =
+      (b?.over200kCalls ?? 0) > 0 || (b?.alerts ?? []).includes('over_200k') || hasOver200kNode
+    const over200kValTone = isOver200kAbnormal ? 'is-danger' : 'is-healthy'
+    const over200kBoxTone = isOver200kAbnormal ? 'tone-danger' : ''
     const over200kNodesHtml =
       detail.nodeOver200kBreakdown && detail.nodeOver200kBreakdown.length > 0
         ? `<div class="node-over200k-list">${detail.nodeOver200kBreakdown
@@ -3317,19 +3021,38 @@ export function createPanelController(options) {
         ? `<div class="detail-list">${detail.cacheBreakpoints
             .slice(0, 5)
             .map((bp) => {
-              const catBadge =
-                bp.category === 'ttl_expired'
-                  ? ' · TTL 自然过期'
-                  : bp.category === 'hot_prefix_break'
-                    ? ' · 🔴 热执行前缀击穿'
-                    : ''
+              const bpCatText =
+                bp.category === 'hot_prefix_break'
+                  ? '🔴热执行前缀击穿'
+                  : bp.category === 'ttl_expired'
+                    ? 'TTL 自然过期'
+                    : typeof bp.pauseSeconds === 'number' && Number.isFinite(bp.pauseSeconds)
+                      ? bp.pauseSeconds > 300
+                        ? 'TTL 自然过期'
+                        : '🔴热执行前缀击穿'
+                      : /TTL|存活窗口|自然过期/i.test(String(bp.reason || ''))
+                        ? 'TTL 自然过期'
+                        : /前缀|击穿/i.test(String(bp.reason || ''))
+                          ? '🔴热执行前缀击穿'
+                          : ''
+              const rawSec =
+                typeof bp.pauseSeconds === 'number' &&
+                Number.isFinite(bp.pauseSeconds) &&
+                bp.pauseSeconds >= 0
+                  ? Math.round(bp.pauseSeconds)
+                  : typeof bp.deltaMs === 'number' && Number.isFinite(bp.deltaMs) && bp.deltaMs >= 0
+                    ? Math.round(bp.deltaMs / 1000)
+                    : null
+              const bpGapText =
+                rawSec === null
+                  ? ''
+                  : rawSec < 300
+                    ? `间隔 ${rawSec}s`
+                    : `间隔 ${Math.floor(rawSec / 60)}m${rawSec % 60 > 0 ? `${rawSec % 60}s` : ''}`
               return `
-              <div class="detail-chip-row">
-                <div class="detail-row-head">
-                  <span><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel + catBadge)}</strong></span>
-                  <span class="spike-delta">${bp.prevHitRatePct}% → ${bp.currHitRatePct}% (+${escapeHtml(formatCompactTokens(bp.coldInputTokens))} 冷输入)</span>
-                </div>
-                <span class="arg-snippet">断层诱因：${escapeHtml(bp.reason)}</span>
+              <div class="detail-chip-row is-compact-line">
+                <span class="compact-bp-left"><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel)}</strong>${bpCatText ? ` · <span class="bp-cat-text">${escapeHtml(bpCatText)}</span>` : ''}${bpGapText ? ` · <span class="bp-gap-text">${escapeHtml(bpGapText)}</span>` : ''}</span>
+                <span class="spike-delta">${bp.prevHitRatePct}%→${bp.currHitRatePct}% (+${escapeHtml(formatCompactTokens(bp.coldInputTokens))} 冷输入)</span>
               </div>
             `
             })
@@ -3354,11 +3077,8 @@ export function createPanelController(options) {
         ? `<div class="detail-list">${detail.spikes
             .map(
               (sp) => `
-              <div class="detail-chip-row">
-                <div class="detail-row-head">
-                  <span><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> → <span class="mono-tag">${escapeHtml(sp.toolName)}</span></span>
-                  <span class="spike-delta">+${escapeHtml(formatCompactTokens(sp.deltaTokens))} tokens</span>
-                </div>
+              <div class="detail-chip-row is-compact-line">
+                <span class="compact-spike-left"><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> → <span class="mono-tag">${escapeHtml(sp.toolName)}</span><span class="spike-delta">+${escapeHtml(formatCompactTokens(sp.deltaTokens))} tokens</span></span>
                 <span class="arg-snippet">${escapeHtml(sp.argsSummary)}</span>
               </div>
             `
@@ -3763,14 +3483,11 @@ export function createPanelController(options) {
       ${activeTopKpiExplainerHtml}
     `
 
-    const botBreakdownHtml =
-      resolvedBotSummaries.length > 0
-        ? `
-          <div class="bot-token-breakdown" role="region" aria-label="按 Bot 节点聚合 Token 消耗表">
-            <div class="bot-breakdown-head">
-              <span class="bot-breakdown-title">🤖 按 Bot 节点聚合 Token 消耗明细</span>
-              <span class="bot-breakdown-sub">同一 Bot 多轮返修或子 Worker 自动汇总并保留模型明细</span>
-            </div>
+    const isBotBreakdownOpen = Boolean(botBreakdownOpenByCardKey[cardKey])
+    const botBreakdownCalls =
+      resolvedBotSummaries.reduce((acc, s) => acc + (s.llmCalls ?? 0), 0) || (b?.llmCalls ?? 0)
+    const botBreakdownTableHtml = isBotBreakdownOpen
+      ? `
             <div class="bot-breakdown-table">
               <div class="bot-breakdown-row is-header">
                 <span class="bot-col-name">Bot 节点</span>
@@ -3870,7 +3587,27 @@ export function createPanelController(options) {
                   `
                 })
                 .join('')}
-            </div>
+            </div>`
+      : ''
+
+    const botBreakdownHtml =
+      resolvedBotSummaries.length > 0
+        ? `
+          <div class="bot-token-breakdown ${isBotBreakdownOpen ? 'is-open' : 'is-collapsed'}" role="region" aria-label="按 Bot 节点聚合 Token 消耗表">
+            <button
+              type="button"
+              class="bot-breakdown-toggle"
+              data-action="toggle-bot-breakdown"
+              data-card-key="${escapeHtml(cardKey)}"
+              aria-expanded="${isBotBreakdownOpen ? 'true' : 'false'}"
+            >
+              <span class="bot-breakdown-title">
+                <span class="fold-chevron" aria-hidden="true">${isBotBreakdownOpen ? '▾' : '▸'}</span>
+                <span>按 Bot 节点消耗明细（${resolvedBotSummaries.length} 节点 · ${botBreakdownCalls} 次调用）</span>
+              </span>
+              <span class="fold-action-hint">${isBotBreakdownOpen ? '收起' : '展开'}</span>
+            </button>
+            ${botBreakdownTableHtml}
           </div>
         `
         : ''
@@ -3883,11 +3620,76 @@ export function createPanelController(options) {
           )}</div>`
         : ''
 
+    const isCallsAbnormal = resolvedCallTone === 'danger' || resolvedCallTone === 'warning'
+    const isCacheAbnormal =
+      hasLowCache ||
+      (detail.cacheBreakpoints ? detail.cacheBreakpoints.length > 0 : false) ||
+      (b?.hotCacheBreakCount ?? 0) > 0 ||
+      (cacheRate !== null && cacheRate < 70)
+    const isSpikesAbnormal =
+      spikeCount > 0 ||
+      (detail.spikes ? detail.spikes.length > 0 : false) ||
+      (b?.alerts ?? []).includes('context_spike')
+    const isModelAbnormal = (b?.alerts ?? []).some(
+      (a) => String(a) === 'heavy_thinking' || String(a) === 'model_tier'
+    )
+
+    const thinkingChip = (() => {
+      const nms = Array.isArray(detail.nodeModels) ? detail.nodeModels : []
+      let thinkTokSum = 0
+      let thinkOutBase = 0
+      let weightedPctNum = 0
+      let weightedPctDen = 0
+      let fallbackPctSum = 0
+      let fallbackPctCnt = 0
+      for (const nm of nms) {
+        const out =
+          typeof nm.totalOutputTokens === 'number' &&
+          Number.isFinite(nm.totalOutputTokens) &&
+          nm.totalOutputTokens > 0
+            ? nm.totalOutputTokens
+            : 0
+        if (
+          typeof nm.thinkingTokens === 'number' &&
+          Number.isFinite(nm.thinkingTokens) &&
+          nm.thinkingTokens >= 0 &&
+          out > 0
+        ) {
+          thinkTokSum += nm.thinkingTokens
+          thinkOutBase += out
+        }
+        if (
+          typeof nm.thinkingRatioPct === 'number' &&
+          Number.isFinite(nm.thinkingRatioPct) &&
+          nm.thinkingRatioPct >= 0
+        ) {
+          if (out > 0) {
+            weightedPctNum += nm.thinkingRatioPct * out
+            weightedPctDen += out
+          }
+          fallbackPctSum += nm.thinkingRatioPct
+          fallbackPctCnt++
+        }
+      }
+      if (thinkOutBase > 0) {
+        return `Thinking ${Math.min(100, Math.round((thinkTokSum / thinkOutBase) * 100))}%`
+      }
+      if (weightedPctDen > 0) {
+        return `Thinking ${Math.min(100, Math.round(weightedPctNum / weightedPctDen))}%`
+      }
+      if (fallbackPctCnt > 0) {
+        return `Thinking ${Math.min(100, Math.round(fallbackPctSum / fallbackPctCnt))}%`
+      }
+      return `输出 ${approx}${formatCompactTokens(b?.totalOutputTokens ?? 0)}`
+    })()
+
     const metricRows = [
       {
         key: 'over200k',
         idx: '1',
         name: '>200k 调用次数',
+        isAbnormal: isOver200kAbnormal,
+        healthyChip: `峰值 ${approx}${formatCompactTokens(b?.peakContextTokens ?? 0)}`,
         boxTone: over200kBoxTone,
         valTone: over200kValTone,
         val: `${b?.over200kCalls ?? 0} 次 · 峰值 ${approx}${formatCompactTokens(b?.peakContextTokens ?? 0)}`,
@@ -3901,6 +3703,9 @@ export function createPanelController(options) {
         key: 'llmCalls',
         idx: '2',
         name: 'LLM 呼叫次数',
+        isAbnormal: isCallsAbnormal,
+        healthyChip:
+          calls > 0 && peakNodeCalls !== null ? `峰值 ${peakNodeCalls} 呼` : `${calls} 呼`,
         boxTone: callsBoxTone,
         valTone: callsValTone,
         val: callsValText,
@@ -3911,6 +3716,13 @@ export function createPanelController(options) {
         key: 'cacheHit',
         idx: '3',
         name: 'Prompt Cache 命中率（热轮次）',
+        isAbnormal: isCacheAbnormal,
+        healthyChip:
+          cacheRate !== null
+            ? `缓存 ${approx}${cacheRate}%`
+            : isAllSingleColdStart
+              ? '首轮冷启动'
+              : '缓存 N/A',
         boxTone: cacheBoxTone,
         valTone: cacheValTone,
         val: cacheValText,
@@ -3921,12 +3733,14 @@ export function createPanelController(options) {
         key: 'spikes',
         idx: '4',
         name: '单步上下文“突刺”',
+        isAbnormal: isSpikesAbnormal,
+        healthyChip: `${spikeCount} 突刺`,
         boxTone: spikesBoxTone,
         valTone: spikesValTone,
         val: `${spikeCount} 处突刺`,
         sub:
           detail.spikes.length > 0
-            ? '懒加载关联 journal_items 定位到 Top 单步异常注入：'
+            ? '单步输入增幅 ≥10k 的高消耗工具调用：'
             : spikeCount > 0
               ? '检测到上下文跃升，未定位到大体积工具调用记录'
               : '未检测到 >=10k 单步异常注入',
@@ -3936,64 +3750,26 @@ export function createPanelController(options) {
         key: 'modelThinking',
         idx: '5',
         name: '模型档位 & 输出/思考',
+        isAbnormal: isModelAbnormal,
+        healthyChip: thinkingChip,
         boxTone: '',
         valTone: '',
         val: `${approx}${formatCompactTokens(b?.totalOutputTokens ?? 0)} 输出`,
-        sub: '三级模型回退解析（resumeCursor → options → 日志）：',
+        sub:
+          detail.nodeModels && detail.nodeModels.length > 0
+            ? '各节点运行模型档位与推理输出占比：'
+            : '暂无节点模型与推理输出记录',
         extra: modelsHtml
       }
     ]
 
-    const cachePillHtml =
-      detail.cacheHitCount > 0
-        ? `<button
-            type="button"
-            class="source-pill is-cache-hit is-help-trigger ${openMetric === 'fingerprintCache' ? 'is-active' : ''}"
-            data-action="toggle-metric-explainer"
-            data-card-key="${escapeHtml(cardKey)}"
-            data-metric-key="fingerprintCache"
-            aria-expanded="${openMetric === 'fingerprintCache' ? 'true' : 'false'}"
-            title="点击查看诊断引擎指纹缓存命中说明"
-          ><span>⚡ 指纹缓存命中 (${detail.cacheHitCount})</span><span class="kpi-help-icon" aria-hidden="true">?</span></button>`
-        : ''
-    const headerMetaParts = [`共 ${String(b?.llmCalls ?? 0)} 次调用`]
-    if (resolvedBotSummaries.length > 0) {
-      headerMetaParts.push(`${String(resolvedBotSummaries.length)} 个 Bot 节点`)
-    }
+    const abnormalMetrics = metricRows.filter((m) => m.isAbnormal)
+    const healthyMetrics = metricRows.filter((m) => !m.isAbnormal)
+    healthyMetricKeysByCardKey[cardKey] = new Set(healthyMetrics.map((m) => m.key))
+    const isHealthyOpen = Boolean(healthyMetricsOpenByCardKey[cardKey])
 
-    return `
-      <section class="token-diag-drawer" aria-label="Token 诊断详情抽屉">
-        <div class="drawer-head">
-          <div class="drawer-title-group">
-            <div class="drawer-title">
-              <span>🔬 Token 健康度全景归因</span>
-              <span class="mono-tag">${escapeHtml(headerMetaParts.join(' · '))}</span>
-            </div>
-            <div class="source-pills">
-              ${(detail.sources ?? []).map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join('')}
-              ${cachePillHtml}
-            </div>
-          </div>
-          <div class="drawer-head-actions">
-            <button
-              type="button"
-              class="btn btn-xs btn-outline"
-              data-action="toggle-token-drawer"
-              data-card-key="${escapeHtml(cardKey)}"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >收起 ▴</button>
-          </div>
-        </div>
-
-        ${openMetric === 'fingerprintCache' ? renderExplainerPopoverHtml(cardKey, 'fingerprintCache') : ''}
-        ${degradeBannerHtml}
-        ${chainTotalsBarHtml}
-        ${botBreakdownHtml}
-
-        <div class="metrics-list">
-          ${metricRows
-            .map(
-              (m) => `
+    /** @param {(typeof metricRows)[number]} m */
+    const renderMetricBoxHtml = (m) => `
             <div class="metric-box ${m.boxTone}">
               <div class="metric-row-top">
                 <div class="metric-label-wrap">
@@ -4006,18 +3782,79 @@ export function createPanelController(options) {
                     data-card-key="${escapeHtml(cardKey)}"
                     data-metric-key="${m.key}"
                     aria-expanded="${openMetric === m.key ? 'true' : 'false'}"
+                    aria-label="查看 ${escapeHtml(m.name)} 说明"
                     title="查看 5 要素通俗说明"
-                  >? 说明</button>
+                  >?</button>
                 </div>
                 <span class="metric-val ${m.valTone}">${escapeHtml(m.val)}</span>
               </div>
               <div class="metric-sub">${escapeHtml(m.sub)}</div>
               ${m.extra}
               ${openMetric === m.key ? renderExplainerPopoverHtml(cardKey, m.key) : ''}
+            </div>`
+
+    const healthyMetricsFoldHtml =
+      healthyMetrics.length > 0
+        ? `
+          <div class="healthy-metrics-fold ${isHealthyOpen ? 'is-open' : 'is-collapsed'}">
+            <button
+              type="button"
+              class="healthy-summary-bar"
+              data-action="toggle-healthy-metrics"
+              data-card-key="${escapeHtml(cardKey)}"
+              aria-expanded="${isHealthyOpen ? 'true' : 'false'}"
+            >
+              <span class="healthy-summary-main">
+                <span class="healthy-check-icon" aria-hidden="true">✓</span>
+                <span class="healthy-summary-text">${healthyMetrics.length} 项指标正常（${escapeHtml(healthyMetrics.map((m) => m.healthyChip).join(' · '))}）</span>
+              </span>
+              <span class="healthy-summary-toggle"><span class="fold-chevron" aria-hidden="true">${isHealthyOpen ? '▾' : '▸'}</span><span>${isHealthyOpen ? '收起详情' : '查看详情'}</span></span>
+            </button>
+            ${
+              isHealthyOpen
+                ? `<div class="healthy-metrics-list">${healthyMetrics.map(renderMetricBoxHtml).join('')}</div>`
+                : ''
+            }
+          </div>`
+        : ''
+
+    const headerMetaParts = [`共 ${String(b?.llmCalls ?? 0)} 次调用`]
+    if (resolvedBotSummaries.length > 0) {
+      headerMetaParts.push(`${String(resolvedBotSummaries.length)} 个 Bot 节点`)
+    }
+    const sourcePillsHtml =
+      detail.sources && detail.sources.length > 0
+        ? `<div class="source-pills">${detail.sources.map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join('')}</div>`
+        : ''
+
+    return `
+      <section class="token-diag-drawer" aria-label="Token 诊断详情抽屉">
+        <div class="drawer-head">
+          <div class="drawer-title-group">
+            <div class="drawer-title">
+              <span>🔬 Token 健康度全景归因</span>
+              <span class="mono-tag">${escapeHtml(headerMetaParts.join(' · '))}</span>
             </div>
-          `
-            )
-            .join('')}
+            ${sourcePillsHtml}
+          </div>
+          <div class="drawer-head-actions">
+            <button
+              type="button"
+              class="btn btn-xs btn-outline"
+              data-action="toggle-token-drawer"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >收起 ▴</button>
+          </div>
+        </div>
+
+        ${degradeBannerHtml}
+        ${chainTotalsBarHtml}
+        ${botBreakdownHtml}
+
+        <div class="metrics-list">
+          ${abnormalMetrics.map(renderMetricBoxHtml).join('')}
+          ${healthyMetricsFoldHtml}
         </div>
 
         <div class="opt-action-bar">
@@ -5346,6 +5183,9 @@ export function createPanelController(options) {
         delete openExplainerByCardKey[k]
       }
       if (!isClosingCurrent) {
+        if (healthyMetricKeysByCardKey[cardKey]?.has(metricKey)) {
+          healthyMetricsOpenByCardKey[cardKey] = true
+        }
         openExplainerByCardKey[cardKey] = metricKey
       }
       notifyRender()
@@ -5355,6 +5195,31 @@ export function createPanelController(options) {
       for (const k of Object.keys(openExplainerByCardKey)) {
         delete openExplainerByCardKey[k]
       }
+      notifyRender()
+    },
+
+    /**
+     * @param {string} cardKey
+     */
+    toggleHealthyMetrics(cardKey) {
+      if (!cardKey) return
+      const nextOpen = !healthyMetricsOpenByCardKey[cardKey]
+      healthyMetricsOpenByCardKey[cardKey] = nextOpen
+      if (!nextOpen) {
+        const activeMetric = openExplainerByCardKey[cardKey]
+        if (activeMetric && healthyMetricKeysByCardKey[cardKey]?.has(activeMetric)) {
+          delete openExplainerByCardKey[cardKey]
+        }
+      }
+      notifyRender()
+    },
+
+    /**
+     * @param {string} cardKey
+     */
+    toggleBotBreakdown(cardKey) {
+      if (!cardKey) return
+      botBreakdownOpenByCardKey[cardKey] = !botBreakdownOpenByCardKey[cardKey]
       notifyRender()
     },
 
@@ -5560,6 +5425,8 @@ export function createPanelController(options) {
         isIntervalMenuOpen,
         hasOpenMetricExplainer: Object.values(openExplainerByCardKey).some(Boolean),
         openExplainerByCardKey: { ...openExplainerByCardKey },
+        healthyMetricsOpenByCardKey: { ...healthyMetricsOpenByCardKey },
+        botBreakdownOpenByCardKey: { ...botBreakdownOpenByCardKey },
         isAgentsMdModalOpen: Boolean(agentsMdModal),
         agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,
