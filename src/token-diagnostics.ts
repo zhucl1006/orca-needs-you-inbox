@@ -2203,6 +2203,15 @@ export function createTokenDiagnosticsEngine(deps: {
             const isKnownHomeSession = Boolean(
               node.isHomeChat || (chatId && target.homeChatIds?.has(chatId))
             )
+            const isActiveItemlessNode = Boolean(
+              itemNumber === null &&
+                !target.isCompleted &&
+                (node.visualState === 'working' ||
+                  node.visualState === 'waiting_owner' ||
+                  node.visualState === 'waiting' ||
+                  chainIdx === chain.length - 1)
+            )
+            let skippedStaleClosedForActiveNode = false
             const matchingTaskRows: Array<{
               uid: string
               number: number | null
@@ -2226,6 +2235,17 @@ export function createTokenDiagnosticsEngine(deps: {
               const crCreated = parseIsoOrEpochMs(cr.created_at)
               const crUpdated = parseIsoOrEpochMs(cr.updated_at)
               const crClosed = parseIsoOrEpochMs(cr.closed_at)
+              const isRowClosed =
+                crStatus === 'done' || crStatus === 'canceled' || crClosed !== null
+              const isStaleClosedOnActiveItemlessNode = Boolean(
+                itemNumber === null &&
+                  !target.isCompleted &&
+                  isRowClosed &&
+                  (isActiveItemlessNode || !target.taskKey || rowTaskKey !== target.taskKey)
+              )
+              if (isStaleClosedOnActiveItemlessNode) {
+                skippedStaleClosedForActiveNode = true
+              }
               if (crCreated !== null) {
                 siblings.push({
                   uid: crUid,
@@ -2236,7 +2256,12 @@ export function createTokenDiagnosticsEngine(deps: {
                   closedAt: crClosed
                 })
               }
-              if (crUid && target.taskKey && rowTaskKey === target.taskKey) {
+              if (
+                crUid &&
+                target.taskKey &&
+                rowTaskKey === target.taskKey &&
+                !isStaleClosedOnActiveItemlessNode
+              ) {
                 matchingTaskRows.push({
                   uid: crUid,
                   number: crNum,
@@ -2249,12 +2274,6 @@ export function createTokenDiagnosticsEngine(deps: {
               if (!uid && crUid && chatRows.length === 1 && !isKnownHomeSession) {
                 const hasTaskConflict = Boolean(
                   target.taskKey && rowTaskKey && rowTaskKey !== target.taskKey
-                )
-                const isStaleClosedOnActiveItemlessNode = Boolean(
-                  itemNumber === null &&
-                    !target.isCompleted &&
-                    (crStatus === 'done' || crStatus === 'canceled') &&
-                    (!target.taskKey || rowTaskKey !== target.taskKey)
                 )
                 if (!hasTaskConflict && !isStaleClosedOnActiveItemlessNode) {
                   uid = crUid
@@ -2275,7 +2294,10 @@ export function createTokenDiagnosticsEngine(deps: {
               updatedAt = matchedRow.updatedAt
               closedAt = matchedRow.closedAt
             }
-            if (distinctKeys.size > 1) {
+            if (
+              distinctKeys.size > 1 ||
+              (skippedStaleClosedForActiveNode && siblings.length > 0)
+            ) {
               isSharedHomeByDb = true
             }
             if (siblings.length > 0 && !chatSiblingsByChatId.has(chatId)) {
@@ -2408,7 +2430,7 @@ export function createTokenDiagnosticsEngine(deps: {
       )
       let window: TimeWindow | null = null
       if (isHome) {
-        const startAnchorMs = dbInfo?.createdAt ?? node.handedOffAt
+        const startAnchorMs = dbInfo?.createdAt ?? node.handedOffAt ?? target.updatedAt ?? null
         if (startAnchorMs !== null && startAnchorMs !== undefined) {
           const turns = turnsBySessionId.get(chatId) ?? []
           const siblings = chatSiblingsByChatId.get(chatId) ?? []
@@ -2541,11 +2563,19 @@ export function createTokenDiagnosticsEngine(deps: {
             isOpenItem = !isClosedOnNode && isActiveOnNode
           }
 
+          const maxEndBeforeNext =
+            nextSibling && nextSibling.createdAt !== null
+              ? Math.max(startAnchorMs, nextSibling.createdAt - 1)
+              : Number.POSITIVE_INFINITY
+          const clampedCurrBaseEndMs = Math.min(currBaseEndMs, maxEndBeforeNext)
           const rightFenceMs =
             nextSibling && nextSibling.createdAt !== null
-              ? Math.max(
-                  currBaseEndMs,
-                  resolveNaturalStartMs(nextSibling.createdAt, null) - 1
+              ? Math.min(
+                  maxEndBeforeNext,
+                  Math.max(
+                    clampedCurrBaseEndMs,
+                    resolveNaturalStartMs(nextSibling.createdAt, null) - 1
+                  )
                 )
               : null
 
