@@ -8,6 +8,7 @@ import * as cliModule from './cli.ts'
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
+  annotateSharedSessionsAcrossPipelines,
   buildItemContext,
   buildRelayChain,
   classifyLinkKind,
@@ -18,6 +19,7 @@ import {
   extractExternalLinks,
   extractOrchestrationRecords,
   extractTaskKey,
+  hasForeignTaskReferenceOnly,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
   mapRawItemToInboxItem,
@@ -39,6 +41,7 @@ import {
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
+  type ActivePipelineItem,
   type NotifiedKeysMap,
   type SubmitReplyInput
 } from './protocol.ts'
@@ -11201,6 +11204,433 @@ if (args[0] === 'bot' && args[1] === 'list') {
       assert.equal(nullSummary!.botKey, 'name:review-bot')
       assert.equal(nullSummary!.totalInputTokens, 20_000)
       assert.deepEqual(nullSummary!.nodeIds, ['revNull:1'])
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-49 (AC-01, AC-02 & AC-03): shared parent Bot session across completed and running TaskIDs deduplicates Token/calls to deterministic primary owner and prevents PR/item/summary bleed', async () => {
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const nowMs = 1_700_700_000_000
+      const bots = [
+        { id: 'bot-lead', name: 'lead-bot', paused: false },
+        { id: 'bot-dev', name: 'dev-bot', paused: false }
+      ]
+
+      // 1. Validate foreign task key helper precision (catches foreign REQ-40/REQ-43/bracketed IDs, ignores UTF-8/SHA-256 and self references)
+      assert.equal(hasForeignTaskReferenceOnly('审批 PROJ-REQ-43 PR #14', 'PROJ-REQ-42'), true)
+      assert.equal(hasForeignTaskReferenceOnly('REQ-40 已合并结案', 'PROJ-REQ-42'), true)
+      assert.equal(hasForeignTaskReferenceOnly('[OTHER-99] 历史结案', 'PROJ-REQ-42'), true)
+      assert.equal(hasForeignTaskReferenceOnly('采用 UTF-8 与 SHA-256 原子校验', 'PROJ-REQ-42'), false)
+      assert.equal(hasForeignTaskReferenceOnly('继 REQ-40 之后推进 [PROJ-REQ-42]', 'PROJ-REQ-42'), false)
+
+      // 2. Build realistic multi-task shared parent coordinator session `chat-lead-351`:
+      //    - Completed item #351 (`PROJ-REQ-44`) closed in `chat-lead-351` with PR #14 + closeNote mentioning `PROJ-REQ-40` PR #12
+      //    - Chat metadata (`title` & `lastSaid`) still carries `PROJ-REQ-43` / `PROJ-REQ-40` PR #12
+      //    - Two running child workers spawned from `chat-lead-351`:
+      //      a) `PROJ-REQ-42` with its own worker dispatch `ctx-req42-worker` and own Draft PR #15
+      //      b) `PROJ-REQ-45` freshly started without any worker bill yet
+      const closedItem351 = makeRawItem({
+        uid: 'uid-lead-351',
+        number: 351,
+        status: 'done',
+        title: '[PROJ-REQ-44] 审批 PROJ-REQ-43 PR #14 归档结案',
+        chat: {
+          id: 'chat-lead-351',
+          kind: 'chat',
+          title: '[PROJ-REQ-44] 协调总管会话'
+        },
+        closeNote: '已完成 PROJ-REQ-40 (https://github.com/example/repo/pull/12) 与 PR #14 合并结案。',
+        links: [
+          {
+            kind: 'pr',
+            pr: {
+              number: 14,
+              url: 'https://github.com/example/repo/pull/14',
+              state: 'merged'
+            }
+          }
+        ],
+        createdAt: nowMs - 180_000,
+        updatedAt: nowMs - 60_000,
+        closedAt: nowMs - 60_000
+      })
+
+      const chatsByBotId = new Map([
+        [
+          'bot-lead',
+          [
+            {
+              id: 'chat-lead-351',
+              title: '[PROJ-REQ-44] 协调总管会话',
+              home: false,
+              closed: false,
+              lastAsked: '请审批 PROJ-REQ-43 PR #14',
+              lastSaid: 'PROJ-REQ-40 已合并结案，详见 https://github.com/example/repo/pull/12',
+              lastActivityAt: nowMs - 5_000
+            }
+          ]
+        ]
+      ])
+
+      const worktrees = [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-proj-req-42',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-proj-req-42',
+          isArchived: false,
+          linkedItems: [
+            {
+              provider: 'github',
+              type: 'pr',
+              number: 15,
+              label: 'PR #15',
+              url: 'https://github.com/example/repo/pull/15'
+            }
+          ],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-42:pane',
+              parentPaneKey: 'structured-agent-session-chat-lead-351:pane',
+              state: 'working',
+              agentType: 'antigravity',
+              taskTitle: '[PROJ-REQ-42] 优化共享会话去重与防串台',
+              prompt: '--dispatch-id ctx_req42_worker',
+              stateStartedAt: nowMs - 20_000
+            }
+          ]
+        },
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-proj-req-45',
+          hostId: 'local',
+          bot: 'lead-bot',
+          botHome: false,
+          branch: 'refs/heads/dev-bot/task-proj-req-45',
+          isArchived: false,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-45:pane',
+              parentPaneKey: 'structured-agent-session-chat-lead-351:pane',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[PROJ-REQ-45] 新启动子任务尚无账单',
+              stateStartedAt: nowMs - 10_000
+            }
+          ]
+        }
+      ]
+
+      const aggregated = aggregateDualZoneState({
+        bots,
+        needsYouItems: [],
+        activeItems: [],
+        closedItems: [{ bot: bots[0], rawItem: closedItem351 }],
+        messages: [],
+        worktrees,
+        terminals: [],
+        chatsByBotId,
+        nowMs
+      })
+
+      assert.equal(aggregated.activePipelines.length, 2)
+      assert.equal(aggregated.completedPipelines?.length, 1)
+
+      const activeReq42 = aggregated.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-42')
+      const activeReq45 = aggregated.activePipelines.find((p) => p.pipelineKey === 'task:PROJ-REQ-45')
+      const completedReq44 = aggregated.completedPipelines!.find(
+        (p) => p.pipelineKey === 'task:PROJ-REQ-44'
+      )
+      assert.ok(activeReq42 && activeReq45 && completedReq44)
+
+      // AC-01: Shared parent session deterministically elects `task:PROJ-REQ-44` (#351) as primary owner;
+      // split running cards `task:PROJ-REQ-42` & `task:PROJ-REQ-45` mark the parent node as `sharedSession` + `reusedSession`.
+      const primaryLeadNode = completedReq44!.relayChain.find((n) => n.chatId === 'chat-lead-351')
+      const reusedLeadNode42 = activeReq42!.relayChain.find((n) => n.chatId === 'chat-lead-351')
+      const reusedLeadNode45 = activeReq45!.relayChain.find((n) => n.chatId === 'chat-lead-351')
+      assert.ok(primaryLeadNode && reusedLeadNode42 && reusedLeadNode45)
+
+      assert.equal(primaryLeadNode!.sharedSession, true)
+      assert.equal(Boolean(primaryLeadNode!.reusedSession), false)
+      assert.equal(primaryLeadNode!.itemNumber, 351)
+
+      assert.equal(reusedLeadNode42!.sharedSession, true)
+      assert.equal(reusedLeadNode42!.reusedSession, true)
+      assert.equal(reusedLeadNode42!.primaryPipelineKey, 'task:PROJ-REQ-44')
+      assert.equal(reusedLeadNode42!.primaryTaskKey, 'PROJ-REQ-44')
+
+      assert.equal(reusedLeadNode45!.sharedSession, true)
+      assert.equal(reusedLeadNode45!.reusedSession, true)
+      assert.equal(reusedLeadNode45!.primaryPipelineKey, 'task:PROJ-REQ-44')
+
+      // AC-02: Zero foreign item (#351), foreign summary (REQ-40/REQ-43), or foreign PR (#12/#14) bleed on `PROJ-REQ-42`;
+      // while `PROJ-REQ-42`'s own worker PR #15 and `PROJ-REQ-44`'s own PR #12/#14 are preserved on their respective cards.
+      assert.equal(reusedLeadNode42!.itemNumber, null, 'reused parent node must not bind foreign item #351')
+      assert.equal(reusedLeadNode42!.assignmentSummary, '优化共享会话去重与防串台')
+      assert.equal(
+        (reusedLeadNode42!.outputMarkdown ?? '').includes('PROJ-REQ-40'),
+        false,
+        'foreign lastSaid summary must not bleed into running PROJ-REQ-42'
+      )
+      assert.equal(
+        (reusedLeadNode42!.outputMarkdown ?? '').includes('pull/12'),
+        false,
+        'foreign PR #12 URL in shared chat lastSaid must not bleed into PROJ-REQ-42'
+      )
+      assert.deepEqual(
+        activeReq42!.externalLinks.map((l) => l.url),
+        ['https://github.com/example/repo/pull/15'],
+        'PROJ-REQ-42 card must display only its own worker PR #15 and exclude foreign PR #12/#14'
+      )
+      assert.deepEqual(
+        reusedLeadNode42!.links.map((l) => l.url),
+        ['https://github.com/example/repo/pull/15']
+      )
+      assert.deepEqual(
+        activeReq45!.externalLinks.map((l) => l.url),
+        [],
+        'PROJ-REQ-45 without PR must not inherit foreign PR #12/#14'
+      )
+      const completedUrls = completedReq44!.externalLinks.map((l) => l.url).sort()
+      assert.deepEqual(completedUrls, [
+        'https://github.com/example/repo/pull/12',
+        'https://github.com/example/repo/pull/14'
+      ])
+
+      // 3. AC-01 Token & Call Deduplication in `createTokenDiagnosticsEngine` (both `collectPipelineBadges` and `diagnosePipeline`):
+      //    - Shared parent session `chat-lead-351`: 9 calls, 1_170_000 input (1_150_000 cacheRead), 4_100 output
+      //    - Old item #351 historical dispatch `ctx-req44-old` in DB `item_links`: 2 calls, 30_000 input, 900 output
+      //    - Running `PROJ-REQ-42` own worker dispatch `ctx-req42-worker`: 3 calls, 45_000 input (36_000 cacheRead), 1_500 output
+      const leadNativeId = 'synthetic-claude-lead-351'
+      const oldDispNativeId = 'synthetic-claude-old-351'
+      const req42WorkerNativeId = 'synthetic-claude-worker-42'
+
+      const makeClaudeStep = (
+        id: string,
+        tsMs: number,
+        uncached: number,
+        cacheRead: number,
+        output: number
+      ) =>
+        JSON.stringify({
+          timestamp: new Date(tsMs).toISOString(),
+          message: {
+            id,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: uncached,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: cacheRead,
+              output_tokens: output
+            }
+          }
+        })
+
+      // 9 calls on shared parent session `chat-lead-351`: 1st call 20k cold + 8 warm calls * (143_750 cacheRead) = 1_170_000 input, 4_100 output
+      const leadSteps = [makeClaudeStep('lead-1', nowMs - 170_000, 20_000, 0, 500)]
+      for (let idx = 2; idx <= 9; idx++) {
+        leadSteps.push(makeClaudeStep(`lead-${idx}`, nowMs - 170_000 + idx * 1_000, 0, 143_750, 450))
+      }
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${leadNativeId}.jsonl`),
+        leadSteps.join('\n'),
+        'utf8'
+      )
+
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${oldDispNativeId}.jsonl`),
+        [
+          makeClaudeStep('old-1', nowMs - 140_000, 10_000, 0, 400),
+          makeClaudeStep('old-2', nowMs - 138_000, 0, 20_000, 500)
+        ].join('\n'),
+        'utf8'
+      )
+
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${req42WorkerNativeId}.jsonl`),
+        [
+          makeClaudeStep('w42-1', nowMs - 18_000, 9_000, 0, 500),
+          makeClaudeStep('w42-2', nowMs - 15_000, 0, 18_000, 500),
+          makeClaudeStep('w42-3', nowMs - 12_000, 0, 18_000, 500)
+        ].join('\n'),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(env.botItemsDbPath)
+      botDb
+        .prepare(
+          'INSERT INTO items (uid, number, owner_bot_id, chat_id, title, status, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'uid-lead-351',
+          351,
+          'bot-lead',
+          'chat-lead-351',
+          '[PROJ-REQ-44] 审批 PROJ-REQ-43 PR #14 归档结案',
+          'done',
+          nowMs - 180_000,
+          nowMs - 60_000,
+          nowMs - 60_000
+        )
+      botDb
+        .prepare('INSERT INTO item_links (item_uid, kind, ref) VALUES (?, ?, ?)')
+        .run('uid-lead-351', 'dispatch', 'ctx-req44-old')
+      botDb.close()
+
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      const insDisp = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, assignee_orca_session_id, dispatched_at, created_at, completed_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      insDisp.run(
+        'ctx-req44-old',
+        'orca_session_id:sess-old-351',
+        String(nowMs - 145_000),
+        String(nowMs - 145_000),
+        String(nowMs - 130_000)
+      )
+      insDisp.run(
+        'ctx_req42_worker',
+        'orca_session_id:sess-worker-42',
+        String(nowMs - 20_000),
+        String(nowMs - 20_000),
+        null
+      )
+      orchDb.close()
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, nativeId] of [
+        ['chat-lead-351', leadNativeId],
+        ['sess-old-351', oldDispNativeId],
+        ['sess-worker-42', req42WorkerNativeId]
+      ] as const) {
+        insSess.run(
+          sid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+            lastTurn: { state: 'settled' }
+          })
+        )
+      }
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+
+      const targetReq44 = {
+        pipelineKey: completedReq44!.pipelineKey,
+        taskKey: completedReq44!.taskKey,
+        title: completedReq44!.title,
+        isCompleted: true,
+        relayChain: completedReq44!.relayChain,
+        workerPods: [],
+        updatedAt: completedReq44!.updatedAt
+      }
+      const targetReq42 = {
+        pipelineKey: activeReq42!.pipelineKey,
+        taskKey: activeReq42!.taskKey,
+        title: activeReq42!.title,
+        isCompleted: false,
+        relayChain: activeReq42!.relayChain,
+        workerPods: activeReq42!.workerPods,
+        updatedAt: activeReq42!.updatedAt
+      }
+      const targetReq45 = {
+        pipelineKey: activeReq45!.pipelineKey,
+        taskKey: activeReq45!.taskKey,
+        title: activeReq45!.title,
+        isCompleted: false,
+        relayChain: activeReq45!.relayChain,
+        workerPods: activeReq45!.workerPods,
+        updatedAt: activeReq45!.updatedAt
+      }
+
+      const pollBadges = await engine.collectPipelineBadges(
+        [targetReq42, targetReq45, targetReq44],
+        {}
+      )
+      const diagReq44 = await engine.diagnosePipeline(targetReq44)
+      const diagReq42 = await engine.diagnosePipeline(targetReq42)
+      const diagReq45 = await engine.diagnosePipeline(targetReq45)
+
+      // Primary completed pipeline `PROJ-REQ-44` counts shared parent session (9 calls, 1.17M input, 4.1k output) + its own dispatch (2 calls, 30k input, 900 output) = 11 calls, 1.20M input, 5k output
+      assert.equal(diagReq44.badge.llmCalls, 11)
+      assert.equal(diagReq44.badge.totalInputTokens, 1_200_000)
+      assert.equal(diagReq44.badge.totalOutputTokens, 5_000)
+      assert.equal(diagReq44.badge.reusedSessionCount, undefined)
+      assert.deepEqual(pollBadges.badgesByPipelineKey.get('task:PROJ-REQ-44'), diagReq44.badge)
+
+      // Reused running pipeline `PROJ-REQ-42` counts ONLY its own worker `ctx-req42-worker` (3 calls, 45k input, 1.5k output) — NEVER double-counting the 1.17M / 9-call parent session or old #351 item_links!
+      assert.equal(diagReq42.badge.llmCalls, 3)
+      assert.equal(diagReq42.badge.totalInputTokens, 45_000)
+      assert.equal(diagReq42.badge.totalOutputTokens, 1_500)
+      assert.equal(diagReq42.badge.reusedSessionCount, 1)
+      assert.deepEqual(diagReq42.badge.reusedPrimaryTaskKeys, ['PROJ-REQ-44'])
+      assert.deepEqual(pollBadges.badgesByPipelineKey.get('task:PROJ-REQ-42'), diagReq42.badge)
+
+      // Reused running pipeline `PROJ-REQ-45` without own worker bill yet stays at 0 calls with `reusedSessionCount = 1`
+      assert.equal(diagReq45.badge.llmCalls, 0)
+      assert.equal(diagReq45.badge.totalInputTokens, 0)
+      assert.equal(diagReq45.badge.tone, 'unavailable')
+      assert.equal(diagReq45.badge.reusedSessionCount, 1)
+      assert.deepEqual(diagReq45.badge.reusedPrimaryTaskKeys, ['PROJ-REQ-44'])
+      assert.deepEqual(pollBadges.badgesByPipelineKey.get('task:PROJ-REQ-45'), diagReq45.badge)
+
+      // Order-invariance determinism check for `annotateSharedSessionsAcrossPipelines`
+      const cloneA: ActivePipelineItem = JSON.parse(JSON.stringify(activeReq42))
+      const cloneB: ActivePipelineItem = JSON.parse(JSON.stringify(activeReq45))
+      for (const n of [...cloneA.relayChain, ...cloneB.relayChain]) {
+        delete n.sharedSession
+        delete n.reusedSession
+        delete n.primaryPipelineKey
+        delete n.primaryTaskKey
+      }
+      const fwd = [JSON.parse(JSON.stringify(cloneA)), JSON.parse(JSON.stringify(cloneB))]
+      const rev = [JSON.parse(JSON.stringify(cloneB)), JSON.parse(JSON.stringify(cloneA))]
+      annotateSharedSessionsAcrossPipelines({ items: [], activePipelines: fwd, completedPipelines: [] })
+      annotateSharedSessionsAcrossPipelines({ items: [], activePipelines: rev, completedPipelines: [] })
+      const fwd45 = fwd.find((p: ActivePipelineItem) => p.pipelineKey === 'task:PROJ-REQ-45')!
+      const rev45 = rev.find((p: ActivePipelineItem) => p.pipelineKey === 'task:PROJ-REQ-45')!
+      assert.equal(
+        fwd45.relayChain.find((n: { chatId: string | null }) => n.chatId === 'chat-lead-351')?.primaryPipelineKey,
+        'task:PROJ-REQ-42'
+      )
+      assert.equal(
+        rev45.relayChain.find((n: { chatId: string | null }) => n.chatId === 'chat-lead-351')?.primaryPipelineKey,
+        'task:PROJ-REQ-42'
+      )
+
+      // Cold-start cache round-trip blast-radius guard: `truncateSnapshotForCache` -> `ensureSafeInboxSnapshot` preserves shared/reused session flags
+      const hydratedSnap = ensureSafeInboxSnapshot(
+        truncateSnapshotForCache({
+          items: aggregated.items,
+          activePipelines: aggregated.activePipelines,
+          completedPipelines: aggregated.completedPipelines,
+          lastSyncedAt: nowMs,
+          pollError: null,
+          partialWarnings: [],
+          pollIntervalSeconds: 15,
+          notificationsEnabled: true
+        })
+      )
+      const hydratedNode42 = hydratedSnap.activePipelines
+        .find((p) => p.pipelineKey === 'task:PROJ-REQ-42')
+        ?.relayChain.find((n) => n.chatId === 'chat-lead-351')
+      assert.equal(hydratedNode42?.reusedSession, true)
+      assert.equal(hydratedNode42?.primaryTaskKey, 'PROJ-REQ-44')
     } finally {
       await env.cleanup()
     }

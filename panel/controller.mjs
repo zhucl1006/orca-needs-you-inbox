@@ -260,8 +260,22 @@ function buildTokenBadgeSignature(badge) {
     badge.hotCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
-    (badge.alerts ?? []).join(',')
+    (badge.alerts ?? []).join(','),
+    badge.reusedSessionCount ?? 0,
+    (badge.reusedPrimaryTaskKeys ?? []).join(',')
   ].join('|')
+}
+
+/**
+ * @param {string | null | undefined} primaryTaskKey
+ * @returns {string}
+ */
+function formatReusedSessionHintText(primaryTaskKey) {
+  const cleanKey =
+    typeof primaryTaskKey === 'string' && primaryTaskKey.trim() ? primaryTaskKey.trim() : ''
+  return cleanKey
+    ? `复用协调会话 · Token 已计入主链路 ${cleanKey}（不重复计费）`
+    : '复用协调会话 · Token 已计入主链路（不重复计费）'
 }
 
 /**
@@ -1742,17 +1756,24 @@ export function createPanelController(options) {
           : ''
       const roundBadge =
         node.round > 1 ? `<span class="node-round">R${node.round}</span>` : ''
+      const reusedHint = node.reusedSession
+        ? formatReusedSessionHintText(node.primaryTaskKey)
+        : ''
+      const reusedBadge = node.reusedSession
+        ? `<span class="node-reused-tag" title="${escapeHtml(reusedHint)}">复用会话</span>`
+        : ''
       const avatarHtml = renderAvatarHtml(node, avatarsByBotId, 'sm')
+      const titleSuffix = reusedHint ? `（${escapeHtml(reusedHint)}）` : ''
 
       return `${arrow}<button
         type="button"
-        class="relay-node ${nodeClass} ${isSelected ? 'is-selected' : ''}"
+        class="relay-node ${nodeClass} ${node.reusedSession ? 'is-reused-session' : ''} ${isSelected ? 'is-selected' : ''}"
         data-action="select-node"
         data-card-key="${escapeHtml(cardKey)}"
         data-node-id="${escapeHtml(node.nodeId)}"
         aria-pressed="${isSelected ? 'true' : 'false'}"
-        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}${typeof node.itemNumber === 'number' ? ` #${node.itemNumber}` : ''}）详情"
-      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${itemNumBadge}${roundBadge}${workerBadgeHtml}${badgeHtml}</button>`
+        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}${typeof node.itemNumber === 'number' ? ` #${node.itemNumber}` : ''}）详情${titleSuffix}"
+      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${itemNumBadge}${roundBadge}${reusedBadge}${workerBadgeHtml}${badgeHtml}</button>`
     })
     return `<div class="relay-chain" role="list">${parts.join('')}</div>`
   }
@@ -2131,6 +2152,9 @@ export function createPanelController(options) {
     const assignmentHtml = node.assignmentSummary
       ? `<div class="inspector-assignment"><span class="inspector-label">承接事项</span><span class="inspector-assignment-text">${escapeHtml(node.assignmentSummary)}</span></div>`
       : ''
+    const reusedSessionHtml = node.reusedSession
+      ? `<div class="inspector-reused-note" role="note">🔗 ${escapeHtml(formatReusedSessionHintText(node.primaryTaskKey))}</div>`
+      : ''
 
     let delegationHtml = ''
     if (node.roleKind === 'bot' && toName) {
@@ -2183,6 +2207,7 @@ export function createPanelController(options) {
           </div>
           ${openChatBtnHtml}
         </div>
+        ${reusedSessionHtml}
         ${assignmentHtml}
         ${delegationHtml}
         ${waitingHtml}
@@ -2656,9 +2681,12 @@ export function createPanelController(options) {
       return ''
     }
     const isOpen = Boolean(openTokenDrawerByCardKey[cardKey])
-    const toneClass = `is-${badge.tone || 'unavailable'}`
+    const hasReusedSessions = (badge.reusedSessionCount ?? 0) > 0
+    const isReusedOnlyZeroCalls =
+      badge.tone === 'unavailable' && (badge.llmCalls ?? 0) === 0 && hasReusedSessions
+    const toneClass = `is-${badge.tone || 'unavailable'}${isReusedOnlyZeroCalls ? ' is-reused-only' : ''}`
     const badgeCacheRate = normalizeFiniteCacheHitRate(badge.cacheHitRate)
-    let label = '⚪ 暂无账单'
+    let label = isReusedOnlyZeroCalls ? '🔗 复用会话 · 已计主链' : '⚪ 暂无账单'
     if (badge.tone === 'danger') {
       const peakStr = formatCompactTokens(badge.peakContextTokens)
       label =
@@ -2680,6 +2708,11 @@ export function createPanelController(options) {
         badgeCacheRate !== null ? ` · ${badgeCacheRate}% 缓存` : ' · 健康'
       label = `🟢 ${badge.llmCalls} 呼${cachePart}`
     }
+    const titleHint = isReusedOnlyZeroCalls
+      ? '复用协调会话 Token 已计入主链路（不重复计费），点击展开诊断详情'
+      : hasReusedSessions
+        ? '点击展开/收起 Token 健康度诊断详情（不含已计入主链路的复用协调会话消耗）'
+        : '点击展开/收起 Token 健康度诊断详情'
 
     return `
       <button
@@ -2689,7 +2722,7 @@ export function createPanelController(options) {
         data-card-key="${escapeHtml(cardKey)}"
         data-pipeline-key="${escapeHtml(pipelineKey)}"
         aria-expanded="${isOpen ? 'true' : 'false'}"
-        title="点击展开/收起 Token 健康度诊断详情"
+        title="${escapeHtml(titleHint)}"
       >
         <span>${escapeHtml(label)}</span>
         <span class="badge-caret" aria-hidden="true">▾</span>
@@ -3612,6 +3645,16 @@ export function createPanelController(options) {
         `
         : ''
 
+    const reusedPrimaryList = Array.isArray(b?.reusedPrimaryTaskKeys)
+      ? b.reusedPrimaryTaskKeys.filter((k) => typeof k === 'string' && k.trim())
+      : []
+    const reusedPrimaryRef =
+      reusedPrimaryList.length > 0 ? ` ${reusedPrimaryList.join(' / ')}` : ''
+    const reusedBannerHtml =
+      (b?.reusedSessionCount ?? 0) > 0
+        ? `<div class="drawer-reused-banner" role="note">🔗 复用协调会话 · 共享父会话 Token 已计入主链路${escapeHtml(reusedPrimaryRef)}（不重复计费），本卡片仅统计当前任务专属节点与 Worker 消耗。</div>`
+        : ''
+
     const degradeBannerHtml =
       isEst || (detail.degradedNodes && detail.degradedNodes.length > 0)
         ? `<div class="degrade-banner">ℹ️ ${escapeHtml(
@@ -3848,6 +3891,7 @@ export function createPanelController(options) {
           </div>
         </div>
 
+        ${reusedBannerHtml}
         ${degradeBannerHtml}
         ${chainTotalsBarHtml}
         ${botBreakdownHtml}

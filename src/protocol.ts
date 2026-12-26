@@ -85,6 +85,10 @@ export type RelayNode = {
   itemStatus?: RelayNodeItemStatus | null
   delegatedFrom?: string | null
   delegatedTo?: string | null
+  sharedSession?: boolean
+  reusedSession?: boolean
+  primaryPipelineKey?: string | null
+  primaryTaskKey?: string | null
 }
 
 export type WorkerPodStatus =
@@ -137,6 +141,8 @@ export type PipelineTokenBadgeSummary = {
   ttlCacheDropCount?: number
   hotCacheBreakCount?: number
   nodeSummaries?: TokenRelayNodeSummary[]
+  reusedSessionCount?: number
+  reusedPrimaryTaskKeys?: string[]
 }
 
 export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break'

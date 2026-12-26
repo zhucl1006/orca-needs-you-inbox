@@ -129,7 +129,9 @@ export function buildTokenBadgeSignature(
     badge.hotCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
-    (badge.alerts ?? []).join(',')
+    (badge.alerts ?? []).join(','),
+    badge.reusedSessionCount ?? 0,
+    (badge.reusedPrimaryTaskKeys ?? []).join(',')
   ].join('|')
 }
 
@@ -1373,10 +1375,51 @@ function computeCacheHitPct(cacheReadTokens: number | null, totalInputTokens: nu
   return Math.round((cacheReadTokens / totalInputTokens) * 1000) / 10
 }
 
+type ReusedSessionBadgeMeta = {
+  reusedSessionCount: number
+  reusedPrimaryTaskKeys: string[]
+}
+
+function extractTargetReusedSessionMeta(
+  chain: readonly RelayNode[] | undefined
+): ReusedSessionBadgeMeta {
+  const seenReusedSessions = new Set<string>()
+  const primaryKeys: string[] = []
+  const seenPrimaryKeys = new Set<string>()
+  for (const node of chain ?? []) {
+    if (node.roleKind !== 'bot' || !node.reusedSession) {
+      continue
+    }
+    const sessionKey = stripSessionPrefix(node.chatId) ?? `node:${node.nodeId}`
+    seenReusedSessions.add(sessionKey)
+    if (typeof node.primaryTaskKey === 'string' && node.primaryTaskKey.trim()) {
+      const cleanKey = node.primaryTaskKey.trim()
+      if (!seenPrimaryKeys.has(cleanKey)) {
+        seenPrimaryKeys.add(cleanKey)
+        primaryKeys.push(cleanKey)
+      }
+    }
+  }
+  return {
+    reusedSessionCount: seenReusedSessions.size,
+    reusedPrimaryTaskKeys: primaryKeys
+  }
+}
+
 function aggregateBadgeFromSummaries(
   pipelineKey: string,
-  items: readonly SessionSummaryWithNode[]
+  items: readonly SessionSummaryWithNode[],
+  reusedMeta?: ReusedSessionBadgeMeta
 ): PipelineTokenBadgeSummary {
+  const reusedSpread =
+    reusedMeta && reusedMeta.reusedSessionCount > 0
+      ? {
+          reusedSessionCount: reusedMeta.reusedSessionCount,
+          ...(reusedMeta.reusedPrimaryTaskKeys.length > 0
+            ? { reusedPrimaryTaskKeys: reusedMeta.reusedPrimaryTaskKeys }
+            : {})
+        }
+      : {}
   const valid = items.filter(
     (it) => it.summary.quality !== 'unavailable' && it.summary.llmCalls > 0
   )
@@ -1401,7 +1444,8 @@ function aggregateBadgeFromSummaries(
       spikeCount: 0,
       isEstimated: false,
       alerts: [],
-      nodeSummaries: []
+      nodeSummaries: [],
+      ...reusedSpread
     }
   }
 
@@ -1636,7 +1680,8 @@ function aggregateBadgeFromSummaries(
     spikeCount,
     isEstimated,
     alerts,
-    nodeSummaries
+    nodeSummaries,
+    ...reusedSpread
   }
 }
 
@@ -2097,7 +2142,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
         for (let chainIdx = 0; chainIdx < chain.length; chainIdx++) {
           const node = chain[chainIdx]
-          if (node.roleKind !== 'bot') {
+          if (node.roleKind !== 'bot' || node.reusedSession) {
             continue
           }
           let uid: string | null = null
@@ -2236,7 +2281,7 @@ export function createTokenDiagnosticsEngine(deps: {
     }
     const homeSessionIdsToQuery = new Set<string>()
     for (const node of chain) {
-      if (node.roleKind !== 'bot') continue
+      if (node.roleKind !== 'bot' || node.reusedSession) continue
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) continue
@@ -2308,6 +2353,9 @@ export function createTokenDiagnosticsEngine(deps: {
         round: node.round || 1,
         hopOrder: i
       })
+      if (node.reusedSession) {
+        continue
+      }
       const dbInfo = botRowsFromDb.get(node.nodeId)
       const chatId = stripSessionPrefix(node.chatId) ?? dbInfo?.chatId ?? null
       if (!chatId) {
@@ -3560,11 +3608,12 @@ export function createTokenDiagnosticsEngine(deps: {
           break
         }
         try {
+          const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
           const { candidates } = await resolveSessionsForTarget(target)
           if (candidates.length === 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
-              aggregateBadgeFromSummaries(target.pipelineKey, [])
+              aggregateBadgeFromSummaries(target.pipelineKey, [], reusedMeta)
             )
             continue
           }
@@ -3607,7 +3656,7 @@ export function createTokenDiagnosticsEngine(deps: {
           if (summaryItems.length > 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
-              aggregateBadgeFromSummaries(target.pipelineKey, summaryItems)
+              aggregateBadgeFromSummaries(target.pipelineKey, summaryItems, reusedMeta)
             )
           }
         } catch {
@@ -3628,6 +3677,7 @@ export function createTokenDiagnosticsEngine(deps: {
     },
 
     async diagnosePipeline(target: TokenPipelineTarget): Promise<PipelineTokenDiagnosisDetail> {
+      const reusedMeta = extractTargetReusedSessionMeta(target.relayChain)
       const { candidates } = await resolveSessionsForTarget(target)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
       const evaluations: SessionEvaluation[] = []
@@ -3648,7 +3698,8 @@ export function createTokenDiagnosticsEngine(deps: {
           summary: e.summary,
           nodeLabel: e.candidate.nodeLabel,
           affiliation: e.candidate.affiliation
-        }))
+        })),
+        reusedMeta
       )
 
       const sourcesSet = new Set<string>()
