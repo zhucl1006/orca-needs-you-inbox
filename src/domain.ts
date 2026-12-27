@@ -398,6 +398,8 @@ export type RawWorktreeAgent = {
   orcaSessionId?: unknown
   parentPaneKey?: unknown
   state?: unknown
+  interrupted?: unknown
+  outcome?: unknown
   agentType?: unknown
   prompt?: unknown
   taskTitle?: unknown
@@ -423,6 +425,8 @@ export type RawWorktreeEntry = {
   displayName?: unknown
   isArchived?: unknown
   status?: unknown
+  liveTerminalCount?: unknown
+  hasAttachedPty?: unknown
   preview?: unknown
   lastActivityAt?: unknown
   createdAt?: unknown
@@ -3019,7 +3023,7 @@ function itemStageOrderRank(rawStatus: unknown): number {
 }
 
 export function buildRelayChain(params: {
-  currentBot: { id: string; name: string }
+  currentBot: { id: string | null; name: string }
   currentChatId: string | null
   isWaitingOwner: boolean
   isTailWorking?: boolean
@@ -3389,7 +3393,9 @@ export function buildRelayChain(params: {
     if (params.currentChatId && !isCurrentChatHome) {
       clusterItemsByChatId.set(params.currentChatId, params.currentRawItem)
     }
-    clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+    if (params.currentBot.id) {
+      clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+    }
   }
 
   const isPodLinkedToRawItem = (rawItem: RawBotItem): boolean => {
@@ -3574,8 +3580,8 @@ export function buildRelayChain(params: {
     const isLatestForBot =
       hop.roleKind !== 'bot' || !hop.botId || latestHopIdxByBotId.get(hop.botId) === idx
     let chatAvailable = false
-    if (hop.roleKind === 'bot' && hop.chatId) {
-      if (hop.botId && params.fetchedChatsBotIds.has(hop.botId)) {
+    if (hop.roleKind === 'bot' && hop.botId && hop.chatId) {
+      if (params.fetchedChatsBotIds.has(hop.botId)) {
         chatAvailable = params.openChatIdsByBotId.get(hop.botId)?.has(hop.chatId) ?? false
       } else {
         chatAvailable = Boolean(params.currentChatId && hop.chatId === params.currentChatId)
@@ -3598,7 +3604,9 @@ export function buildRelayChain(params: {
     const hasRunningPod = hopPods.some((p) => p.status === 'running')
     const isLatestHopForChat = Boolean(hop.chatId && latestHopIdxByChatId.get(hop.chatId) === idx)
     const isCurrentBotLatestHop = Boolean(
-      isLatestForBot && hop.botId === params.currentBot.id
+      hop.roleKind === 'bot' &&
+        isLatestForBot &&
+        (params.currentBot.id ? hop.botId === params.currentBot.id : !hop.botId && isLastHop)
     )
     const hasWorkingSession = Boolean(
       hop.roleKind === 'bot' &&
@@ -3761,7 +3769,7 @@ export function buildRelayChain(params: {
     const delegatedTo = idx < hops.length - 1 ? hops[idx + 1].displayName : null
 
     return {
-      nodeId: `${hop.botId ?? 'origin'}:${idx}`,
+      nodeId: `${hop.roleKind === 'owner' ? 'origin' : (hop.botId ?? 'worker')}:${idx}`,
       roleKind: hop.roleKind,
       botId: hop.botId,
       displayName: hop.displayName,
@@ -5843,9 +5851,17 @@ export function aggregateDualZoneState(params: {
 
   for (const group of orphanPodsByGroup.values()) {
     const head = group[0]
-    const bot = head.botId
-      ? botsById.get(head.botId) ?? { id: head.botId, name: head.botName ?? head.botId }
-      : { id: head.botName ?? 'worker', name: head.botName ?? 'Worker' }
+    const matchedHeadBot = head.botId
+      ? botsById.get(head.botId) ?? botsByNameLower.get(head.botId.toLowerCase()) ?? null
+      : head.botName
+        ? botsByNameLower.get(head.botName.toLowerCase()) ?? null
+        : null
+    const realHeadBotId =
+      matchedHeadBot?.id ??
+      (botsById.size === 0 && head.botId && head.botId.toLowerCase() !== 'worker'
+        ? head.botId
+        : null)
+    const displayHeadBotName = matchedHeadBot?.name ?? head.botName ?? 'Worker'
     const chatId = head.parentChatId ?? head.agentChatId
     const isHome = isChatHome(chatId, undefined, chatLookup)
     const chatTitle = !isHome && chatId ? chatTitleByChatId.get(chatId) ?? '' : ''
@@ -5926,7 +5942,7 @@ export function aggregateDualZoneState(params: {
     const pipelineKey = extractPipelineKey({
       taskKey,
       threadId,
-      botId: bot.id,
+      botId: realHeadBotId ?? 'standalone',
       chatId,
       fallbackId: head.pod.podId
     })
@@ -5943,7 +5959,7 @@ export function aggregateDualZoneState(params: {
     const hasRunningPod = group.some((g) => g.pod.status === 'running')
 
     const relayChain = buildRelayChain({
-      currentBot: { id: bot.id, name: bot.name },
+      currentBot: { id: realHeadBotId, name: displayHeadBotName },
       currentChatId: chatId,
       isWaitingOwner: false,
       isTailWorking: hasRunningPod,
@@ -5970,8 +5986,8 @@ export function aggregateDualZoneState(params: {
       taskKey,
       title,
       status: hasRunningPod ? 'worker_running' : 'waiting',
-      currentBotId: bot.id,
-      currentBotName: bot.name,
+      currentBotId: realHeadBotId ?? '',
+      currentBotName: displayHeadBotName,
       currentChatId: chatId,
       itemNumber: null,
       relayChain,
@@ -6274,35 +6290,67 @@ export function aggregateDualZoneState(params: {
     }
 
     const worktreeBotBySessionId = new Map<string, RawBotSummary>()
+    const sharedOrMainWorktreeIds = new Set<string>()
     for (const entry of params.worktrees) {
       if (!entry || typeof entry !== 'object') continue
+      const cleanEntryWtId =
+        typeof entry.worktreeId === 'string' && entry.worktreeId.trim()
+          ? entry.worktreeId.trim()
+          : null
+      if (
+        cleanEntryWtId &&
+        (entry.isMainWorktree === true ||
+          entry.botHome === true ||
+          normalizeWorkspaceKind(entry.workspaceKind) === 'folder-workspace' ||
+          cleanEntryWtId.startsWith('folder:'))
+      ) {
+        sharedOrMainWorktreeIds.add(cleanEntryWtId)
+      }
       const rawBot = typeof entry.bot === 'string' ? entry.bot.trim() : ''
       const matchedBot = rawBot
         ? botsById.get(rawBot) ?? botsByNameLower.get(rawBot.toLowerCase()) ?? null
         : null
       const agents = Array.isArray(entry.agents) ? entry.agents : []
-      const hasLiveAgent = agents.some((a) => a && typeof a === 'object' && mapAgentStateToPodStatus(a.state) !== null)
-      if (hasLiveAgent && typeof entry.worktreeId === 'string' && entry.worktreeId.trim()) {
-        activeWorktreeIds.add(entry.worktreeId.trim())
-      }
-      if (!matchedBot) continue
+      let hasLiveAgent = false
       for (const a of agents) {
         if (!a || typeof a !== 'object') continue
         const sid =
           typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
             ? normalizeChatId(a.orcaSessionId)
             : extractChatIdFromPaneKey(a.paneKey)
-        if (sid && !worktreeBotBySessionId.has(sid)) {
-          worktreeBotBySessionId.set(sid, matchedBot)
-        }
         const parentSid = extractChatIdFromPaneKey(a.parentPaneKey)
-        if (parentSid && !worktreeBotBySessionId.has(parentSid)) {
-          worktreeBotBySessionId.set(parentSid, matchedBot)
+        if (mapAgentStateToPodStatus(a.state) !== null) {
+          hasLiveAgent = true
+          if (sid) activeSessionIds.add(sid)
+          const liveDispMeta = extractAgentDispatchMeta(a)
+          if (liveDispMeta.dispatchRef) {
+            activeOrUpperDispatchRefs.add(liveDispMeta.dispatchRef)
+          }
+          const liveTaskTitle = typeof a.taskTitle === 'string' ? a.taskTitle.trim() : ''
+          const liveTk = extractTaskKey(liveTaskTitle)
+          if (liveTk) {
+            activeOrUpperTaskKeys.add(liveTk)
+          }
         }
+        if (matchedBot) {
+          if (sid && !worktreeBotBySessionId.has(sid)) {
+            worktreeBotBySessionId.set(sid, matchedBot)
+          }
+          if (parentSid && !worktreeBotBySessionId.has(parentSid)) {
+            worktreeBotBySessionId.set(parentSid, matchedBot)
+          }
+        }
+      }
+      if (hasLiveAgent && cleanEntryWtId) {
+        activeWorktreeIds.add(cleanEntryWtId)
+      }
+      if (cleanEntryWtId && agents.length > 1) {
+        sharedOrMainWorktreeIds.add(cleanEntryWtId)
       }
     }
 
     type StandaloneSeed = {
+      source: 'sqlite' | 'worktree' | 'inbox'
       dispatchRef: string | null
       followUpOfDispatchRef: string | null
       taskId: string | null
@@ -6331,12 +6379,15 @@ export function aggregateDualZoneState(params: {
       rawBotName: string | null | undefined,
       coordChatId: string | null
     ): { botId: string | null; botName: string | null } => {
-      if (rawBotId) {
-        const b = botsById.get(rawBotId) ?? botsByNameLower.get(rawBotId.toLowerCase())
+      const cleanRawId = typeof rawBotId === 'string' && rawBotId.trim() ? rawBotId.trim() : null
+      const cleanRawName =
+        typeof rawBotName === 'string' && rawBotName.trim() ? rawBotName.trim() : null
+      if (cleanRawId) {
+        const b = botsById.get(cleanRawId) ?? botsByNameLower.get(cleanRawId.toLowerCase())
         if (b) return { botId: b.id, botName: b.name }
       }
-      if (rawBotName) {
-        const b = botsByNameLower.get(rawBotName.toLowerCase())
+      if (cleanRawName) {
+        const b = botsByNameLower.get(cleanRawName.toLowerCase())
         if (b) return { botId: b.id, botName: b.name }
       }
       if (coordChatId) {
@@ -6345,9 +6396,13 @@ export function aggregateDualZoneState(params: {
         const wtBot = worktreeBotBySessionId.get(coordChatId)
         if (wtBot) return { botId: wtBot.id, botName: wtBot.name }
       }
+      const fallbackRealBotId =
+        botsById.size === 0 && cleanRawId && cleanRawId.toLowerCase() !== 'worker'
+          ? cleanRawId
+          : null
       return {
-        botId: rawBotId ?? null,
-        botName: rawBotName ?? rawBotId ?? null
+        botId: fallbackRealBotId,
+        botName: cleanRawName ?? cleanRawId ?? null
       }
     }
 
@@ -6360,12 +6415,11 @@ export function aggregateDualZoneState(params: {
       if (!dispatchRef) continue
       const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : 'done'
       if (
-        rawStatus === 'failed' ||
-        rawStatus === 'error' ||
-        rawStatus === 'dispatched' ||
-        rawStatus === 'in_progress' ||
-        rawStatus === 'ready' ||
-        rawStatus === 'blocked'
+        rawStatus !== 'done' &&
+        rawStatus !== 'completed' &&
+        rawStatus !== 'succeeded' &&
+        rawStatus !== 'canceled' &&
+        rawStatus !== 'cancelled'
       ) {
         continue
       }
@@ -6408,7 +6462,17 @@ export function aggregateDualZoneState(params: {
         rawTaskTitle ||
         coordinatorTitle ||
         '独立任务已完成'
+      const cleanSeedWtId =
+        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
+      const seedWorkspaceKind = rec.workspaceKind ?? 'worktree'
+      if (
+        cleanSeedWtId &&
+        (seedWorkspaceKind === 'folder-workspace' || cleanSeedWtId.startsWith('folder:'))
+      ) {
+        sharedOrMainWorktreeIds.add(cleanSeedWtId)
+      }
       seeds.push({
+        source: 'sqlite',
         dispatchRef,
         followUpOfDispatchRef: normalizeDispatchRef(rec.followUpOfDispatchId),
         taskId: typeof rec.taskId === 'string' && rec.taskId.trim() ? rec.taskId.trim() : null,
@@ -6428,16 +6492,15 @@ export function aggregateDualZoneState(params: {
           MAX_DISPLAY_NAME_CHARS
         ),
         branch: rawBranch ? truncateSingleLine(rawBranch, MAX_BRANCH_CHARS) : null,
-        worktreeId:
-          typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null,
-        workspaceKind: rec.workspaceKind ?? 'worktree',
+        worktreeId: cleanSeedWtId,
+        workspaceKind: seedWorkspaceKind,
         startedAt,
         completedAt,
         externalLinks: extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? ''])
       })
     }
 
-    // Source B: Settled standalone task/worker entries in `worktree ps` (excluding idle chats)
+    // Source B: Settled standalone task/worker entries in `worktree ps` (excluding idle/interrupted chats)
     for (let wIdx = 0; wIdx < params.worktrees.length; wIdx++) {
       const entry = params.worktrees[wIdx]
       if (!entry || typeof entry !== 'object') continue
@@ -6480,13 +6543,18 @@ export function aggregateDualZoneState(params: {
         typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
       const workspaceKind = normalizeWorkspaceKind(entry.workspaceKind)
       const isMainWt = entry.isMainWorktree === true
-      const hasExternalTracker = Boolean(
-        linked.externalLinks.length > 0 ||
-          entry.linkedPR ||
-          entry.linkedIssue ||
-          entry.linkedGitLabMR ||
-          entry.linkedGitLabIssue
-      )
+      const entryStatus =
+        typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : ''
+      const liveTerminalCount =
+        typeof entry.liveTerminalCount === 'number' && Number.isFinite(entry.liveTerminalCount)
+          ? entry.liveTerminalCount
+          : 0
+      const isUserActiveWorkspace =
+        entryStatus === 'active' ||
+        entryStatus === 'working' ||
+        liveTerminalCount > 0 ||
+        entry.hasAttachedPty === true ||
+        workspaceKind === 'folder-workspace'
 
       for (let aIdx = 0; aIdx < agents.length; aIdx++) {
         const agent = agents[aIdx]
@@ -6496,6 +6564,9 @@ export function aggregateDualZoneState(params: {
           agent.mainAgent && typeof agent.mainAgent === 'object'
             ? (agent.mainAgent as Record<string, unknown>)
             : null
+        if (agent.interrupted === true || mainObj?.interrupted === true) {
+          continue
+        }
         const mainState =
           typeof mainObj?.state === 'string' ? mainObj.state.trim().toLowerCase() : ''
         const isExplicitlyDone =
@@ -6507,11 +6578,23 @@ export function aggregateDualZoneState(params: {
 
         const mainOutcome =
           typeof mainObj?.outcome === 'string' ? mainObj.outcome.trim().toLowerCase() : ''
-        if (mainOutcome === 'failed' || mainOutcome === 'error') {
+        const agentOutcome =
+          typeof agent.outcome === 'string' ? agent.outcome.trim().toLowerCase() : ''
+        const effectiveOutcome = mainOutcome || agentOutcome
+        if (
+          effectiveOutcome === 'failed' ||
+          effectiveOutcome === 'failure' ||
+          effectiveOutcome === 'error' ||
+          effectiveOutcome === 'abandoned' ||
+          effectiveOutcome === 'stopped' ||
+          effectiveOutcome === 'interrupted'
+        ) {
           continue
         }
         const status: CompletedPipelineStatus =
-          mainOutcome === 'canceled' || mainOutcome === 'cancelled' ? 'canceled' : 'done'
+          effectiveOutcome === 'canceled' || effectiveOutcome === 'cancelled'
+            ? 'canceled'
+            : 'done'
 
         const dispatchMeta = extractAgentDispatchMeta(agent)
         const agentChatId =
@@ -6537,21 +6620,19 @@ export function aggregateDualZoneState(params: {
         )
 
         const rawTaskTitle = typeof agent.taskTitle === 'string' ? agent.taskTitle.trim() : ''
+        // AC-3: without explicit dispatch credentials, reject main/folder/user-active workspaces
+        // and reject plain manual interactive chats that only happen to sit on a named feature branch or PR.
+        if (!hasDispatchCredential && (isMainWt || isUserActiveWorkspace || !rawTaskTitle)) {
+          continue
+        }
         const conversationName =
           typeof agent.conversationName === 'string' ? agent.conversationName.trim() : ''
         const taskKey =
           extractTaskKey(
             rawTaskTitle,
             hasDispatchCredential ? conversationName : '',
-            entryDisplayName
-          ) ?? extractBranchTaskKey(rawBranch)
-        const isDedicatedChildTaskWorktree =
-          !isMainWt && Boolean(rawTaskTitle || taskKey || hasExternalTracker)
-
-        // AC-3: strictly reject pure idle casual chats (main worktree chats or child scratch chats without dispatch/task signals)
-        if (!hasDispatchCredential && !isDedicatedChildTaskWorktree) {
-          continue
-        }
+            hasDispatchCredential ? entryDisplayName : ''
+          ) ?? (hasDispatchCredential || rawTaskTitle ? extractBranchTaskKey(rawBranch) : null)
 
         const completedAt = toEpochMs(
           agent.updatedAt,
@@ -6586,6 +6667,7 @@ export function aggregateDualZoneState(params: {
             ? agent.lastAssistantMessage.trim()
             : null
         seeds.push({
+          source: 'worktree',
           dispatchRef: dispatchMeta.dispatchRef,
           followUpOfDispatchRef: null,
           taskId: null,
@@ -6649,7 +6731,14 @@ export function aggregateDualZoneState(params: {
       const payloadObj = normalizeMessagePayload(msg.payload)
       const rawOutcome =
         typeof payloadObj?.outcome === 'string' ? payloadObj.outcome.trim().toLowerCase() : ''
-      if (rawOutcome === 'failed' || rawOutcome === 'stopped' || rawOutcome === 'error') {
+      if (
+        rawOutcome === 'failed' ||
+        rawOutcome === 'failure' ||
+        rawOutcome === 'stopped' ||
+        rawOutcome === 'abandoned' ||
+        rawOutcome === 'interrupted' ||
+        rawOutcome === 'error'
+      ) {
         continue
       }
       const status: CompletedPipelineStatus =
@@ -6675,13 +6764,19 @@ export function aggregateDualZoneState(params: {
       const taskKey = extractTaskKey(rawSubject)
       const msgLinks = extractExternalLinks(undefined, [rawSubject, rawBody])
 
-      // Try enriching existing Source A/B seed first
-      const matchedExisting = seeds.filter(
-        (s) =>
+      // Try enriching existing Source A/B seed first (never across conflicting taskKey/taskId/runId)
+      const matchedExisting = seeds.filter((s) => {
+        if (taskKey && s.taskKey && s.taskKey !== taskKey) return false
+        if (taskId && s.taskId && s.taskId !== taskId) return false
+        if (runId && s.runId && s.runId !== runId && (!taskKey || s.taskKey !== taskKey)) {
+          return false
+        }
+        return Boolean(
           (dispatchRef && s.dispatchRef === dispatchRef) ||
-          (taskId && s.taskId === taskId) ||
-          (taskKey && s.taskKey === taskKey && (!runId || !s.runId || s.runId === runId))
-      )
+            (taskId && s.taskId === taskId) ||
+            (taskKey && s.taskKey === taskKey)
+        )
+      })
       if (matchedExisting.length > 0) {
         for (const s of matchedExisting) {
           if (!s.taskKey && taskKey) s.taskKey = taskKey
@@ -6720,6 +6815,7 @@ export function aggregateDualZoneState(params: {
         !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
       const titleCandidate = rawSubject || coordinatorTitle || rawBody || '独立任务已完成'
       seeds.push({
+        source: 'inbox',
         dispatchRef,
         followUpOfDispatchRef: null,
         taskId,
@@ -6765,16 +6861,72 @@ export function aggregateDualZoneState(params: {
       ) {
         return false
       }
-      if (s.worktreeId && activeWorktreeIds.has(s.worktreeId)) {
+      if (s.assigneeSessionId && activeSessionIds.has(s.assigneeSessionId)) {
         return false
       }
-      if (s.assigneeSessionId && activeSessionIds.has(s.assigneeSessionId)) {
+      const hasExplicitSettledDispatch = Boolean(
+        s.source !== 'worktree' && (s.dispatchRef || s.taskId || s.assigneeSessionId)
+      )
+      if (!hasExplicitSettledDispatch && s.worktreeId && activeWorktreeIds.has(s.worktreeId)) {
         return false
       }
       return true
     })
 
     if (eligibleSeeds.length > 0) {
+      // Detect shared worktrees referenced by multiple distinct tasks/dispatches
+      const wtIdentities = new Map<
+        string,
+        {
+          taskKeys: Set<string>
+          taskIds: Set<string>
+          runIds: Set<string>
+          dispatchRefs: Set<string>
+          followUpRefs: Set<string>
+        }
+      >()
+      for (const s of eligibleSeeds) {
+        if (!s.worktreeId || s.worktreeId.startsWith('wt:')) continue
+        let info = wtIdentities.get(s.worktreeId)
+        if (!info) {
+          info = {
+            taskKeys: new Set(),
+            taskIds: new Set(),
+            runIds: new Set(),
+            dispatchRefs: new Set(),
+            followUpRefs: new Set()
+          }
+          wtIdentities.set(s.worktreeId, info)
+        }
+        if (s.taskKey) info.taskKeys.add(s.taskKey)
+        if (s.taskId) info.taskIds.add(s.taskId)
+        if (s.runId) info.runIds.add(s.runId)
+        if (s.dispatchRef) info.dispatchRefs.add(s.dispatchRef)
+        if (s.followUpOfDispatchRef) info.followUpRefs.add(s.followUpOfDispatchRef)
+      }
+      for (const [wtId, info] of wtIdentities.entries()) {
+        if (info.taskKeys.size > 1 || info.taskIds.size > 1 || info.runIds.size > 1) {
+          sharedOrMainWorktreeIds.add(wtId)
+          continue
+        }
+        if (info.dispatchRefs.size > 1 && info.taskKeys.size === 0 && info.taskIds.size === 0) {
+          const allLinkedByFollowUp = Array.from(info.dispatchRefs).every(
+            (dr, idx) =>
+              idx === 0 ||
+              info.followUpRefs.has(dr) ||
+              eligibleSeeds.some(
+                (es) =>
+                  es.worktreeId === wtId &&
+                  es.dispatchRef === dr &&
+                  Boolean(es.followUpOfDispatchRef && info.dispatchRefs.has(es.followUpOfDispatchRef))
+              )
+          )
+          if (!allLinkedByFollowUp) {
+            sharedOrMainWorktreeIds.add(wtId)
+          }
+        }
+      }
+
       const parentIdx = eligibleSeeds.map((_, i) => i)
       const findSeedRoot = (x: number): number => {
         let cur = x
@@ -6784,15 +6936,78 @@ export function aggregateDualZoneState(params: {
         }
         return cur
       }
-      const unionSeeds = (a: number, b: number): void => {
+      const collectRootSeeds = (root: number): StandaloneSeed[] => {
+        const out: StandaloneSeed[] = []
+        for (let i = 0; i < eligibleSeeds.length; i++) {
+          if (findSeedRoot(i) === root) out.push(eligibleSeeds[i])
+        }
+        return out
+      }
+      const hasConflictingIdentity = (
+        a: number,
+        b: number,
+        mode: 'strong' | 'worktree'
+      ): boolean => {
         const ra = findSeedRoot(a)
         const rb = findSeedRoot(b)
-        if (ra !== rb) parentIdx[rb] = ra
+        if (ra === rb) return false
+        const groupA = collectRootSeeds(ra)
+        const groupB = collectRootSeeds(rb)
+        const tksA = new Set(groupA.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
+        const tksB = new Set(groupB.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
+        if (tksA.size > 0 && tksB.size > 0) {
+          const hasCommonTk = Array.from(tksA).some((tk) => tksB.has(tk))
+          if (!hasCommonTk) return true
+        }
+        const shareCommonTk =
+          tksA.size > 0 && tksB.size > 0 && Array.from(tksA).some((tk) => tksB.has(tk))
+        if (!shareCommonTk) {
+          const tidsA = new Set(groupA.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
+          const tidsB = new Set(groupB.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
+          if (tidsA.size > 0 && tidsB.size > 0) {
+            const hasCommonTid = Array.from(tidsA).some((tid) => tidsB.has(tid))
+            if (!hasCommonTid) return true
+          }
+          if (mode === 'worktree') {
+            const ridsA = new Set(groupA.map((s) => s.runId).filter((v): v is string => Boolean(v)))
+            const ridsB = new Set(groupB.map((s) => s.runId).filter((v): v is string => Boolean(v)))
+            if (ridsA.size > 0 && ridsB.size > 0) {
+              const hasCommonRid = Array.from(ridsA).some((rid) => ridsB.has(rid))
+              if (!hasCommonRid) return true
+            }
+            const dispsA = new Set(
+              groupA.map((s) => s.dispatchRef).filter((v): v is string => Boolean(v))
+            )
+            const dispsB = new Set(
+              groupB.map((s) => s.dispatchRef).filter((v): v is string => Boolean(v))
+            )
+            if (dispsA.size > 0 && dispsB.size > 0) {
+              const shareDispOrFollow =
+                Array.from(dispsA).some((d) => dispsB.has(d)) ||
+                groupA.some(
+                  (s) => Boolean(s.followUpOfDispatchRef && dispsB.has(s.followUpOfDispatchRef))
+                ) ||
+                groupB.some(
+                  (s) => Boolean(s.followUpOfDispatchRef && dispsA.has(s.followUpOfDispatchRef))
+                )
+              if (!shareDispOrFollow) return true
+            }
+          }
+        }
+        return false
+      }
+      const unionSeeds = (a: number, b: number, mode: 'strong' | 'worktree' = 'strong'): void => {
+        const ra = findSeedRoot(a)
+        const rb = findSeedRoot(b)
+        if (ra !== rb && !hasConflictingIdentity(ra, rb, mode)) {
+          parentIdx[rb] = ra
+        }
       }
 
       const byDispatch = new Map<string, number>()
       const byTaskId = new Map<string, number>()
       const byTaskKey = new Map<string, number>()
+      const byAssigneeSession = new Map<string, number>()
       const byWorktree = new Map<string, number>()
       for (let i = 0; i < eligibleSeeds.length; i++) {
         const s = eligibleSeeds[i]
@@ -6808,15 +7023,32 @@ export function aggregateDualZoneState(params: {
           if (byTaskKey.has(s.taskKey)) unionSeeds(byTaskKey.get(s.taskKey)!, i)
           else byTaskKey.set(s.taskKey, i)
         }
-        if (s.worktreeId) {
-          if (byWorktree.has(s.worktreeId)) unionSeeds(byWorktree.get(s.worktreeId)!, i)
-          else byWorktree.set(s.worktreeId, i)
+        if (s.assigneeSessionId) {
+          if (byAssigneeSession.has(s.assigneeSessionId)) {
+            unionSeeds(byAssigneeSession.get(s.assigneeSessionId)!, i)
+          } else {
+            byAssigneeSession.set(s.assigneeSessionId, i)
+          }
         }
       }
       for (let i = 0; i < eligibleSeeds.length; i++) {
         const followRef = eligibleSeeds[i].followUpOfDispatchRef
         if (followRef && byDispatch.has(followRef)) {
           unionSeeds(byDispatch.get(followRef)!, i)
+        }
+      }
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const s = eligibleSeeds[i]
+        if (
+          s.worktreeId &&
+          !s.worktreeId.startsWith('wt:') &&
+          !sharedOrMainWorktreeIds.has(s.worktreeId)
+        ) {
+          if (byWorktree.has(s.worktreeId)) {
+            unionSeeds(byWorktree.get(s.worktreeId)!, i, 'worktree')
+          } else {
+            byWorktree.set(s.worktreeId, i)
+          }
         }
       }
 
@@ -6826,6 +7058,13 @@ export function aggregateDualZoneState(params: {
         const list = seedGroups.get(r) ?? []
         list.push(eligibleSeeds[i])
         seedGroups.set(r, list)
+      }
+      const coordChatGroupCounts = new Map<string, number>()
+      for (const group of seedGroups.values()) {
+        const coordChat = group.find((s) => s.coordinatorChatId)?.coordinatorChatId ?? null
+        if (coordChat && !isChatHome(coordChat, undefined, chatLookup)) {
+          coordChatGroupCounts.set(coordChat, (coordChatGroupCounts.get(coordChat) ?? 0) + 1)
+        }
       }
 
       for (const group of seedGroups.values()) {
@@ -6878,15 +7117,20 @@ export function aggregateDualZoneState(params: {
         }
 
         const botSeed = sortedGroup.find((s) => s.botId) ?? latest
-        const bot = botSeed.botId
-          ? botsById.get(botSeed.botId) ?? {
-              id: botSeed.botId,
-              name: botSeed.botName ?? botSeed.botId
-            }
-          : {
-              id: botSeed.botName ?? 'worker',
-              name: botSeed.botName ?? 'Worker'
-            }
+        const matchedRealBot = botSeed.botId
+          ? botsById.get(botSeed.botId) ?? botsByNameLower.get(botSeed.botId.toLowerCase()) ?? null
+          : botSeed.botName
+            ? botsByNameLower.get(botSeed.botName.toLowerCase()) ?? null
+            : null
+        const realBotId =
+          matchedRealBot?.id ??
+          (botsById.size === 0 && botSeed.botId && botSeed.botId.toLowerCase() !== 'worker'
+            ? botSeed.botId
+            : null)
+        const displayBotName =
+          matchedRealBot?.name ??
+          botSeed.botName ??
+          (latest.agentName && latest.agentName !== 'worker' ? latest.agentName : 'Worker')
 
         const threadId = events.find((e) => e.threadId)?.threadId ?? null
         const fallbackAnchor =
@@ -6895,12 +7139,20 @@ export function aggregateDualZoneState(params: {
           sortedGroup.find((s) => s.worktreeId)?.worktreeId ??
           sortedGroup.find((s) => s.assigneeSessionId)?.assigneeSessionId ??
           `standalone:${groupCompletedAt}`
+        const isSharedCoordChatAcrossStandalone = Boolean(
+          !isCoordHome &&
+            coordinatorChatId &&
+            (coordChatGroupCounts.get(coordinatorChatId) ?? 0) > 1
+        )
         const pipelineKey = extractPipelineKey({
           taskKey: groupTaskKey,
           threadId,
-          botId: bot.id,
-          chatId: !isCoordHome ? coordinatorChatId : null,
-          fallbackId: fallbackAnchor
+          botId: realBotId ?? 'standalone',
+          chatId: !isCoordHome && !isSharedCoordChatAcrossStandalone ? coordinatorChatId : null,
+          fallbackId:
+            isSharedCoordChatAcrossStandalone && coordinatorChatId
+              ? `${coordinatorChatId}:${fallbackAnchor}`
+              : fallbackAnchor
         })
         if (
           upperPipelineKeys.has(pipelineKey) ||
@@ -6924,17 +7176,26 @@ export function aggregateDualZoneState(params: {
         const closeNote = sortedGroup.find((s) => s.closeNote)?.closeNote ?? null
 
         // Deduplicate worker pods within the standalone task group
+        const dispatchByAssigneeInGroup = new Map<string, string>()
+        for (const s of sortedGroup) {
+          if (s.assigneeSessionId && s.dispatchRef && !dispatchByAssigneeInGroup.has(s.assigneeSessionId)) {
+            dispatchByAssigneeInGroup.set(s.assigneeSessionId, s.dispatchRef)
+          }
+        }
         const podRecByKey = new Map<string, WorktreePodRecord>()
         for (const s of [...sortedGroup].reverse()) {
+          const canonicalDisp =
+            s.dispatchRef ??
+            (s.assigneeSessionId ? dispatchByAssigneeInGroup.get(s.assigneeSessionId) ?? null : null)
           const podDedupKey =
-            (s.dispatchRef ? `disp:${s.dispatchRef}` : null) ??
+            (canonicalDisp ? `disp:${canonicalDisp}` : null) ??
             (s.assigneeSessionId ? `sess:${s.assigneeSessionId}` : null) ??
             (s.worktreeId ? `wt:${s.worktreeId}` : null) ??
             `seed:${s.completedAt}:${s.titleCandidate}`
           const podStatus: WorkerPodStatus =
             groupStatus === 'canceled' ? 'stopped' : 'completed'
           const podId =
-            (s.dispatchRef ? `dispatch:${s.dispatchRef}` : null) ??
+            (canonicalDisp ? `dispatch:${canonicalDisp}` : null) ??
             (s.assigneeSessionId ? `session:${s.assigneeSessionId}` : null) ??
             (s.worktreeId ? `wt:${s.worktreeId}` : podDedupKey)
           const existing = podRecByKey.get(podDedupKey)
@@ -6949,8 +7210,8 @@ export function aggregateDualZoneState(params: {
               taskSummary: s.summaryCandidate || existing?.pod.taskSummary || cleanTitle,
               startedAt: Math.min(existing?.pod.startedAt ?? s.startedAt, s.startedAt),
               settledAt: Math.max(existing?.pod.settledAt ?? s.completedAt, s.completedAt),
-              ...(s.dispatchRef || existing?.dispatchRef
-                ? { dispatchRef: s.dispatchRef ?? existing?.dispatchRef ?? null }
+              ...(canonicalDisp || existing?.dispatchRef
+                ? { dispatchRef: canonicalDisp ?? existing?.dispatchRef ?? null }
                 : {}),
               ...(s.assigneeSessionId || existing?.agentChatId
                 ? { sessionId: s.assigneeSessionId ?? existing?.agentChatId ?? null }
@@ -6960,8 +7221,8 @@ export function aggregateDualZoneState(params: {
               workspaceKind: s.workspaceKind,
               hostId: 'local'
             },
-            botId: bot.id,
-            botName: bot.name,
+            botId: realBotId,
+            botName: displayBotName,
             taskKey: groupTaskKey,
             parentChatId: coordinatorChatId,
             agentChatId: s.assigneeSessionId ?? existing?.agentChatId ?? null,
@@ -6970,13 +7231,13 @@ export function aggregateDualZoneState(params: {
             explicitItemNumbers: [],
             explicitScopedItemKeys: [],
             externalLinks: mergeLinks(existing?.externalLinks ?? [], s.externalLinks),
-            dispatchRef: s.dispatchRef ?? existing?.dispatchRef ?? null
+            dispatchRef: canonicalDisp ?? existing?.dispatchRef ?? null
           })
         }
         const groupPodRecords = Array.from(podRecByKey.values())
 
         const relayChain = buildRelayChain({
-          currentBot: { id: bot.id, name: bot.name },
+          currentBot: { id: realBotId, name: displayBotName },
           currentChatId: coordinatorChatId,
           isWaitingOwner: false,
           isTailWorking: false,
@@ -7011,8 +7272,8 @@ export function aggregateDualZoneState(params: {
           taskKey: groupTaskKey,
           title: cleanTitle,
           status: groupStatus,
-          currentBotId: bot.id,
-          currentBotName: bot.name,
+          currentBotId: realBotId ?? '',
+          currentBotName: displayBotName,
           currentChatId: coordinatorChatId,
           itemNumber: null,
           relayChain,

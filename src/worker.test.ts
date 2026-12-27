@@ -14630,4 +14630,464 @@ if (args[0] === 'bot' && args[1] === 'list') {
       await env.cleanup()
     }
   })
+
+  test('ORCA-NEEDS-YOU-INBOX-REQ-56 QA Round 1 Regressions: shared/main worktree isolation, idle/interrupted child branch filtering, follow_up reverse propagation + failed retry dc.status, and botless worker safety', async () => {
+    const nowMs = 1_780_200_000_000
+    const bots = [
+      { id: 'bot-dev', name: 'dev-bot' },
+      { id: 'bot-doc', name: 'doc-bot' }
+    ]
+    const chatsByBotId = new Map([
+      [
+        'bot-doc',
+        [
+          { id: 'chat-doc-home', title: 'Home', home: true },
+          { id: 'chat-doc-shared-coord', title: 'Docs Workspace Session', home: false }
+        ]
+      ]
+    ])
+
+    // [P1-1] + [P1-2] + [P2-1] Domain aggregation checks
+    const agg = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [],
+      closedItems: [],
+      messages: [],
+      chatsByBotId,
+      nowMs,
+      completedDispatches: [
+        // [P1-1a] Completed `--worktree current` dispatch on main worktree `repo-main`
+        // (while `repo-main` simultaneously has an unrelated `working` interactive chat below)
+        {
+          dispatchId: 'ctx_shared_201',
+          taskId: 'task_shared_201',
+          runId: 'run_shared_201',
+          status: 'done',
+          taskTitle: '[DOCS-201] Refresh root architecture doc',
+          botId: 'bot-doc',
+          botName: 'doc-bot',
+          coordinatorChatId: 'chat-doc-home',
+          assigneeSessionId: 'sess-w-201',
+          agentName: 'codex',
+          worktreeId: 'repo-main',
+          dispatchedAt: nowMs - 50_000,
+          completedAt: nowMs - 10_000
+        },
+        // [P1-1b] Second distinct taskKey completed on the exact same `repo-main` worktree -> must NOT merge with DOCS-201
+        {
+          dispatchId: 'ctx_shared_205',
+          taskId: 'task_shared_205',
+          runId: 'run_shared_205',
+          status: 'done',
+          taskTitle: '[DOCS-205] Audit release checklist',
+          botId: 'bot-doc',
+          botName: 'doc-bot',
+          coordinatorChatId: 'chat-doc-home',
+          assigneeSessionId: 'sess-w-205',
+          agentName: 'claude',
+          worktreeId: 'repo-main',
+          dispatchedAt: nowMs - 90_000,
+          completedAt: nowMs - 30_000
+        },
+        // [P1-1b] Two taskKey-less dispatches sharing the same reused child worktree AND same non-home coordinatorChatId
+        {
+          dispatchId: 'ctx_tl_a',
+          taskId: 'task_tl_a',
+          runId: 'run_tl_a',
+          status: 'done',
+          taskTitle: 'Normalize markdown headings',
+          botId: 'bot-doc',
+          botName: 'doc-bot',
+          coordinatorChatId: 'chat-doc-shared-coord',
+          assigneeSessionId: 'sess-tl-a',
+          agentName: 'codex',
+          worktreeId: 'repo-1::/tmp/ws/reused-child',
+          dispatchedAt: nowMs - 80_000,
+          completedAt: nowMs - 40_000
+        },
+        {
+          dispatchId: 'ctx_tl_b',
+          taskId: 'task_tl_b',
+          runId: 'run_tl_b',
+          status: 'done',
+          taskTitle: 'Fix broken anchor links',
+          botId: 'bot-doc',
+          botName: 'doc-bot',
+          coordinatorChatId: 'chat-doc-shared-coord',
+          assigneeSessionId: 'sess-tl-b',
+          agentName: 'claude',
+          worktreeId: 'repo-1::/tmp/ws/reused-child',
+          dispatchedAt: nowMs - 70_000,
+          completedAt: nowMs - 45_000
+        },
+        // [P2-1] Botless plain user workspace session launching a standalone worker (`botId: null`)
+        {
+          dispatchId: 'ctx_plain_301',
+          taskId: 'task_plain_301',
+          runId: 'run_plain_301',
+          status: 'done',
+          taskTitle: '[PLAIN-301] Standalone workspace refactor',
+          botId: null,
+          botName: null,
+          coordinatorChatId: 'user-plain-chat-id',
+          assigneeSessionId: 'sess-plain-301',
+          agentName: 'claude',
+          worktreeId: 'repo-1::/tmp/ws/plain-301',
+          dispatchedAt: nowMs - 60_000,
+          completedAt: nowMs - 20_000
+        }
+      ],
+      worktrees: [
+        // Main worktree with an unrelated currently `working` user chat -> must NOT evaporate DOCS-201 or DOCS-205
+        {
+          worktreeId: 'repo-main',
+          hostId: 'local',
+          isMainWorktree: true,
+          branch: 'main',
+          status: 'working',
+          liveTerminalCount: 1,
+          hasAttachedPty: true,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-live-other',
+              orcaSessionId: 'orca_session_id:sess-live-other',
+              state: 'working',
+              agentType: 'claude',
+              prompt: 'Unrelated interactive question in main repo',
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        },
+        // [P1-2a] Active child feature branch with linked PR and idle interactive Claude chat (`state: 'done'`, no dispatchCredential/taskTitle) -> MUST BE REJECTED
+        {
+          worktreeId: 'repo-1::/tmp/ws/proj-888-wip',
+          hostId: 'local',
+          isMainWorktree: false,
+          branch: 'feat/PROJ-888-wip',
+          status: 'active',
+          liveTerminalCount: 1,
+          hasAttachedPty: true,
+          linkedPR: { url: 'https://github.com/example/repo/pull/888' },
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-manual-888',
+              orcaSessionId: 'orca_session_id:sess-manual-888',
+              state: 'done',
+              interrupted: false,
+              agentType: 'claude',
+              prompt: 'Can you explain this function?',
+              updatedAt: nowMs - 5_000
+            }
+          ]
+        },
+        // [P1-2b] Inactive child feature branch with linked PR and manual interactive chat (`state: 'done'`, no dispatchCredential/taskTitle) -> MUST BE REJECTED
+        {
+          worktreeId: 'repo-1::/tmp/ws/proj-889-wip',
+          hostId: 'local',
+          isMainWorktree: false,
+          branch: 'feat/PROJ-889-wip',
+          status: 'inactive',
+          liveTerminalCount: 0,
+          hasAttachedPty: false,
+          linkedPR: { url: 'https://github.com/example/repo/pull/889' },
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-manual-889',
+              orcaSessionId: 'orca_session_id:sess-manual-889',
+              state: 'done',
+              interrupted: false,
+              agentType: 'claude',
+              prompt: 'Draft a quick note',
+              updatedAt: nowMs - 6_000
+            }
+          ]
+        },
+        // [P1-2c] Dispatched child worktree whose session was interrupted (`interrupted: true`) or failed (`outcome: 'failure'`) -> MUST BE REJECTED
+        {
+          worktreeId: 'repo-1::/tmp/ws/proj-890-interrupted',
+          hostId: 'local',
+          bot: 'bot-dev',
+          isMainWorktree: false,
+          branch: 'feat/PROJ-890',
+          status: 'inactive',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-890-int',
+              orcaSessionId: 'orca_session_id:sess-890-int',
+              parentPaneKey: 'structured-agent-session-chat-dev-home',
+              state: 'done',
+              interrupted: true,
+              agentType: 'claude',
+              taskTitle: '[PROJ-890] Interrupted worker',
+              updatedAt: nowMs - 7_000
+            },
+            {
+              paneKey: 'structured-agent-session-sess-891-fail',
+              orcaSessionId: 'orca_session_id:sess-891-fail',
+              parentPaneKey: 'structured-agent-session-chat-dev-home',
+              state: 'done',
+              interrupted: false,
+              agentType: 'codex',
+              taskTitle: '[PROJ-891] Failed outcome worker',
+              mainAgent: { state: 'done', outcome: 'failure' },
+              updatedAt: nowMs - 8_000
+            }
+          ]
+        }
+      ] as unknown as RawWorktreeEntry[]
+    })
+
+    // Verify P1-1 & P1-2: exactly 5 distinct completed tasks (DOCS-201, PLAIN-301, DOCS-205, Normalize markdown headings, Fix broken anchor links)
+    assert.deepEqual(
+      agg.completedPipelines.map((p) => ({ taskKey: p.taskKey, title: p.title })),
+      [
+        { taskKey: 'DOCS-201', title: 'Refresh root architecture doc' },
+        { taskKey: 'PLAIN-301', title: 'Standalone workspace refactor' },
+        { taskKey: 'DOCS-205', title: 'Audit release checklist' },
+        { taskKey: null, title: 'Normalize markdown headings' },
+        { taskKey: null, title: 'Fix broken anchor links' }
+      ],
+      'Shared/main worktrees must neither evaporate completed dispatches nor cross-merge distinct tasks, and manual/interrupted child branches must be excluded'
+    )
+    const docs201 = agg.completedPipelines.find((p) => p.taskKey === 'DOCS-201')!
+    const docs205 = agg.completedPipelines.find((p) => p.taskKey === 'DOCS-205')!
+    assert.equal(docs201.relayChain[1]?.workerPods?.length, 1)
+    assert.equal(docs201.relayChain[1]?.workerPods?.[0]?.dispatchRef, 'ctx_shared_201')
+    assert.equal(docs205.relayChain[1]?.workerPods?.length, 1)
+    assert.equal(docs205.relayChain[1]?.workerPods?.[0]?.dispatchRef, 'ctx_shared_205')
+
+    // Verify P2-1: botless standalone task has empty `currentBotId`, `node.botId === null`, and `node.chatAvailable === false`
+    const plain301 = agg.completedPipelines.find((p) => p.taskKey === 'PLAIN-301')!
+    assert.equal(plain301.currentBotId, '')
+    const plainWorkerNode = plain301.relayChain.find((n) => n.roleKind === 'bot')!
+    assert.equal(plainWorkerNode.botId, null)
+    assert.equal(plainWorkerNode.chatId, 'user-plain-chat-id')
+    assert.equal(plainWorkerNode.chatAvailable, false)
+
+    // [P1-3] SQLite `readRecentCompletedDispatches`: in-flight `follow_up` reverse propagation + failed retry `dc.status` validation + [P2-1] Worker RPC guards
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      orchDb.exec(`
+        DROP TABLE IF EXISTS dispatch_contexts;
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT,
+          status TEXT,
+          result TEXT
+        );
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          run_id TEXT,
+          task_id TEXT,
+          status TEXT,
+          termination_reason TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          dispatched_at TEXT,
+          completed_at TEXT,
+          follow_up_of_dispatch_id TEXT
+        );
+      `)
+      const insTask = orchDb.prepare(
+        'INSERT INTO tasks (id, task_title, display_name, status, result) VALUES (?, ?, ?, ?, ?)'
+      )
+      const insDc = orchDb.prepare(
+        'INSERT INTO dispatch_contexts (id, run_id, task_id, status, termination_reason, creator_orca_session_id, assignee_orca_session_id, dispatched_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+
+      // 1) Taskless 3-step follow_up chain where step1 & step2 completed, but step3 is still `dispatched` (in-flight) -> step1 & step2 MUST NOT leak!
+      insDc.run(
+        'ctx_chain_step1',
+        null,
+        null,
+        'completed',
+        null,
+        'orca_session_id:chat-plain-chain',
+        'orca_session_id:sess-chain-1',
+        new Date(nowMs - 90_000).toISOString(),
+        new Date(nowMs - 70_000).toISOString(),
+        null
+      )
+      insDc.run(
+        'ctx_chain_step2',
+        null,
+        null,
+        'completed',
+        null,
+        'orca_session_id:chat-plain-chain',
+        'orca_session_id:sess-chain-2',
+        new Date(nowMs - 65_000).toISOString(),
+        new Date(nowMs - 40_000).toISOString(),
+        'ctx_chain_step1'
+      )
+      insDc.run(
+        'ctx_chain_step3',
+        null,
+        null,
+        'dispatched',
+        null,
+        'orca_session_id:chat-plain-chain',
+        'orca_session_id:sess-chain-3',
+        new Date(nowMs - 30_000).toISOString(),
+        null,
+        'ctx_chain_step2'
+      )
+
+      // 2) Retried task `task_retry_777`: attempt 1 failed (`operator_close`), attempt 2 completed -> `tasks.status = 'completed'`, ONLY attempt 2 may export!
+      insTask.run(
+        'task_retry_777',
+        '[PROJ-777] Stabilize flaky test',
+        'Stabilize flaky test',
+        'completed',
+        'Fixed on retry'
+      )
+      insDc.run(
+        'ctx_try1_failed',
+        'run_777',
+        'task_retry_777',
+        'failed',
+        'operator_close',
+        'orca_session_id:user-plain-coord',
+        'orca_session_id:sess-777-try1',
+        new Date(nowMs - 80_000).toISOString(),
+        new Date(nowMs - 55_000).toISOString(),
+        null
+      )
+      insDc.run(
+        'ctx_try2_ok',
+        'run_777',
+        'task_retry_777',
+        'completed',
+        null,
+        'orca_session_id:user-plain-coord',
+        'orca_session_id:sess-777-try2',
+        new Date(nowMs - 50_000).toISOString(),
+        new Date(nowMs - 15_000).toISOString(),
+        null
+      )
+
+      // 3) Task with only failed dispatch context despite `tasks.status = 'completed'` -> entire task excluded!
+      insTask.run(
+        'task_only_failed_778',
+        '[PROJ-778] Broken task state',
+        'Broken task state',
+        'completed',
+        null
+      )
+      insDc.run(
+        'ctx_778_failed',
+        'run_778',
+        'task_only_failed_778',
+        'failed',
+        'operator_close',
+        'orca_session_id:user-plain-coord',
+        'orca_session_id:sess-778-fail',
+        new Date(nowMs - 45_000).toISOString(),
+        new Date(nowMs - 20_000).toISOString(),
+        null
+      )
+      orchDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        now: () => nowMs,
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+      const recentRows = await engine.readRecentCompletedDispatches({
+        nowMs,
+        worktrees: [],
+        bots
+      })
+      assert.deepEqual(
+        recentRows.map((r) => ({ id: r.dispatchId, status: r.status, botId: r.botId })),
+        [{ id: 'ctx_try2_ok', status: 'done', botId: null }],
+        'In-flight follow_up ancestors and failed retry dispatch_contexts must be excluded'
+      )
+
+      // Verify Worker RPC guards (`openChat` rejects fake `worker` botId without CLI call; `getBotAvatars` ignores `worker`; partial Bot poll does not zombie-preserve botless completed cards)
+      let failDocBotPoll = false
+      const { runner, calls } = createFakeRunner((args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          if (failDocBotPoll && args.includes('bot-doc')) {
+            return errJson('timeout', 'transient timeout')
+          }
+          return okJson({ items: [] })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({ messages: [] })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({ worktrees: [] })
+        }
+        return okJson({})
+      })
+
+      workerModule.setWorkerTestDeps({
+        now: () => nowMs,
+        orcaDataDir: env.orcaDataDir,
+        claudeProjectsDir: env.claudeProjectsDir,
+        codexSessionsDir: env.codexSessionsDir,
+        cliRunner: runner
+      })
+
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await flushAsync()
+        const snap1 = (await worker.request('inbox.getState')) as InboxSnapshot
+        assert.equal(snap1.completedPipelines?.length, 1)
+        assert.equal(snap1.completedPipelines?.[0]?.taskKey, 'PROJ-777')
+        assert.equal(snap1.completedPipelines?.[0]?.currentBotId, '')
+
+        const avatarsRes = (await worker.request('inbox.getBotAvatars', {
+          botIds: ['worker']
+        })) as { avatars: Record<string, string> }
+        assert.deepEqual(avatarsRes.avatars, {})
+
+        let openErrCode = ''
+        try {
+          await worker.request('inbox.openChat', {
+            botId: 'worker',
+            chatId: 'user-plain-coord'
+          })
+        } catch (err) {
+          openErrCode = (err as { code?: string }).code ?? ''
+        }
+        assert.equal(openErrCode, 'invalid_params')
+        assert.equal(
+          calls.some((c) => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args[2] === 'open'),
+          false,
+          'openChat must never invoke `orca bot chats open --bot worker`'
+        )
+
+        // Now clear orchestration.db completed rows and trigger a partial Bot poll failure on `bot-doc`:
+        // botless PROJ-777 (`currentBotId: ''`) must NOT be zombie-preserved by `!succeededBotIds.has('')`
+        const orchDb2 = new DatabaseSync(env.orchDbPath)
+        orchDb2.exec('DELETE FROM dispatch_contexts;')
+        orchDb2.close()
+        failDocBotPoll = true
+        const refreshed = (await worker.request('inbox.refresh')) as InboxSnapshot
+        assert.equal(
+          refreshed.completedPipelines?.length ?? 0,
+          0,
+          'Botless completed card must not be zombie-preserved when an unrelated Bot poll partially fails'
+        )
+      } finally {
+        await worker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await env.cleanup()
+    }
+  })
 })

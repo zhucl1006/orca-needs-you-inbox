@@ -6970,4 +6970,104 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('ORCA-NEEDS-YOU-INBOX-REQ-56 QA Round 1 Regression [P2-1]: botless standalone completed worker disables open-chat button and avoids fake worker avatar requests', async () => {
+    const NOW = 1_780_200_000_000
+    const avatarRequests: string[][] = []
+    const openedChats: Array<{ botId: string; chatId: string }> = []
+
+    const botlessCompletedPipe = {
+      pipelineKey: 'task:PLAIN-301',
+      taskKey: 'PLAIN-301',
+      title: 'Standalone workspace refactor',
+      status: 'done' as const,
+      currentBotId: '',
+      currentBotName: 'Worker',
+      currentChatId: 'user-plain-chat-id',
+      itemNumber: null,
+      closeNote: 'Completed standalone refactor cleanly.',
+      completedAt: NOW - 15_000,
+      updatedAt: NOW - 15_000,
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner' as const,
+          botId: null,
+          displayName: '你',
+          visualState: 'completed' as const,
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '发起需求',
+          links: []
+        },
+        {
+          nodeId: 'worker:1',
+          roleKind: 'bot' as const,
+          botId: null,
+          displayName: 'Worker',
+          visualState: 'completed' as const,
+          round: 1,
+          chatId: 'user-plain-chat-id',
+          chatAvailable: false,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: 'Completed standalone refactor cleanly.',
+          assignmentSummary: 'Standalone workspace refactor',
+          outputMarkdown: 'Completed standalone refactor cleanly.',
+          links: []
+        }
+      ]
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [],
+            activePipelines: [],
+            completedPipelines: [botlessCompletedPipe]
+          }),
+        'inbox.getBotAvatars': (raw) => {
+          const ids = ((raw as { botIds?: string[] })?.botIds ?? []).slice()
+          avatarRequests.push(ids)
+          return { avatars: {} }
+        },
+        'inbox.openChat': (raw) => {
+          openedChats.push(raw as { botId: string; chatId: string })
+          return { ok: true }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    if (ctrl.getState().collapsedZones.completed) {
+      ctrl.toggleZone('completed')
+    }
+
+    assert.equal(
+      avatarRequests.length,
+      0,
+      'Botless standalone completed cards must not request getBotAvatars for fake worker IDs'
+    )
+    assert.match(
+      html,
+      /data-action="open-chat"\s+data-bot-id=""\s+data-chat-id="user-plain-chat-id"\s+title="该独立任务无归属 Bot，无法通过 Bot 会话跳转"\s+disabled\s*>↗ 打开该会话<\/button>/,
+      'Open-chat button must be safely disabled with explanatory title when node has no real Bot'
+    )
+    assert.equal(openedChats.length, 0)
+
+    ctrl.dispose()
+  })
 })

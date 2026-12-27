@@ -4364,6 +4364,9 @@ export function createTokenDiagnosticsEngine(deps: {
 
       const activeTaskIds = new Set<string>()
       const activeDispatchIds = new Set<string>()
+      const linkedTaskIds = new Set<string>()
+      const followUpEdges: Array<{ id: string; followUpOfId: string }> = []
+      const taskIdByDispatchId = new Map<string, string>()
       const rows: RawDbRow[] = []
 
       withReadOnlySqlite(orchDbPath, (db) => {
@@ -4434,10 +4437,27 @@ export function createTokenDiagnosticsEngine(deps: {
             typeof r.dc_status === 'string' ? r.dc_status.trim().toLowerCase() : ''
           const taskId =
             typeof r.task_id === 'string' && r.task_id.trim() ? r.task_id.trim() : null
+          const followUpOfId =
+            cleanDispatchId(r.follow_up_of_dispatch_id as string | undefined) || null
+          if (taskId) {
+            taskIdByDispatchId.set(id, taskId)
+          }
+          if (followUpOfId) {
+            followUpEdges.push({ id, followUpOfId })
+          }
+          if (taskId && linkedDispatchIds.has(id)) {
+            linkedTaskIds.add(taskId)
+          }
           const completedAtMs = parseIsoOrEpochMs(r.completed_at)
-          const isRunning = completedAtMs === null || dcStatus === 'dispatched' || dcStatus === 'in_progress'
+          const isRunning =
+            completedAtMs === null ||
+            dcStatus === 'dispatched' ||
+            dcStatus === 'in_progress' ||
+            dcStatus === 'ready' ||
+            dcStatus === 'blocked'
           if (isRunning) {
             activeDispatchIds.add(id)
+            if (followUpOfId) activeDispatchIds.add(followUpOfId)
             if (taskId) activeTaskIds.add(taskId)
             continue
           }
@@ -4462,7 +4482,7 @@ export function createTokenDiagnosticsEngine(deps: {
             ),
             dispatchedAtMs: parseIsoOrEpochMs(r.dispatched_at),
             completedAtMs,
-            followUpOfId: cleanDispatchId(r.follow_up_of_dispatch_id as string | undefined) || null,
+            followUpOfId,
             creatorDispatchId: cleanDispatchId(r.creator_dispatch_id as string | undefined) || null,
             taskTitle:
               typeof r.task_title === 'string' && r.task_title.trim()
@@ -4495,24 +4515,30 @@ export function createTokenDiagnosticsEngine(deps: {
         return []
       }
 
-      // Propagate `linkedDispatchIds` and `activeDispatchIds` across follow_up chains
-      for (let pass = 0; pass < 3; pass++) {
+      // Bidirectionally propagate `linkedDispatchIds` and `activeDispatchIds` across all scanned follow_up chains
+      for (let pass = 0; pass <= followUpEdges.length; pass++) {
         let changed = false
-        for (const r of rows) {
-          if (!r.followUpOfId) continue
-          if (linkedDispatchIds.has(r.id) && !linkedDispatchIds.has(r.followUpOfId)) {
-            linkedDispatchIds.add(r.followUpOfId)
+        for (const edge of followUpEdges) {
+          if (linkedDispatchIds.has(edge.id) && !linkedDispatchIds.has(edge.followUpOfId)) {
+            linkedDispatchIds.add(edge.followUpOfId)
             changed = true
-          } else if (linkedDispatchIds.has(r.followUpOfId) && !linkedDispatchIds.has(r.id)) {
-            linkedDispatchIds.add(r.id)
+          } else if (linkedDispatchIds.has(edge.followUpOfId) && !linkedDispatchIds.has(edge.id)) {
+            linkedDispatchIds.add(edge.id)
             changed = true
           }
-          if (activeDispatchIds.has(r.followUpOfId) && !activeDispatchIds.has(r.id)) {
-            activeDispatchIds.add(r.id)
+          if (activeDispatchIds.has(edge.id) && !activeDispatchIds.has(edge.followUpOfId)) {
+            activeDispatchIds.add(edge.followUpOfId)
+            changed = true
+          } else if (activeDispatchIds.has(edge.followUpOfId) && !activeDispatchIds.has(edge.id)) {
+            activeDispatchIds.add(edge.id)
             changed = true
           }
         }
         if (!changed) break
+      }
+      for (const [dispId, tId] of taskIdByDispatchId.entries()) {
+        if (activeDispatchIds.has(dispId)) activeTaskIds.add(tId)
+        if (linkedDispatchIds.has(dispId)) linkedTaskIds.add(tId)
       }
 
       const candidateRows = rows.filter((r) => {
@@ -4523,26 +4549,41 @@ export function createTokenDiagnosticsEngine(deps: {
           // Nested sub-helper dispatch under an outer worker dispatch
           return false
         }
-        if (linkedDispatchIds.has(r.id)) {
+        if (linkedDispatchIds.has(r.id) || (r.taskId && linkedTaskIds.has(r.taskId))) {
           return false
         }
         if (activeDispatchIds.has(r.id) || (r.taskId && activeTaskIds.has(r.taskId))) {
           return false
         }
-        if (r.taskStatus) {
-          if (
-            r.taskStatus !== 'completed' &&
-            r.taskStatus !== 'done' &&
-            r.taskStatus !== 'canceled' &&
-            r.taskStatus !== 'cancelled'
-          ) {
-            return false
-          }
-        } else if (
-          r.dcStatus !== 'completed' &&
-          r.dcStatus !== 'done' &&
-          r.dcStatus !== 'canceled' &&
-          r.dcStatus !== 'cancelled'
+        const isDcCompleted =
+          r.dcStatus === 'completed' || r.dcStatus === 'done' || r.dcStatus === 'succeeded'
+        const isDcCanceled = r.dcStatus === 'canceled' || r.dcStatus === 'cancelled'
+        if (!isDcCompleted && !isDcCanceled) {
+          return false
+        }
+        if (
+          !isDcCanceled &&
+          r.terminationReason &&
+          (r.terminationReason === 'failed' ||
+            r.terminationReason === 'failure' ||
+            r.terminationReason === 'error' ||
+            r.terminationReason === 'abandoned' ||
+            r.terminationReason === 'stopped' ||
+            r.terminationReason === 'operator_close' ||
+            r.terminationReason === 'interrupted' ||
+            r.terminationReason === 'timeout' ||
+            r.terminationReason === 'crash' ||
+            r.terminationReason === 'killed')
+        ) {
+          return false
+        }
+        if (
+          r.taskStatus &&
+          r.taskStatus !== 'completed' &&
+          r.taskStatus !== 'done' &&
+          r.taskStatus !== 'succeeded' &&
+          r.taskStatus !== 'canceled' &&
+          r.taskStatus !== 'cancelled'
         ) {
           return false
         }

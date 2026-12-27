@@ -1022,21 +1022,21 @@ export function createPanelController(options) {
     /** @type {Set<string>} */
     const ids = new Set()
     for (const item of snap.items ?? []) {
-      if (item.botId) ids.add(item.botId)
+      if (item.botId && item.botId.toLowerCase() !== 'worker') ids.add(item.botId)
       for (const n of item.relayChain ?? []) {
-        if (n.botId) ids.add(n.botId)
+        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
       }
     }
     for (const pipe of snap.activePipelines ?? []) {
-      if (pipe.currentBotId) ids.add(pipe.currentBotId)
+      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
       for (const n of pipe.relayChain ?? []) {
-        if (n.botId) ids.add(n.botId)
+        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
       }
     }
     for (const pipe of snap.completedPipelines ?? []) {
-      if (pipe.currentBotId) ids.add(pipe.currentBotId)
+      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
       for (const n of pipe.relayChain ?? []) {
-        if (n.botId) ids.add(n.botId)
+        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
       }
     }
     return Array.from(ids)
@@ -2134,16 +2134,21 @@ export function createPanelController(options) {
 
     let openChatBtnHtml = ''
     if (node.roleKind === 'bot') {
-      const hasChat = Boolean(node.botId && node.chatId)
+      const hasRealBot = Boolean(node.botId && node.botId.toLowerCase() !== 'worker')
+      const hasChat = Boolean(hasRealBot && node.chatId)
       const closedHint = hasChat && !node.chatAvailable ? '（历史已关闭会话，点击尝试唤起）' : ''
+      const disabledTitle =
+        !hasRealBot && node.chatId
+          ? '该独立任务无归属 Bot，无法通过 Bot 会话跳转'
+          : '该节点暂无可跳转的具体子会话 ID'
       openChatBtnHtml = `
         <button
           type="button"
           class="btn btn-xs btn-ghost open-chat-btn"
           data-action="open-chat"
-          data-bot-id="${escapeHtml(node.botId ?? '')}"
+          data-bot-id="${escapeHtml(hasRealBot ? node.botId ?? '' : '')}"
           data-chat-id="${escapeHtml(node.chatId ?? '')}"
-          title="${hasChat ? `打开该棒具体会话${closedHint}` : '该节点暂无可跳转的具体子会话 ID'}"
+          title="${hasChat ? `打开该棒具体会话${closedHint}` : disabledTitle}"
           ${hasChat ? '' : 'disabled'}
         >↗ 打开该会话</button>
       `
