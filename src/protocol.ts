@@ -111,6 +111,7 @@ export type WorkerPod = {
   startedAt: number
   settledAt?: number | null
   dispatchRef?: string | null
+  sessionId?: string | null
   terminalHandle: string | null
   worktreeId: string | null
   workspaceKind: WorkerWorkspaceKind

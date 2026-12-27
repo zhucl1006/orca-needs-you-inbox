@@ -4203,6 +4203,9 @@ export function createPanelController(options) {
       return a.pipelineKey.localeCompare(b.pipelineKey)
     })
     const completedPipelines = [...(snap.completedPipelines ?? [])].sort((a, b) => {
+      const aCompleted = typeof a.completedAt === 'number' ? a.completedAt : a.updatedAt
+      const bCompleted = typeof b.completedAt === 'number' ? b.completedAt : b.updatedAt
+      if (bCompleted !== aCompleted) return bCompleted - aCompleted
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
       return a.pipelineKey.localeCompare(b.pipelineKey)
     })

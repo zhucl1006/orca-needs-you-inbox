@@ -8,6 +8,7 @@ import * as cliModule from './cli.ts'
 import { createNodeCliRunner, runOrcaJson, type CliRunner } from './cli.ts'
 import {
   aggregateDualZoneState,
+  aggregateThreeZoneState,
   annotateSharedSessionsAcrossPipelines,
   buildItemContext,
   buildRelayChain,
@@ -30,18 +31,22 @@ import {
   pruneNotifiedKeys,
   sanitizeExternalUrl,
   sanitizeJsonValue,
-  truncateSnapshotForCache
+  truncateSnapshotForCache,
+  type RawWorktreeEntry
 } from './domain.ts'
 import {
   COMMAND_OPEN_INBOX,
   COMMAND_REFRESH_INBOX,
+  COMPLETED_RETENTION_MS,
   InboxRpcError,
+  MAX_COMPLETED_PIPELINES,
   PENDING_ACK_TTL_MS,
   STORAGE_KEY_CACHED,
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
   type ActivePipelineItem,
+  type InboxSnapshot,
   type NotifiedKeysMap,
   type SubmitReplyInput
 } from './protocol.ts'
@@ -13875,6 +13880,752 @@ if (args[0] === 'bot' && args[1] === 'list') {
       assert.deepEqual(revB2.badgesByPipelineKey.get(tB_422.pipelineKey), fwdB2.badgesByPipelineKey.get(tB_422.pipelineKey))
       assert.deepEqual(diagB2_421.badge, fwdB2.badgesByPipelineKey.get(tB_421.pipelineKey))
       assert.deepEqual(diagB2_422.badge, fwdB2.badgesByPipelineKey.get(tB_422.pipelineKey))
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-56 (AC-1 ~ AC-4): includes itemless completed workers, interleaves DESC with Bot Items under 7d/top-20 rules, deduplicates bound/active chains, filters idle chats, and supports Token summary & diagnosis', async () => {
+    const nowMs = Date.parse('2026-12-27T04:00:00.000Z')
+    const bots = [
+      { id: 'bot-dev', name: 'dev-bot' },
+      { id: 'bot-doc', name: 'doc-bot' },
+      { id: 'bot-idle', name: 'idle-bot' }
+    ]
+    const chatsByBotId = new Map([
+      [
+        'bot-dev',
+        [
+          { id: 'chat:chat-dev-home', title: 'Home', home: true },
+          { id: 'chat:chat-dev-501', title: '[PROJ-501] Existing closed item', home: false },
+          { id: 'chat:chat-dev-active', title: '[PROJ-502] Active pipeline', home: false },
+          { id: 'chat:chat-dev-needs', title: '[PROJ-503] Needs decision', home: false }
+        ]
+      ],
+      [
+        'bot-doc',
+        [
+          { id: 'chat:chat-doc-home', title: 'Home', home: true },
+          { id: 'chat:chat-doc-fast', title: 'Update plugin skills guide', home: false }
+        ]
+      ]
+    ])
+
+    // 1. Domain aggregation: itemless completed worktrees + worker_done messages + dedup + idle filter
+    const closedItem501 = {
+      bot: bots[0],
+      rawItem: {
+        uid: 'uid-501',
+        number: 501,
+        title: '[PROJ-501] Existing closed item',
+        status: 'done',
+        chat: { id: 'chat:chat-dev-501', title: '[PROJ-501] Existing closed item', kind: 'chat' },
+        closedAt: new Date(nowMs - 60_000).toISOString(),
+        updatedAt: new Date(nowMs - 60_000).toISOString(),
+        links: [{ kind: 'dispatch', ref: 'dispatch:ctx_bound_501' }]
+      }
+    }
+    const activeItem502 = {
+      bot: bots[0],
+      rawItem: {
+        uid: 'uid-502',
+        number: 502,
+        title: '[PROJ-502] Active pipeline',
+        status: 'in_progress',
+        chat: { id: 'chat:chat-dev-active', title: '[PROJ-502] Active pipeline', kind: 'chat' },
+        updatedAt: new Date(nowMs - 15_000).toISOString()
+      }
+    }
+    const needsItem503 = {
+      uid: 'uid-503',
+      number: 503,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      chatId: 'chat-dev-needs',
+      isHomeChat: false,
+      title: '[PROJ-503] Needs decision',
+      context: 'Please confirm scope',
+      questions: [{ prompt: 'Approve?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      externalLinks: [],
+      version: 1,
+      askEventId: 'evt-503',
+      askedAt: nowMs - 20_000,
+      updatedAt: nowMs - 20_000,
+      taskKey: 'PROJ-503'
+    }
+
+    const agg = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [needsItem503],
+      activeItems: [activeItem502],
+      closedItems: [closedItem501],
+      chatsByBotId,
+      nowMs,
+      messages: [
+        {
+          id: 'msg-done-newer',
+          type: 'worker_done',
+          from_handle: 'structworker_w1',
+          to_handle: 'run:run_doc_1',
+          run_id: 'run_doc_1',
+          subject: '[DOCS-101] Docs fast-track update finished',
+          body: 'Updated README and skill index. PR https://github.com/example/repo/pull/88',
+          created_at: new Date(nowMs - 10_000).toISOString(),
+          payload: JSON.stringify({
+            dispatchId: 'ctx_docs_101',
+            taskId: 'task_docs_101',
+            outcome: 'succeeded'
+          })
+        },
+        // Bound to Bot Item #501 via dispatch link -> must NOT duplicate
+        {
+          id: 'msg-done-bound-501',
+          type: 'worker_done',
+          from_handle: 'structworker_w501',
+          to_handle: 'run:run_501',
+          subject: 'Worker finished bound item',
+          body: 'Done',
+          created_at: new Date(nowMs - 5_000).toISOString(),
+          payload: JSON.stringify({
+            dispatchId: 'ctx_bound_501',
+            taskId: 'task_501',
+            outcome: 'succeeded'
+          })
+        },
+        // Matches active PROJ-502 -> must NOT appear in completed
+        {
+          id: 'msg-done-active-502',
+          type: 'worker_done',
+          from_handle: 'structworker_w502',
+          to_handle: 'run:run_502',
+          subject: '[PROJ-502] Sub-step finished while pipeline active',
+          body: 'Step 1 done',
+          created_at: new Date(nowMs - 8_000).toISOString(),
+          payload: JSON.stringify({
+            dispatchId: 'ctx_step_502',
+            taskId: 'task_502',
+            outcome: 'succeeded'
+          })
+        },
+        // Matches needs_you PROJ-503 -> must NOT appear in completed
+        {
+          id: 'msg-done-needs-503',
+          type: 'worker_done',
+          from_handle: 'structworker_w503',
+          to_handle: 'run:run_503',
+          subject: '[PROJ-503] Draft ready awaiting approval',
+          body: 'Waiting owner',
+          created_at: new Date(nowMs - 7_000).toISOString(),
+          payload: JSON.stringify({
+            dispatchId: 'ctx_step_503',
+            taskId: 'task_503',
+            outcome: 'succeeded'
+          })
+        }
+      ],
+      worktrees: [
+        // Valid itemless completed worker #1 (newer than Bot Item #501, paired with msg-done-newer)
+        {
+          worktreeId: 'repo-1::/tmp/ws/docs-101',
+          hostId: 'local',
+          bot: 'bot-doc',
+          botHome: false,
+          branch: 'feat/docs-101',
+          status: 'inactive',
+          lastActivityAt: nowMs - 10_000,
+          linkedItems: [],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-docs-worker-101',
+              orcaSessionId: 'orca_session_id:sess-docs-worker-101',
+              parentPaneKey: 'structured-agent-session-chat-doc-fast',
+              state: 'done',
+              agentType: 'codex',
+              taskTitle: '[DOCS-101] Update plugin skills guide',
+              prompt:
+                'Your coordinator\'s Orca session ID is: orca_session_id:chat-doc-fast\n--dispatch-id ctx_docs_101\n=== TASK ===\nUpdate skills guide',
+              stateStartedAt: nowMs - 40_000,
+              updatedAt: nowMs - 10_000
+            }
+          ]
+        },
+        // Valid itemless completed worker #2 (older than Bot Item #501, spawned from Home chat without taskKey)
+        {
+          worktreeId: 'repo-1::/tmp/ws/trivial-cleanup',
+          hostId: 'local',
+          bot: 'bot-dev',
+          botHome: false,
+          branch: 'chore/typo-fix',
+          status: 'inactive',
+          lastActivityAt: nowMs - 120_000,
+          linkedItems: [],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-typo-worker',
+              orcaSessionId: 'orca_session_id:sess-typo-worker',
+              parentPaneKey: 'structured-agent-session-chat-dev-home',
+              state: 'done',
+              agentType: 'claude',
+              taskTitle: 'Fix typo in CONTRIBUTING.md',
+              stateStartedAt: nowMs - 180_000,
+              updatedAt: nowMs - 120_000
+            }
+          ]
+        },
+        // Expired > 7d itemless completed worker -> must be excluded by COMPLETED_RETENTION_MS
+        {
+          worktreeId: 'repo-1::/tmp/ws/expired-8d',
+          hostId: 'local',
+          bot: 'bot-doc',
+          botHome: false,
+          branch: 'chore/old-docs-99',
+          status: 'inactive',
+          lastActivityAt: nowMs - COMPLETED_RETENTION_MS - 5_000,
+          linkedItems: [],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-expired',
+              orcaSessionId: 'orca_session_id:sess-expired',
+              parentPaneKey: 'structured-agent-session-chat-doc-home',
+              state: 'done',
+              agentType: 'codex',
+              taskTitle: '[DOCS-099] Expired 8 days ago',
+              stateStartedAt: nowMs - COMPLETED_RETENTION_MS - 50_000,
+              updatedAt: nowMs - COMPLETED_RETENTION_MS - 5_000
+            }
+          ]
+        },
+        // Worktree explicitly linked to Bot Item #501 -> must NOT duplicate
+        {
+          worktreeId: 'repo-1::/tmp/ws/proj-501',
+          hostId: 'local',
+          bot: 'bot-dev',
+          botHome: false,
+          branch: 'feat/proj-501',
+          status: 'inactive',
+          lastActivityAt: nowMs - 55_000,
+          linkedItems: [{ uid: 'uid-501', number: 501, botId: 'bot-dev' }],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-501-w',
+              orcaSessionId: 'orca_session_id:sess-501-w',
+              state: 'done',
+              agentType: 'codex',
+              taskTitle: 'Implement 501',
+              updatedAt: nowMs - 55_000
+            }
+          ]
+        },
+        // Worktree with 1 done agent AND 1 still-working agent -> belongs to Active Zone, NOT Completed!
+        {
+          worktreeId: 'repo-1::/tmp/ws/still-running',
+          hostId: 'local',
+          bot: 'bot-doc',
+          botHome: false,
+          branch: 'feat/docs-105',
+          status: 'working',
+          lastActivityAt: nowMs - 2_000,
+          linkedItems: [],
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-105-a',
+              state: 'done',
+              agentType: 'codex',
+              taskTitle: '[DOCS-105] Step 1',
+              updatedAt: nowMs - 30_000
+            },
+            {
+              paneKey: 'structured-agent-session-sess-105-b',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[DOCS-105] Step 2 running',
+              updatedAt: nowMs - 2_000
+            }
+          ]
+        },
+        // Pure idle Bot Home chat (`botHome: true`, `state: 'done'`) -> MUST BE FILTERED OUT
+        {
+          worktreeId: 'bot-home-idle',
+          hostId: 'local',
+          bot: 'bot-idle',
+          botHome: true,
+          status: 'inactive',
+          lastActivityAt: nowMs - 3_000,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-chat-idle-home',
+              orcaSessionId: 'orca_session_id:chat-idle-home',
+              state: 'done',
+              agentType: 'claude',
+              prompt: 'Hello there, how are you?',
+              lastAssistantMessage: 'Doing great!',
+              updatedAt: nowMs - 3_000
+            }
+          ]
+        },
+        // Pure idle main worktree chat (`isMainWorktree: true`, no dispatch/task credentials, `state: 'done'`) -> MUST BE FILTERED OUT
+        {
+          worktreeId: 'repo-main::/tmp/ws/main-repo',
+          hostId: 'local',
+          botHome: false,
+          isMainWorktree: true,
+          branch: 'main',
+          status: 'inactive',
+          lastActivityAt: nowMs - 4_000,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-casual-chat',
+              orcaSessionId: 'orca_session_id:sess-casual-chat',
+              state: 'done',
+              agentType: 'claude',
+              prompt: 'Explain how git rebase works',
+              updatedAt: nowMs - 4_000
+            }
+          ]
+        },
+        // Pure idle non-main worktree without dispatch credentials, taskTitle, taskKey, or linked PR/Issue -> MUST BE FILTERED OUT
+        {
+          worktreeId: 'repo-1::/tmp/ws/scratch-dir',
+          hostId: 'local',
+          bot: 'bot-doc',
+          botHome: false,
+          isMainWorktree: false,
+          branch: 'scratch',
+          status: 'inactive',
+          lastActivityAt: nowMs - 6_000,
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-scratch-idle',
+              orcaSessionId: 'orca_session_id:sess-scratch-idle',
+              state: 'done',
+              agentType: 'claude',
+              prompt: 'Quick question',
+              updatedAt: nowMs - 6_000
+            }
+          ]
+        }
+      ] as unknown as RawWorktreeEntry[]
+    })
+
+    assert.equal(
+      agg.completedPipelines.length,
+      3,
+      'Expected exactly 3 completed entries: DOCS-101 (-10s), PROJ-501 (-60s), and typo-fix (-120s)'
+    )
+    assert.deepEqual(
+      agg.completedPipelines.map((p) => ({
+        taskKey: p.taskKey,
+        itemNumber: p.itemNumber,
+        botId: p.currentBotId,
+        completedAt: p.completedAt
+      })),
+      [
+        { taskKey: 'DOCS-101', itemNumber: null, botId: 'bot-doc', completedAt: nowMs - 10_000 },
+        { taskKey: 'PROJ-501', itemNumber: 501, botId: 'bot-dev', completedAt: nowMs - 60_000 },
+        { taskKey: null, itemNumber: null, botId: 'bot-dev', completedAt: nowMs - 120_000 }
+      ],
+      'Completed pipelines must interleave itemless workers and Bot Items sorted by completedAt DESC'
+    )
+    assert.equal(
+      agg.completedPipelines[0].externalLinks.some((l) => l.url === 'https://github.com/example/repo/pull/88'),
+      true,
+      'worker_done PR link should merge into itemless completed pipeline'
+    )
+    assert.equal(
+      agg.activePipelines.some((p) => p.taskKey === 'DOCS-105'),
+      true,
+      'DOCS-105 with a running agent stays in activePipelines'
+    )
+
+    // 2. Top-20 cap (`MAX_COMPLETED_PIPELINES`) across mixed Bot Items & itemless workers
+    const manyClosedItems = Array.from({ length: 12 }, (_, idx) => ({
+      bot: bots[0],
+      rawItem: {
+        uid: `uid-cap-${idx}`,
+        number: 600 + idx,
+        title: `[CAP-ITEM-${idx}] Closed item ${idx}`,
+        status: 'done',
+        chat: { id: `chat:cap-item-${idx}`, title: `[CAP-ITEM-${idx}] Closed`, kind: 'chat' },
+        closedAt: new Date(nowMs - (idx * 2 + 1) * 1_000).toISOString()
+      }
+    }))
+    const manyCompletedDispatches = Array.from({ length: 14 }, (_, idx) => ({
+      dispatchId: `ctx_cap_${idx}`,
+      taskId: `task_cap_${idx}`,
+      status: 'done' as const,
+      taskTitle: `[CAP-WORK-${idx}] Fast worker ${idx}`,
+      botId: 'bot-doc',
+      botName: 'doc-bot',
+      coordinatorChatId: 'chat-doc-home',
+      assigneeSessionId: `sess-cap-w-${idx}`,
+      dispatchedAt: nowMs - (idx * 2 + 2) * 1_000 - 500,
+      completedAt: nowMs - (idx * 2 + 2) * 1_000
+    }))
+    const cappedAgg = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [],
+      closedItems: manyClosedItems,
+      messages: [],
+      worktrees: [],
+      chatsByBotId,
+      completedDispatches: manyCompletedDispatches,
+      nowMs
+    })
+    assert.equal(
+      cappedAgg.completedPipelines.length,
+      MAX_COMPLETED_PIPELINES,
+      'Mixed completed list must enforce MAX_COMPLETED_PIPELINES (20)'
+    )
+    for (let i = 1; i < cappedAgg.completedPipelines.length; i++) {
+      assert.equal(
+        cappedAgg.completedPipelines[i - 1].completedAt >= cappedAgg.completedPipelines[i].completedAt,
+        true,
+        'Capped completed list must remain strictly DESC by completedAt'
+      )
+    }
+
+    // 3. End-to-end worker poll + released terminal in SQLite `orchestration.db` + Token badge & diagnosis drawer
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      orchDb.exec(`
+        DROP TABLE IF EXISTS dispatch_contexts;
+        CREATE TABLE runs (
+          id TEXT PRIMARY KEY,
+          objective TEXT,
+          coordinator_orca_session_id TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          run_id TEXT,
+          task_title TEXT,
+          display_name TEXT,
+          status TEXT,
+          result TEXT,
+          created_at TEXT,
+          completed_at TEXT
+        );
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          run_id TEXT,
+          task_id TEXT,
+          status TEXT,
+          termination_reason TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          dispatched_at TEXT,
+          created_at TEXT,
+          completed_at TEXT,
+          follow_up_of_dispatch_id TEXT
+        );
+      `)
+      // Released itemless fast-track worker on doc-bot (terminal already closed, not in `worktree ps`!)
+      orchDb
+        .prepare('INSERT INTO runs (id, objective, coordinator_orca_session_id) VALUES (?, ?, ?)')
+        .run('run_fast_201', 'Refresh skill docs', 'orca_session_id:chat-doc-201')
+      orchDb
+        .prepare(
+          'INSERT INTO tasks (id, run_id, task_title, display_name, status, result, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'task_fast_201',
+          'run_fast_201',
+          '[DOCS-201] Refresh skill docs',
+          'Refresh skill docs',
+          'completed',
+          'Updated docs cleanly',
+          new Date(nowMs - 50_000).toISOString(),
+          new Date(nowMs - 12_000).toISOString()
+        )
+      orchDb
+        .prepare(
+          'INSERT INTO dispatch_contexts (id, run_id, task_id, status, termination_reason, creator_orca_session_id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'ctx_fast_201',
+          'run_fast_201',
+          'task_fast_201',
+          'completed',
+          null,
+          'orca_session_id:chat-doc-201',
+          'orca_session_id:sess-worker-201',
+          new Date(nowMs - 48_000).toISOString(),
+          new Date(nowMs - 48_000).toISOString(),
+          new Date(nowMs - 12_000).toISOString(),
+          null
+        )
+      // Failed / operator_close dispatch whose task is still `ready` -> must NOT appear in completed
+      orchDb
+        .prepare(
+          'INSERT INTO tasks (id, run_id, task_title, display_name, status, result, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'task_incomplete_202',
+          'run_fast_201',
+          '[DOCS-202] Aborted mid-way',
+          'Aborted mid-way',
+          'ready',
+          null,
+          new Date(nowMs - 30_000).toISOString(),
+          null
+        )
+      orchDb
+        .prepare(
+          'INSERT INTO dispatch_contexts (id, run_id, task_id, status, termination_reason, creator_orca_session_id, assignee_orca_session_id, dispatched_at, created_at, completed_at, follow_up_of_dispatch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          'ctx_incomplete_202',
+          'run_fast_201',
+          'task_incomplete_202',
+          'failed',
+          'operator_close',
+          'orca_session_id:chat-doc-201',
+          'orca_session_id:sess-worker-202',
+          new Date(nowMs - 28_000).toISOString(),
+          new Date(nowMs - 28_000).toISOString(),
+          new Date(nowMs - 8_000).toISOString(),
+          null
+        )
+      orchDb.close()
+
+      // Session records for coordinator `chat-doc-201` (sharing workspaceId with doc-bot botHome) & worker `sess-worker-201`
+      const coordNativeId = 'claude-coord-201'
+      const workerNativeId = 'claude-worker-201'
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${coordNativeId}.jsonl`),
+        JSON.stringify({
+          timestamp: new Date(nowMs - 45_000).toISOString(),
+          message: {
+            id: 'm_coord_1',
+            model: 'claude-sonnet-4-6',
+            usage: { input_tokens: 4_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 6_000, output_tokens: 300 }
+          }
+        }) + '\n',
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${workerNativeId}.jsonl`),
+        JSON.stringify({
+          timestamp: new Date(nowMs - 20_000).toISOString(),
+          message: {
+            id: 'm_worker_1',
+            model: 'claude-sonnet-4-6',
+            usage: { input_tokens: 5_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 15_000, output_tokens: 700 }
+          }
+        }) + '\n',
+        'utf8'
+      )
+
+      const sessTypoNativeId = 'claude-typo-worker'
+      await fs.writeFile(
+        path.join(env.claudeProjectsDir, 'proj-demo', `${sessTypoNativeId}.jsonl`),
+        JSON.stringify({
+          timestamp: new Date(nowMs - 130_000).toISOString(),
+          message: {
+            id: 'm_typo_1',
+            model: 'claude-sonnet-4-6',
+            usage: { input_tokens: 3_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 9_000, output_tokens: 400 }
+          }
+        }) + '\n',
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insSess = sessDb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      insSess.run(
+        'chat-doc-201',
+        JSON.stringify({
+          sessionId: 'chat-doc-201',
+          provider: 'claude',
+          conversationName: '[DOCS-201] Refresh skill docs',
+          location: { workspaceId: 'ws-bot-doc-home', workspaceKind: 'folder' },
+          providerHandleChain: [{ handle: { nativeId: coordNativeId } }]
+        })
+      )
+      insSess.run(
+        'sess-worker-201',
+        JSON.stringify({
+          sessionId: 'sess-worker-201',
+          provider: 'claude',
+          localWorkspacePath: env.workspaceDir,
+          providerHandleChain: [{ handle: { nativeId: workerNativeId } }]
+        })
+      )
+      insSess.run(
+        'sess-typo-worker',
+        JSON.stringify({
+          sessionId: 'sess-typo-worker',
+          provider: 'claude',
+          localWorkspacePath: env.workspaceDir,
+          providerHandleChain: [{ handle: { nativeId: sessTypoNativeId } }]
+        })
+      )
+      sessDb.close()
+
+      // Verify worktree-only standalone completed worker (without dispatchRef in SQLite) also resolves sessionId tokens
+      const standaloneEngine = createTokenDiagnosticsEngine({
+        now: () => nowMs,
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        }
+      })
+      const typoPipe = agg.completedPipelines[2]
+      const typoBadges = await standaloneEngine.collectPipelineBadges(
+        [
+          {
+            pipelineKey: typoPipe.pipelineKey,
+            taskKey: typoPipe.taskKey,
+            title: typoPipe.title,
+            isCompleted: true,
+            relayChain: typoPipe.relayChain,
+            workerPods: [],
+            homeChatIds: new Set(['chat-dev-home']),
+            updatedAt: typoPipe.updatedAt
+          }
+        ],
+        {}
+      )
+      assert.equal(
+        typoBadges.badgesByPipelineKey.get(typoPipe.pipelineKey)?.totalInputTokens,
+        12_000,
+        'Worktree-only completed standalone worker (without dispatchRef) must resolve direct pod.sessionId tokens'
+      )
+
+      const { runner, calls } = createFakeRunner((args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return okJson({ items: [] })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({
+            messages: [
+              {
+                id: 'm-wd-201',
+                type: 'worker_done',
+                from_handle: 'structworker_201',
+                to_handle: 'run:run_fast_201',
+                run_id: 'run_fast_201',
+                subject: '[DOCS-201] Skill docs refreshed',
+                body: 'All skill docs updated.',
+                created_at: new Date(nowMs - 12_000).toISOString(),
+                payload: JSON.stringify({
+                  dispatchId: 'ctx_fast_201',
+                  taskId: 'task_fast_201',
+                  outcome: 'succeeded'
+                })
+              }
+            ]
+          })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({
+            worktrees: [
+              {
+                worktreeId: 'ws-bot-doc-home',
+                hostId: 'local',
+                bot: 'bot-doc',
+                botHome: true,
+                status: 'inactive',
+                agents: [
+                  {
+                    paneKey: 'structured-agent-session-chat-doc-home',
+                    orcaSessionId: 'orca_session_id:chat-doc-home',
+                    state: 'done'
+                  }
+                ]
+              },
+              {
+                worktreeId: 'ws-bot-idle-home',
+                hostId: 'local',
+                bot: 'bot-idle',
+                botHome: true,
+                status: 'inactive',
+                agents: [
+                  {
+                    paneKey: 'structured-agent-session-chat-idle-home',
+                    orcaSessionId: 'orca_session_id:chat-idle-home',
+                    state: 'done'
+                  }
+                ]
+              }
+            ]
+          })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          const botIdx = args.indexOf('--bot')
+          const bId = botIdx >= 0 ? args[botIdx + 1] : ''
+          if (bId === 'bot-doc') {
+            return okJson({
+              chats: [
+                { id: 'chat:chat-doc-home', title: 'Home', home: true },
+                { id: 'chat:chat-doc-201', title: '[DOCS-201] Refresh skill docs', home: false }
+              ]
+            })
+          }
+          return okJson({ chats: [] })
+        }
+        return okJson({})
+      })
+
+      workerModule.setWorkerTestDeps({
+        now: () => nowMs,
+        orcaDataDir: env.orcaDataDir,
+        claudeProjectsDir: env.claudeProjectsDir,
+        codexSessionsDir: env.codexSessionsDir,
+        cliRunner: runner
+      })
+
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await flushAsync()
+        const state = (await worker.request('inbox.getState')) as InboxSnapshot
+
+        assert.equal(
+          calls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'ps' && c.args.includes('7d')),
+          true,
+          'worktree ps should query --since 7d to align with 7-day completed retention'
+        )
+        assert.equal(
+          calls.some((c) => c.args[0] === 'bot' && c.args[1] === 'chats' && c.args.includes('bot-idle')),
+          false,
+          'pure idle bot must still have zero bot chats calls'
+        )
+
+        const completed = state.completedPipelines ?? []
+        assert.equal(
+          completed.length,
+          1,
+          'Released itemless worker DOCS-201 must appear in completedPipelines while incomplete DOCS-202 is excluded'
+        )
+        assert.equal(completed[0].taskKey, 'DOCS-201')
+        assert.equal(completed[0].currentBotId, 'bot-doc')
+        assert.equal(completed[0].itemNumber, null)
+        assert.equal(completed[0].completedAt, nowMs - 12_000)
+        assert.equal(
+          completed[0].tokenBadge?.totalInputTokens,
+          30_000,
+          'Token badge must sum coordinator (10k) + released standalone worker (20k) tokens'
+        )
+        assert.equal(completed[0].tokenBadge?.totalOutputTokens, 1_000)
+
+        const diagnosis = (await worker.request('inbox.getTokenDiagnosis', {
+          pipelineKey: completed[0].pipelineKey
+        })) as { badge: { totalInputTokens: number; llmCalls: number } }
+        assert.equal(diagnosis.badge.totalInputTokens, 30_000)
+        assert.equal(diagnosis.badge.llmCalls, 2)
+      } finally {
+        await worker.deactivate()
+        workerModule.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
     } finally {
       await env.cleanup()
     }
