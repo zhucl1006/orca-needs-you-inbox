@@ -4,7 +4,7 @@
 
 **Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向 Orca 多智能体并行研发场景的 **跨 Bot 协同指挥塔、统一审批收件箱与执行链 Token 治理面板**（原生支持 **macOS & Windows**）。它将本机所有 Orca Bot 的待拍板决策、在途推进接力链、Token 健康度归因与项目级防复发护栏沉淀汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
 
-| 核心能力支柱 | 关键价值速览（截至 `v0.7.9`） |
+| 核心能力支柱 | 关键价值速览（截至 `v0.7.10`） |
 | --- | --- |
 | **1. Needs You 聚合收件箱** | 跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视上下级委派与 `├─ / └─` 子 Worker 树（含聚焦反馈，卡片专注审批零 Token 噪音）、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
 | **2. 执行链 Token 全景归因诊断** | 纯只读零锁适配 **Antigravity / Claude Code / Codex** 三源本地账单（零价格表/零金额换算），支持顶栏 KPI（整链合计与 `cacheRead` 缓存命中）点击释义、异常优先全景面板（健康项与分 Bot 去重明细默认折叠、同名异 `botId` 隔离、断层单行紧凑化）、角色动态呼叫基线、热轮次缓存与 `5m` TTL 二分类、`>200k` 越界与 Top 突刺定位及一键独立会话分析 |
@@ -109,6 +109,10 @@ orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 ```sh
 orca plugin update zhucl1006.needs-you-inbox
 ```
+
+#### `v0.7.10` 变更摘要
+
+- **同非 Home 协调会话多轮 Worker 合并与真实触发源还原（#35）**：完善多段连字符敏捷单号与 `task-` 分支提取（防 URL/`%XX` 与普通连字符词误配）；同一非 Home 协调会话下无单号冲突的多轮 `worker-start`（跨子 worktree、父子同仓或绑定 Bot Item）自动按时间正序合并为单条调用链且 Token 统计零重复，同时保持 Home Chat 与异单号防串台去重；结合 SQLite `bot_conversation_acts_for`、会话元数据与严格句柄白名单还原定时任务（`⏰ 定时任务`）与系统自动触发（`⚡ 自动化触发`）首棒身份，守护人工会话 `👤 你` 首棒不被误改。
 
 #### `v0.7.9` 变更摘要
 
