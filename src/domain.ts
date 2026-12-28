@@ -414,6 +414,8 @@ export type RawWorktreeAgent = {
   address?: unknown
   orcaSessionId?: unknown
   parentPaneKey?: unknown
+  terminalHandle?: unknown
+  terminal?: unknown
   state?: unknown
   interrupted?: unknown
   outcome?: unknown
@@ -434,6 +436,7 @@ export type RawWorktreeAgent = {
 export type RawWorktreeEntry = {
   workspaceKind?: unknown
   worktreeId?: unknown
+  worktreeCleaned?: unknown
   hostId?: unknown
   bot?: unknown
   botHome?: unknown
@@ -471,6 +474,7 @@ export type RawCompletedDispatchRecord = {
   agentName?: string | null
   branch?: string | null
   worktreeId?: string | null
+  worktreeCleaned?: boolean
   workspaceKind?: WorkerWorkspaceKind | null
   dispatchedAt?: number | string | null
   completedAt: number | string
@@ -490,6 +494,8 @@ export type RawTerminalEntry = {
   orphaned?: unknown
   recordedPaneKey?: unknown
   worktreeId?: unknown
+  dispatchId?: unknown
+  sessionId?: unknown
   branch?: unknown
   connected?: unknown
   writable?: unknown
@@ -1599,6 +1605,197 @@ export function extractTaskNamespace(taskKey: string | null | undefined): string
   return match?.[1] ?? null
 }
 
+const AGILE_TASK_SUFFIX_RE =
+  /^(?:[A-Z][A-Z0-9_]*-)*?(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+$/
+const MULTI_AGILE_NAMESPACE_RE =
+  /^([A-Z][A-Z0-9_]*(?:-[A-Z][A-Z0-9_]*)*)-(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+$/
+const GIT_HOST_REPO_URL_RE =
+  /https?:\/\/(github\.com|gitlab\.[a-z0-9.-]+|gitee\.com|bitbucket\.org)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?=$|[/?#)\s"'>])/gi
+const EXPLICIT_REPO_DECL_RE =
+  /(?:仓库|repo(?:sitory)?)\s*[:：]\s*`?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)`?(?=$|[\s,，。;；)`"'])/gi
+
+/**
+ * Checks whether two task keys are identical or represent a short agile suffix and its
+ * prefixed full task key (e.g. `REQ-56` vs `ORCA-NEEDS-YOU-INBOX-REQ-56`).
+ * Rejects different numbers, different agile types, or distinct conflicting project prefixes.
+ */
+export function areTaskKeysSuffixCompatible(
+  keyA: string | null | undefined,
+  keyB: string | null | undefined
+): boolean {
+  const a = typeof keyA === 'string' ? keyA.trim().toUpperCase() : ''
+  const b = typeof keyB === 'string' ? keyB.trim().toUpperCase() : ''
+  if (!a || !b) return false
+  if (a === b) return true
+  const [shortKey, fullKey] = a.length <= b.length ? [a, b] : [b, a]
+  if (fullKey.length === shortKey.length) return false
+  if (!fullKey.endsWith(`-${shortKey}`)) return false
+  return AGILE_TASK_SUFFIX_RE.test(shortKey)
+}
+
+export function pickCanonicalTaskKey(keyA: string, keyB: string): string {
+  const a = keyA.trim().toUpperCase()
+  const b = keyB.trim().toUpperCase()
+  if (!areTaskKeysSuffixCompatible(a, b)) return a
+  return b.length > a.length ? b : a
+}
+
+export function extractFullTaskKeyNamespaceSlug(
+  taskKey: string | null | undefined
+): string | null {
+  if (typeof taskKey !== 'string' || !taskKey.trim()) return null
+  const m = MULTI_AGILE_NAMESPACE_RE.exec(taskKey.trim().toUpperCase())
+  if (!m?.[1]) return null
+  return m[1].toLowerCase().replace(/_/g, '-')
+}
+
+export function extractRepoIdentityKeys(input: {
+  worktreeId?: string | null
+  isMainWorktree?: boolean
+  links?: ReadonlyArray<{ url?: string | null }> | null
+  texts?: ReadonlyArray<string | null | undefined> | null
+}): string[] {
+  const out = new Set<string>()
+  const rawWt = typeof input.worktreeId === 'string' ? input.worktreeId.trim() : ''
+  if (rawWt && !rawWt.startsWith('wt:') && !rawWt.startsWith('folder:')) {
+    const sepIdx = rawWt.indexOf('::')
+    let rawPath = ''
+    if (sepIdx > 0) {
+      const rawPrefix = rawWt
+        .slice(0, sepIdx)
+        .trim()
+        .replace(/^id:/i, '')
+        .toLowerCase()
+      if (
+        rawPrefix &&
+        rawPrefix !== 'repo' &&
+        rawPrefix !== 'path' &&
+        rawPrefix !== 'wt' &&
+        rawPrefix !== 'folder' &&
+        rawPrefix !== 'local'
+      ) {
+        out.add(`repo-id:${rawPrefix}`)
+      }
+      rawPath = rawWt.slice(sepIdx + 2).trim()
+    } else if (/^path:/i.test(rawWt)) {
+      rawPath = rawWt.slice(5).trim()
+    }
+    if (rawPath) {
+      const normPath = rawPath.replace(/\\/g, '/').replace(/\/+$/, '')
+      const wsMatch = /\/workspaces\/([^/]+)\/[^/]+$/i.exec(normPath)
+      if (wsMatch?.[1]) {
+        out.add(`repo-slug:${wsMatch[1].toLowerCase()}`)
+      } else if (input.isMainWorktree === true) {
+        const parts = normPath.split('/').filter(Boolean)
+        const base = parts[parts.length - 1]
+        if (base) {
+          out.add(`repo-slug:${base.toLowerCase()}`)
+        }
+      }
+    }
+  }
+
+  const scanGitUrls = (text: string): void => {
+    GIT_HOST_REPO_URL_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = GIT_HOST_REPO_URL_RE.exec(text)) !== null) {
+      const host = m[1].toLowerCase()
+      const owner = m[2].toLowerCase()
+      const repo = m[3].replace(/\.git$/i, '').toLowerCase()
+      if (repo) {
+        out.add(`repo-full:${host}/${owner}/${repo}`)
+        out.add(`repo-slug:${repo}`)
+      }
+    }
+  }
+
+  for (const link of input.links ?? []) {
+    if (link && typeof link.url === 'string' && link.url) {
+      scanGitUrls(link.url)
+    }
+  }
+  for (const txt of input.texts ?? []) {
+    if (typeof txt !== 'string' || !txt) continue
+    scanGitUrls(txt)
+    EXPLICIT_REPO_DECL_RE.lastIndex = 0
+    let dm: RegExpExecArray | null
+    while ((dm = EXPLICIT_REPO_DECL_RE.exec(txt)) !== null) {
+      const owner = dm[1].toLowerCase()
+      const repo = dm[2].replace(/\.git$/i, '').toLowerCase()
+      if (repo) {
+        out.add(`repo-owner:${owner}/${repo}`)
+        out.add(`repo-slug:${repo}`)
+      }
+    }
+  }
+  return Array.from(out)
+}
+
+function pickUniqueLongestCompatibleTaskKey(
+  rawKey: string,
+  candidates: Iterable<string>
+): string | null {
+  const compatibles = new Set<string>()
+  for (const cand of candidates) {
+    if (cand && cand.length > rawKey.length && areTaskKeysSuffixCompatible(rawKey, cand)) {
+      compatibles.add(cand)
+    }
+  }
+  if (compatibles.size === 0) return null
+  let longest = ''
+  for (const c of compatibles) {
+    if (c.length > longest.length) {
+      longest = c
+    }
+  }
+  for (const c of compatibles) {
+    if (c !== longest && !areTaskKeysSuffixCompatible(c, longest)) {
+      return null
+    }
+  }
+  return longest
+}
+
+function extractRepoDimensionSet(keys: ReadonlySet<string>, prefix: string): Set<string> {
+  const out = new Set<string>()
+  for (const k of keys) {
+    if (k.startsWith(prefix)) {
+      out.add(k.slice(prefix.length))
+    }
+  }
+  return out
+}
+
+function doRepoIdentitiesMatchForTaskKey(
+  shortRepos: ReadonlySet<string>,
+  fullExplicitRepos: ReadonlySet<string>,
+  fullNamespaceSlug: string | null
+): boolean {
+  if (shortRepos.size === 0) return false
+  const shortFulls = extractRepoDimensionSet(shortRepos, 'repo-full:')
+  const fullFulls = extractRepoDimensionSet(fullExplicitRepos, 'repo-full:')
+  if (shortFulls.size > 0 && fullFulls.size > 0) {
+    if (!Array.from(shortFulls).some((f) => fullFulls.has(f))) return false
+  }
+  const shortOwners = extractRepoDimensionSet(shortRepos, 'repo-owner:')
+  const fullOwners = extractRepoDimensionSet(fullExplicitRepos, 'repo-owner:')
+  if (shortOwners.size > 0 && fullOwners.size > 0) {
+    if (!Array.from(shortOwners).some((o) => fullOwners.has(o))) return false
+  }
+  const shortSlugs = extractRepoDimensionSet(shortRepos, 'repo-slug:')
+  const fullSlugs = extractRepoDimensionSet(fullExplicitRepos, 'repo-slug:')
+  if (shortSlugs.size > 0 && fullSlugs.size > 0) {
+    if (!Array.from(shortSlugs).some((s) => fullSlugs.has(s))) return false
+  }
+  if (fullExplicitRepos.size > 0) {
+    return Array.from(shortRepos).some((k) => fullExplicitRepos.has(k))
+  }
+  if (fullNamespaceSlug) {
+    return shortRepos.has(`repo-slug:${fullNamespaceSlug}`)
+  }
+  return false
+}
+
 const NON_TASK_TECH_PREFIXES = new Set([
   'UTF',
   'SHA',
@@ -2607,6 +2804,8 @@ type NormalizedTerminalEntry = {
   handle: string
   recordedPaneKey: string | null
   worktreeId: string | null
+  dispatchId: string | null
+  sessionId: string | null
   orphaned: boolean
 }
 
@@ -2637,11 +2836,19 @@ function normalizeTerminalEntries(rawTerminals: readonly RawTerminalEntry[]): No
         : null
     const worktreeId =
       typeof raw.worktreeId === 'string' && raw.worktreeId.trim() ? raw.worktreeId.trim() : null
+    const dispatchId = normalizeDispatchRef(raw.dispatchId)
+    const explicitSessionId =
+      typeof raw.sessionId === 'string' && raw.sessionId.trim()
+        ? normalizeChatId(raw.sessionId)
+        : null
+    const sessionId = explicitSessionId ?? extractChatIdFromPaneKey(recordedPaneKey)
     const isOrphaned = raw.orphaned === true
     const entry: NormalizedTerminalEntry = {
       handle,
       recordedPaneKey,
       worktreeId,
+      dispatchId,
+      sessionId,
       orphaned: isOrphaned
     }
     if (isOrphaned) {
@@ -2683,6 +2890,7 @@ export function normalizeLocalWorktrees(
     taskSummary: string
     startedAt: number
     worktreeId: string | null
+    worktreeCleaned: boolean
     workspaceKind: WorkerWorkspaceKind
     hostId: string
     botId: string | null
@@ -2825,13 +3033,26 @@ export function normalizeLocalWorktrees(
         wIdx,
         aIdx,
         paneKey,
-        terminalHandle: null,
+        terminalHandle: (() => {
+          const directHandle =
+            typeof agent.terminalHandle === 'string' && agent.terminalHandle.trim()
+              ? agent.terminalHandle.trim()
+              : typeof agent.terminal === 'string' && agent.terminal.trim()
+                ? agent.terminal.trim()
+                : ''
+          if (directHandle && !claimedTerminalHandles.has(directHandle)) {
+            claimedTerminalHandles.add(directHandle)
+            return directHandle
+          }
+          return null
+        })(),
         status: podStatus,
         agentName,
         branch,
         taskSummary,
         startedAt,
         worktreeId,
+        worktreeCleaned: entry.worktreeCleaned === true,
         workspaceKind,
         hostId,
         botId,
@@ -2851,7 +3072,7 @@ export function normalizeLocalWorktrees(
 
   // Pass 1: Bind terminal handles by exact recordedPaneKey === agent.paneKey
   for (const draft of drafts) {
-    if (!draft.paneKey) {
+    if (draft.terminalHandle || !draft.paneKey) {
       continue
     }
     const exactMatch = validTerminals.find(
@@ -2860,6 +3081,32 @@ export function normalizeLocalWorktrees(
     if (exactMatch) {
       claimedTerminalHandles.add(exactMatch.handle)
       draft.terminalHandle = exactMatch.handle
+    }
+  }
+
+  // Pass 1b: Bind structured worker handles (e.g. `structworker_*`) by exact dispatchRef or agent sessionId
+  for (const draft of drafts) {
+    if (draft.terminalHandle || !draft.dispatchRef) {
+      continue
+    }
+    const byDispatch = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.dispatchId === draft.dispatchRef
+    )
+    if (byDispatch) {
+      claimedTerminalHandles.add(byDispatch.handle)
+      draft.terminalHandle = byDispatch.handle
+    }
+  }
+  for (const draft of drafts) {
+    if (draft.terminalHandle || !draft.agentChatId) {
+      continue
+    }
+    const bySession = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.sessionId === draft.agentChatId
+    )
+    if (bySession) {
+      claimedTerminalHandles.add(bySession.handle)
+      draft.terminalHandle = bySession.handle
     }
   }
 
@@ -2911,6 +3158,7 @@ export function normalizeLocalWorktrees(
         ...(draft.agentChatId ? { sessionId: draft.agentChatId } : {}),
         terminalHandle: draft.terminalHandle,
         worktreeId: draft.worktreeId,
+        ...(draft.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: draft.workspaceKind,
         hostId: draft.hostId
       },
@@ -3326,7 +3574,8 @@ function mergeNodeWorkerPods(
   const hasTaskConflict = (
     lp: (typeof liveMetas)[number],
     dp: ActiveDispatchCandidate
-  ): boolean => Boolean(lp.taskKey && dp.taskKey && lp.taskKey !== dp.taskKey)
+  ): boolean =>
+    Boolean(lp.taskKey && dp.taskKey && !areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey))
 
   const tryPairPass = (
     predicate: (lp: (typeof liveMetas)[number], dp: ActiveDispatchCandidate) => boolean
@@ -3348,17 +3597,19 @@ function mergeNodeWorkerPods(
   // Pass 1: Exact dispatchRef match across all active dispatches
   tryPairPass((lp, dp) => Boolean(dp.ref && lp.ref === dp.ref))
 
-  // Pass 2a: Exact taskKey + compatible agentName without dispatchRef conflict
+  // Pass 2a: Exact/suffix-compatible taskKey + compatible agentName without dispatchRef conflict
   tryPairPass(
     (lp, dp) =>
-      Boolean(dp.taskKey && lp.taskKey === dp.taskKey) &&
+      Boolean(dp.taskKey && areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey)) &&
       !hasRefConflict(lp, dp) &&
       (lp.agentLower === dp.agentLower || dp.agentLower === 'worker' || lp.agentLower === 'worker')
   )
 
-  // Pass 2b: Exact taskKey without dispatchRef conflict
+  // Pass 2b: Exact/suffix-compatible taskKey without dispatchRef conflict
   tryPairPass(
-    (lp, dp) => Boolean(dp.taskKey && lp.taskKey === dp.taskKey) && !hasRefConflict(lp, dp)
+    (lp, dp) =>
+      Boolean(dp.taskKey && areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey)) &&
+      !hasRefConflict(lp, dp)
   )
 
   // Pass 3: Fuzzy same agentName ONLY when neither dispatchRef nor taskKey conflicts
@@ -3378,6 +3629,9 @@ function mergeNodeWorkerPods(
       const target = merged[liveIdx]
       if (!target.dispatchRef && dp.dPod.dispatchRef) {
         target.dispatchRef = dp.dPod.dispatchRef
+      }
+      if (!target.terminalHandle && dp.dPod.terminalHandle) {
+        target.terminalHandle = dp.dPod.terminalHandle
       }
       if ((!target.taskSummary || target.taskSummary === '运行中') && dp.dPod.taskSummary) {
         target.taskSummary = dp.dPod.taskSummary
@@ -4845,6 +5099,7 @@ export function aggregateDualZoneState(params: {
   }>
   completedDispatches?: readonly RawCompletedDispatchRecord[]
   chatTriggerOrigins?: ReadonlyMap<string, ChatTriggerOrigin>
+  isWorktreeCleaned?: (worktreeId: string) => boolean
   nowMs: number
 }): {
   items: InboxItem[]
@@ -4978,6 +5233,368 @@ export function aggregateDualZoneState(params: {
       )
     )
 
+  const allEvents = extractOrchestrationRecords(
+    params.messages,
+    params.bots,
+    chatLookup,
+    params.nowMs
+  )
+  const podRecords = normalizeLocalWorktrees(
+    params.worktrees,
+    params.bots,
+    params.nowMs,
+    params.terminals ?? []
+  )
+  const botHomeSignals = extractBotHomeWorkingSignals(
+    params.worktrees,
+    params.bots,
+    chatLookup,
+    params.nowMs
+  )
+
+  const resolveContextualTaskKey = (() => {
+    const taskKeysByChat = new Map<string, Set<string>>()
+    const reposByChat = new Map<string, Set<string>>()
+    const taskKeysByUrlKey = new Map<string, Set<string>>()
+    const explicitReposByTaskKey = new Map<string, Set<string>>()
+    const allMultiSegmentKeys = new Set<string>()
+
+    const addSetItem = (map: Map<string, Set<string>>, k: string, v: string): boolean => {
+      let s = map.get(k)
+      if (!s) {
+        s = new Set<string>()
+        map.set(k, s)
+      }
+      if (s.has(v)) return false
+      s.add(v)
+      return true
+    }
+
+    const observeSample = (sample: {
+      taskKey: string | null | undefined
+      chatIds?: ReadonlyArray<string | null | undefined>
+      repoKeys?: ReadonlyArray<string>
+      urlKeys?: ReadonlyArray<string>
+    }): void => {
+      const tk = typeof sample.taskKey === 'string' && sample.taskKey.trim() ? sample.taskKey.trim() : null
+      const nonHomeChats: string[] = []
+      for (const rawCid of sample.chatIds ?? []) {
+        if (typeof rawCid === 'string' && rawCid.trim()) {
+          const cid = normalizeChatId(rawCid)
+          if (cid && !isChatHome(cid, undefined, chatLookup)) {
+            nonHomeChats.push(cid)
+          }
+        }
+      }
+      const rKeys = sample.repoKeys ?? []
+      for (const cid of nonHomeChats) {
+        if (tk) addSetItem(taskKeysByChat, cid, tk)
+        for (const rk of rKeys) addSetItem(reposByChat, cid, rk)
+      }
+      if (tk) {
+        if (extractFullTaskKeyNamespaceSlug(tk)) {
+          allMultiSegmentKeys.add(tk)
+        }
+        for (const rk of rKeys) {
+          addSetItem(explicitReposByTaskKey, tk, rk)
+        }
+        for (const uk of sample.urlKeys ?? []) {
+          if (uk) addSetItem(taskKeysByUrlKey, uk, tk)
+        }
+      }
+    }
+
+    for (const [cid, ck] of chatTaskKeyByChatId.entries()) {
+      observeSample({ taskKey: ck, chatIds: [cid] })
+    }
+    for (const pair of allCombinedRawPairs) {
+      if (!pair?.rawItem) continue
+      const rawCid = typeof pair.rawItem.chat?.id === 'string' ? pair.rawItem.chat.id : ''
+      const cid = rawCid ? normalizeChatId(rawCid) : null
+      const homeFlag = isChatHome(cid, pair.rawItem.chat?.kind, chatLookup)
+      const itemTitle = typeof pair.rawItem.title === 'string' ? pair.rawItem.title : ''
+      const chatTitle =
+        (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
+        (!homeFlag && cid ? chatTitleByChatId.get(cid) ?? '' : '')
+      const tk = extractItemOwnTaskKey(itemTitle) ?? extractTaskKey(chatTitle)
+      const desc = typeof pair.rawItem.description === 'string' ? pair.rawItem.description : ''
+      const closeNote = typeof pair.rawItem.closeNote === 'string' ? pair.rawItem.closeNote : ''
+      const links = extractExternalLinks(pair.rawItem.links, [desc, closeNote])
+      observeSample({
+        taskKey: tk,
+        chatIds: !homeFlag && cid ? [cid] : [],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [itemTitle, desc, closeNote] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+      for (const childTk of extractItemClaimedChildTaskKeys(pair.rawItem)) {
+        observeSample({
+          taskKey: childTk,
+          chatIds: !homeFlag && cid ? [cid] : [],
+          repoKeys: extractRepoIdentityKeys({ links, texts: [itemTitle, desc, closeNote] })
+        })
+      }
+    }
+    for (const item of params.needsYouItems) {
+      const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
+      const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
+      const tk = item.taskKey ?? extractItemOwnTaskKey(item.title) ?? extractTaskKey(chatTitle)
+      const links = item.externalLinks ?? []
+      observeSample({
+        taskKey: tk,
+        chatIds: !homeFlag && item.chatId ? [item.chatId] : [],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [item.title, item.context] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+    for (let i = 0; i < allEvents.length; i++) {
+      const ev = allEvents[i]
+      const rawMsg = params.messages[i]
+      const rawSubj = typeof rawMsg?.subject === 'string' ? rawMsg.subject : ''
+      const rawBody = typeof rawMsg?.body === 'string' ? rawMsg.body : ''
+      const links = extractExternalLinks(undefined, [rawSubj, rawBody])
+      observeSample({
+        taskKey: ev.taskKey,
+        chatIds: [
+          ev.fromChatId ?? ev.fromActor?.chatId ?? null,
+          ev.toChatId ?? ev.toActor?.chatId ?? null
+        ],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [rawSubj, rawBody] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+    for (const rec of podRecords) {
+      observeSample({
+        taskKey: rec.taskKey,
+        chatIds: [rec.parentChatId, rec.agentChatId],
+        repoKeys: extractRepoIdentityKeys({
+          worktreeId: rec.pod.worktreeId,
+          links: rec.externalLinks ?? [],
+          texts: [rec.pod.taskSummary]
+        }),
+        urlKeys: extractCanonicalBusinessUrlKeys(rec.externalLinks ?? [])
+      })
+    }
+    for (const sig of botHomeSignals) {
+      observeSample({
+        taskKey: sig.taskKey,
+        chatIds: !sig.isHomeChat && sig.chatId ? [sig.chatId] : []
+      })
+    }
+    for (const wt of params.worktrees) {
+      if (!wt || typeof wt !== 'object' || wt.isArchived === true || wt.botHome === true) continue
+      const wtId = typeof wt.worktreeId === 'string' && wt.worktreeId.trim() ? wt.worktreeId.trim() : null
+      const isMainWt = wt.isMainWorktree === true
+      const rawBranch =
+        typeof wt.branch === 'string' && wt.branch.trim()
+          ? wt.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const linked = extractLinkedItems(wt, botsById, botsByNameLower)
+      const wtRepos = extractRepoIdentityKeys({
+        worktreeId: wtId,
+        isMainWorktree: isMainWt,
+        links: linked.externalLinks
+      })
+      const wtUrls = extractCanonicalBusinessUrlKeys(linked.externalLinks)
+      for (const a of Array.isArray(wt.agents) ? wt.agents : []) {
+        if (!a || typeof a !== 'object') continue
+        const aSid =
+          typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
+            ? normalizeChatId(a.orcaSessionId)
+            : extractChatIdFromPaneKey(a.paneKey)
+        const meta = extractAgentDispatchMeta(a)
+        const parentCid =
+          extractChatIdFromPaneKey(a.parentPaneKey) ??
+          (meta.coordinatorChatId && meta.coordinatorChatId !== aSid
+            ? meta.coordinatorChatId
+            : null)
+        const tk =
+          extractTaskKey(
+            typeof a.taskTitle === 'string' ? a.taskTitle : '',
+            typeof a.conversationName === 'string' ? a.conversationName : '',
+            typeof wt.displayName === 'string' ? wt.displayName : ''
+          ) ?? extractBranchTaskKey(rawBranch)
+        observeSample({
+          taskKey: tk,
+          chatIds: [parentCid, aSid],
+          repoKeys: wtRepos,
+          urlKeys: wtUrls
+        })
+      }
+    }
+    for (const rec of params.completedDispatches ?? []) {
+      if (!rec || rec.linkedToBotItem === true) continue
+      const coordCid =
+        typeof rec.coordinatorChatId === 'string' && rec.coordinatorChatId.trim()
+          ? normalizeChatId(rec.coordinatorChatId)
+          : null
+      const isCoordHome = isChatHome(coordCid, undefined, chatLookup)
+      const coordTitle =
+        !isCoordHome && coordCid
+          ? chatTitleByChatId.get(coordCid) ??
+            (typeof rec.coordinatorTitle === 'string' ? rec.coordinatorTitle.trim() : '')
+          : ''
+      const rawTitle = typeof rec.taskTitle === 'string' ? rec.taskTitle.trim() : ''
+      const rawBranch =
+        typeof rec.branch === 'string' && rec.branch.trim()
+          ? rec.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const tk = extractTaskKey(rawTitle, coordTitle) ?? extractBranchTaskKey(rawBranch)
+      const resMd = typeof rec.resultMarkdown === 'string' ? rec.resultMarkdown : ''
+      const links = extractExternalLinks(undefined, [rawTitle, resMd])
+      observeSample({
+        taskKey: tk,
+        chatIds: !isCoordHome && coordCid ? [coordCid] : [],
+        repoKeys: extractRepoIdentityKeys({
+          worktreeId: rec.worktreeId ?? null,
+          links,
+          texts: [rawTitle, resMd]
+        }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+
+    // Propagate suffix-compatible canonical taskKeys across non-home chat handoff/question edges
+    for (let pass = 0; pass < 4; pass++) {
+      let grew = false
+      for (const ev of allEvents) {
+        const fromId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+        const toId = ev.toChatId ?? ev.toActor?.chatId ?? null
+        if (
+          !fromId ||
+          !toId ||
+          fromId === toId ||
+          isChatHome(fromId, undefined, chatLookup) ||
+          isChatHome(toId, undefined, chatLookup)
+        ) {
+          continue
+        }
+        const keysA = taskKeysByChat.get(fromId)
+        const keysB = taskKeysByChat.get(toId)
+        if (!keysA && !keysB) continue
+        const snapshotA = keysA ? Array.from(keysA) : []
+        const snapshotB = keysB ? Array.from(keysB) : []
+        for (const ka of snapshotA) {
+          if (ev.taskKey && !areTaskKeysSuffixCompatible(ka, ev.taskKey)) continue
+          for (const kb of snapshotB) {
+            if (ev.taskKey && !areTaskKeysSuffixCompatible(kb, ev.taskKey)) continue
+            if (areTaskKeysSuffixCompatible(ka, kb)) {
+              const canon = pickCanonicalTaskKey(ka, kb)
+              if (addSetItem(taskKeysByChat, fromId, canon)) grew = true
+              if (addSetItem(taskKeysByChat, toId, canon)) grew = true
+            }
+          }
+        }
+      }
+      if (!grew) break
+    }
+
+    return (
+      rawTaskKey: string | null | undefined,
+      ctx?: {
+        chatIds?: ReadonlyArray<string | null | undefined>
+        repoKeys?: ReadonlyArray<string>
+        urlKeys?: ReadonlyArray<string>
+      }
+    ): string | null => {
+      const tk = typeof rawTaskKey === 'string' && rawTaskKey.trim() ? rawTaskKey.trim() : null
+      if (!tk || allMultiSegmentKeys.size === 0) {
+        return tk
+      }
+
+      const directCandidates = new Set<string>()
+      const effectiveRepos = new Set<string>(ctx?.repoKeys ?? [])
+
+      for (const rawCid of ctx?.chatIds ?? []) {
+        if (typeof rawCid !== 'string' || !rawCid.trim()) continue
+        const cid = normalizeChatId(rawCid)
+        if (!cid || isChatHome(cid, undefined, chatLookup)) continue
+        const chatKeys = taskKeysByChat.get(cid)
+        if (chatKeys) {
+          for (const ck of chatKeys) directCandidates.add(ck)
+        }
+        const chatRepos = reposByChat.get(cid)
+        if (chatRepos && effectiveRepos.size === 0) {
+          const chatSlugs = extractRepoDimensionSet(chatRepos, 'repo-slug:')
+          if (chatSlugs.size <= 1) {
+            for (const rk of chatRepos) effectiveRepos.add(rk)
+          }
+        }
+      }
+      for (const uk of ctx?.urlKeys ?? []) {
+        const urlTks = taskKeysByUrlKey.get(uk)
+        if (urlTks) {
+          for (const utk of urlTks) directCandidates.add(utk)
+        }
+      }
+
+      const directUpgraded = pickUniqueLongestCompatibleTaskKey(tk, directCandidates)
+      if (directUpgraded) {
+        return directUpgraded
+      }
+
+      if (effectiveRepos.size > 0) {
+        const repoCandidates = new Set<string>()
+        for (const fullKey of allMultiSegmentKeys) {
+          if (fullKey.length <= tk.length || !areTaskKeysSuffixCompatible(tk, fullKey)) {
+            continue
+          }
+          const fullExplicitRepos = explicitReposByTaskKey.get(fullKey) ?? new Set<string>()
+          const fullNsSlug = extractFullTaskKeyNamespaceSlug(fullKey)
+          if (doRepoIdentitiesMatchForTaskKey(effectiveRepos, fullExplicitRepos, fullNsSlug)) {
+            repoCandidates.add(fullKey)
+          }
+        }
+        const repoUpgraded = pickUniqueLongestCompatibleTaskKey(tk, repoCandidates)
+        if (repoUpgraded) {
+          return repoUpgraded
+        }
+      }
+
+      return tk
+    }
+  })()
+
+  for (const [cid, ck] of Array.from(chatTaskKeyByChatId.entries())) {
+    const resolved = resolveContextualTaskKey(ck, { chatIds: [cid] })
+    if (resolved && resolved !== ck) {
+      chatTaskKeyByChatId.set(cid, resolved)
+    }
+  }
+  for (let i = 0; i < allEvents.length; i++) {
+    const ev = allEvents[i]
+    if (!ev.taskKey) continue
+    const rawMsg = params.messages[i]
+    const rawSubj = typeof rawMsg?.subject === 'string' ? rawMsg.subject : ''
+    const rawBody = typeof rawMsg?.body === 'string' ? rawMsg.body : ''
+    const links = extractExternalLinks(undefined, [rawSubj, rawBody])
+    ev.taskKey = resolveContextualTaskKey(ev.taskKey, {
+      chatIds: [
+        ev.fromChatId ?? ev.fromActor?.chatId ?? null,
+        ev.toChatId ?? ev.toActor?.chatId ?? null
+      ],
+      repoKeys: extractRepoIdentityKeys({ links, texts: [rawSubj, rawBody] }),
+      urlKeys: extractCanonicalBusinessUrlKeys(links)
+    })
+  }
+  for (const rec of podRecords) {
+    if (!rec.taskKey) continue
+    rec.taskKey = resolveContextualTaskKey(rec.taskKey, {
+      chatIds: [rec.parentChatId, rec.agentChatId],
+      repoKeys: extractRepoIdentityKeys({
+        worktreeId: rec.pod.worktreeId,
+        links: rec.externalLinks ?? [],
+        texts: [rec.pod.taskSummary]
+      }),
+      urlKeys: extractCanonicalBusinessUrlKeys(rec.externalLinks ?? [])
+    })
+  }
+  for (const sig of botHomeSignals) {
+    if (!sig.taskKey) continue
+    sig.taskKey = resolveContextualTaskKey(sig.taskKey, {
+      chatIds: !sig.isHomeChat && sig.chatId ? [sig.chatId] : []
+    })
+  }
+
   for (const pair of allCombinedRawPairs) {
     if (!pair?.rawItem) {
       continue
@@ -5006,7 +5623,15 @@ export function aggregateDualZoneState(params: {
       (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
       (!homeFlag && cleanChatId ? chatTitleByChatId.get(cleanChatId) ?? '' : '')
     const itemOwnTaskKey = extractItemOwnTaskKey(itemTitle)
-    const tk = itemOwnTaskKey ?? extractTaskKey(itemChatTitle)
+    const rawTk = itemOwnTaskKey ?? extractTaskKey(itemChatTitle)
+    const itemDesc = typeof pair.rawItem.description === 'string' ? pair.rawItem.description : ''
+    const itemCloseNote = typeof pair.rawItem.closeNote === 'string' ? pair.rawItem.closeNote : ''
+    const itemLinks = extractExternalLinks(pair.rawItem.links, [itemDesc, itemCloseNote])
+    const tk = resolveContextualTaskKey(rawTk, {
+      chatIds: !homeFlag && cleanChatId ? [cleanChatId] : [],
+      repoKeys: extractRepoIdentityKeys({ links: itemLinks, texts: [itemTitle, itemDesc, itemCloseNote] }),
+      urlKeys: extractCanonicalBusinessUrlKeys(itemLinks)
+    })
 
     if (cleanChatId) {
       const rawNum =
@@ -5045,7 +5670,13 @@ export function aggregateDualZoneState(params: {
     const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
     const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
     const itemOwnTaskKey = extractItemOwnTaskKey(item.title)
-    const tk = item.taskKey ?? itemOwnTaskKey ?? extractTaskKey(chatTitle)
+    const rawTk = item.taskKey ?? itemOwnTaskKey ?? extractTaskKey(chatTitle)
+    const itemLinks = item.externalLinks ?? []
+    const tk = resolveContextualTaskKey(rawTk, {
+      chatIds: !homeFlag && item.chatId ? [item.chatId] : [],
+      repoKeys: extractRepoIdentityKeys({ links: itemLinks, texts: [item.title, item.context] }),
+      urlKeys: extractCanonicalBusinessUrlKeys(itemLinks)
+    })
     if (tk && !homeFlag) {
       if (!chatTaskKeyByChatId.has(item.chatId)) {
         chatTaskKeyByChatId.set(item.chatId, tk)
@@ -5071,7 +5702,6 @@ export function aggregateDualZoneState(params: {
     }
   }
 
-  const allEvents = extractOrchestrationRecords(params.messages, params.bots, chatLookup, params.nowMs)
   for (const ev of allEvents) {
     if (!ev.taskKey) {
       continue
@@ -5085,19 +5715,6 @@ export function aggregateDualZoneState(params: {
       chatTaskKeyByChatId.set(fromId, ev.taskKey)
     }
   }
-
-  const podRecords = normalizeLocalWorktrees(
-    params.worktrees,
-    params.bots,
-    params.nowMs,
-    params.terminals ?? []
-  )
-  const botHomeSignals = extractBotHomeWorkingSignals(
-    params.worktrees,
-    params.bots,
-    chatLookup,
-    params.nowMs
-  )
   const consumedSignalKeys = new Set<string>()
   const workingChatIds = new Set<string>()
   const workingTaskKeys = new Set<string>()
@@ -5195,7 +5812,16 @@ export function aggregateDualZoneState(params: {
           : '任务'
     const description = typeof rawItem.description === 'string' ? rawItem.description : ''
     const closeNote = typeof rawItem.closeNote === 'string' ? rawItem.closeNote : ''
-    const initialTaskKey = extractTaskKey(rawTitle, rawChatTitle)
+    const extractedLinks = extractExternalLinks(rawItem.links, [description, closeNote])
+    const urlKeys = extractCanonicalBusinessUrlKeys(extractedLinks)
+    const initialTaskKey = resolveContextualTaskKey(extractTaskKey(rawTitle, rawChatTitle), {
+      chatIds: !isHome && chatId ? [chatId] : [],
+      repoKeys: extractRepoIdentityKeys({
+        links: extractedLinks,
+        texts: [rawTitle, description, closeNote]
+      }),
+      urlKeys
+    })
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
       chatId,
@@ -5205,8 +5831,6 @@ export function aggregateDualZoneState(params: {
       chatTaskKeyByChatId
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
-    const extractedLinks = extractExternalLinks(rawItem.links, [description, closeNote])
-    const urlKeys = extractCanonicalBusinessUrlKeys(extractedLinks)
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
     const pipelineKey = extractPipelineKey({
       taskKey,
@@ -5240,7 +5864,18 @@ export function aggregateDualZoneState(params: {
     const bot: RawBotSummary = botsById.get(item.botId) ?? { id: item.botId, name: item.botName }
     const isHome = isChatHome(item.chatId, undefined, chatLookup)
     const rawChatTitle = !isHome ? chatTitleByChatId.get(item.chatId) ?? '' : ''
-    const initialTaskKey = item.taskKey ?? extractTaskKey(item.title, rawChatTitle)
+    const urlKeys = extractCanonicalBusinessUrlKeys(item.externalLinks ?? [])
+    const initialTaskKey = resolveContextualTaskKey(
+      item.taskKey ?? extractTaskKey(item.title, rawChatTitle),
+      {
+        chatIds: !isHome && item.chatId ? [item.chatId] : [],
+        repoKeys: extractRepoIdentityKeys({
+          links: item.externalLinks ?? [],
+          texts: [item.title, item.context]
+        }),
+        urlKeys
+      }
+    )
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
       chatId: item.chatId,
@@ -5250,7 +5885,6 @@ export function aggregateDualZoneState(params: {
       chatTaskKeyByChatId
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
-    const urlKeys = extractCanonicalBusinessUrlKeys(item.externalLinks ?? [])
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
     const pipelineKey = extractPipelineKey({
       taskKey,
@@ -7044,6 +7678,7 @@ export function aggregateDualZoneState(params: {
       agentName: string
       branch: string | null
       worktreeId: string | null
+      worktreeCleaned?: boolean
       workspaceKind: WorkerWorkspaceKind
       startedAt: number
       completedAt: number
@@ -7126,21 +7761,32 @@ export function aggregateDualZoneState(params: {
         typeof rec.branch === 'string' && rec.branch.trim()
           ? rec.branch.trim().replace(/^refs\/heads\//, '')
           : ''
-      const taskKey =
-        extractTaskKey(rawTaskTitle, coordinatorTitle) ?? extractBranchTaskKey(rawBranch)
-      const resolvedBot = resolveSeedBot(rec.botId, rec.botName, coordinatorChatId)
       const closeNote =
         typeof rec.resultMarkdown === 'string' && rec.resultMarkdown.trim()
           ? rec.resultMarkdown.trim()
           : null
+      const seedLinks = extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? ''])
+      const cleanSeedWtId =
+        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
+      const taskKey = resolveContextualTaskKey(
+        extractTaskKey(rawTaskTitle, coordinatorTitle) ?? extractBranchTaskKey(rawBranch),
+        {
+          chatIds: !isCoordHome && coordinatorChatId ? [coordinatorChatId] : [],
+          repoKeys: extractRepoIdentityKeys({
+            worktreeId: cleanSeedWtId,
+            links: seedLinks,
+            texts: [rawTaskTitle, closeNote ?? '']
+          }),
+          urlKeys: extractCanonicalBusinessUrlKeys(seedLinks)
+        }
+      )
+      const resolvedBot = resolveSeedBot(rec.botId, rec.botName, coordinatorChatId)
       const summaryCandidate =
         (typeof rec.summary === 'string' && rec.summary.trim()) ||
         (closeNote ? truncateSingleLine(closeNote, MAX_WORKER_TASK_SUMMARY_CHARS) : '') ||
         rawTaskTitle ||
         coordinatorTitle ||
         '独立任务已完成'
-      const cleanSeedWtId =
-        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
       const seedWorkspaceKind = rec.workspaceKind ?? 'worktree'
       if (
         cleanSeedWtId &&
@@ -7170,10 +7816,11 @@ export function aggregateDualZoneState(params: {
         ),
         branch: rawBranch ? truncateSingleLine(rawBranch, MAX_BRANCH_CHARS) : null,
         worktreeId: cleanSeedWtId,
+        ...(rec.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: seedWorkspaceKind,
         startedAt,
         completedAt,
-        externalLinks: extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? '']),
+        externalLinks: seedLinks,
         ...(rec.triggerKind ? { triggerKind: rec.triggerKind } : {})
       })
     }
@@ -7349,13 +7996,22 @@ export function aggregateDualZoneState(params: {
           coordTaskKey && !hasForeignTaskReferenceOnly(rawTaskTitle, coordTaskKey)
             ? coordinatorTitle
             : ''
-        const taskKey =
+        const rawWtSeedTaskKey =
           extractTaskKey(
             rawTaskTitle,
             hasDispatchCredential ? conversationName : '',
             hasDispatchCredential ? entryDisplayName : '',
             hasDispatchCredential ? safeCoordTitleForKey : ''
           ) ?? (hasDispatchCredential || rawTaskTitle ? extractBranchTaskKey(rawBranch) : null)
+        const taskKey = resolveContextualTaskKey(rawWtSeedTaskKey, {
+          chatIds: [!isCoordHome && coordinatorChatId ? coordinatorChatId : null, agentChatId],
+          repoKeys: extractRepoIdentityKeys({
+            worktreeId,
+            isMainWorktree: isMainWt,
+            links: linked.externalLinks
+          }),
+          urlKeys: extractCanonicalBusinessUrlKeys(linked.externalLinks)
+        })
 
         const completedAt = toEpochMs(
           agent.updatedAt,
@@ -7409,6 +8065,7 @@ export function aggregateDualZoneState(params: {
           ),
           branch,
           worktreeId: worktreeId ?? `wt:${wIdx}:${aIdx}`,
+          ...(entry.worktreeCleaned === true ? { worktreeCleaned: true } : {}),
           workspaceKind,
           startedAt,
           completedAt,
@@ -7480,8 +8137,24 @@ export function aggregateDualZoneState(params: {
           : null
       const rawSubject = typeof msg.subject === 'string' ? msg.subject.trim() : ''
       const rawBody = typeof msg.body === 'string' ? msg.body.trim() : ''
-      const taskKey = extractTaskKey(rawSubject)
       const msgLinks = extractExternalLinks(undefined, [rawSubject, rawBody])
+      const explicitChatId =
+        typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
+      const toChatId = extractChatIdFromHandle(msg.to_handle ?? msg.to, explicitChatId, chatLookup)
+      const fromChatId = extractChatIdFromHandle(msg.from_handle ?? msg.from, null, chatLookup)
+      const runHint = runId ? runCoordinatorHintByRunId.get(runId) ?? null : null
+      const coordinatorChatId = toChatId ?? runHint?.chatId ?? null
+      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+      const coordinatorTitle =
+        !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
+      const taskKey = resolveContextualTaskKey(
+        extractTaskKey(rawSubject) ?? extractTaskKey(coordinatorTitle),
+        {
+          chatIds: !isCoordHome && coordinatorChatId ? [coordinatorChatId] : [],
+          repoKeys: extractRepoIdentityKeys({ links: msgLinks, texts: [rawSubject, rawBody] }),
+          urlKeys: extractCanonicalBusinessUrlKeys(msgLinks)
+        }
+      )
 
       // Try enriching existing Source A/B seed first (never across conflicting taskKey/taskId/runId)
       const matchedExisting = seeds.filter((s) => {
@@ -7515,12 +8188,6 @@ export function aggregateDualZoneState(params: {
         continue
       }
 
-      const explicitChatId =
-        typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
-      const toChatId = extractChatIdFromHandle(msg.to_handle ?? msg.to, explicitChatId, chatLookup)
-      const fromChatId = extractChatIdFromHandle(msg.from_handle ?? msg.from, null, chatLookup)
-      const runHint = runId ? runCoordinatorHintByRunId.get(runId) ?? null : null
-      const coordinatorChatId = toChatId ?? runHint?.chatId ?? null
       const resolvedBot = resolveSeedBot(
         runHint?.botId ?? null,
         runHint?.botName ?? null,
@@ -7529,9 +8196,6 @@ export function aggregateDualZoneState(params: {
       if (!dispatchRef && !taskId && !taskKey && !coordinatorChatId && !resolvedBot.botId) {
         continue
       }
-      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
-      const coordinatorTitle =
-        !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
       const titleCandidate = rawSubject || coordinatorTitle || rawBody || '独立任务已完成'
       seeds.push({
         source: 'inbox',
@@ -7539,7 +8203,7 @@ export function aggregateDualZoneState(params: {
         followUpOfDispatchRef: null,
         taskId,
         runId,
-        taskKey: taskKey ?? extractTaskKey(coordinatorTitle),
+        taskKey,
         status,
         titleCandidate,
         summaryCandidate: truncateSingleLine(rawBody || titleCandidate, MAX_WORKER_TASK_SUMMARY_CHARS),
@@ -7697,6 +8361,7 @@ export function aggregateDualZoneState(params: {
         ...(s.assigneeSessionId ? { sessionId: s.assigneeSessionId } : {}),
         terminalHandle: null,
         worktreeId: cleanWt,
+        ...(s.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: s.workspaceKind,
         hostId: 'local'
       }
@@ -8256,6 +8921,9 @@ export function aggregateDualZoneState(params: {
                 : {}),
               terminalHandle: null,
               worktreeId: cleanWorktreeId,
+              ...(s.worktreeCleaned || existing?.pod.worktreeCleaned
+                ? { worktreeCleaned: true }
+                : {}),
               workspaceKind: s.workspaceKind,
               hostId: 'local'
             },
@@ -8351,6 +9019,115 @@ export function aggregateDualZoneState(params: {
     chatTitleByChatId,
     knownChatItems
   })
+
+  const decorateWorkerPod = (
+    pod: WorkerPod,
+    fallbackBotId: string | null,
+    fallbackChatId: string | null
+  ): WorkerPod => {
+    const cleanBotId =
+      fallbackBotId && fallbackBotId.toLowerCase() !== 'worker' ? fallbackBotId : null
+    const cleanChatId = cleanBotId && fallbackChatId ? fallbackChatId : null
+    const nextCoordBotId =
+      pod.coordinatorBotId !== undefined ? pod.coordinatorBotId : cleanBotId
+    const nextCoordChatId =
+      pod.coordinatorChatId !== undefined ? pod.coordinatorChatId : cleanChatId
+    const nextCleaned =
+      pod.worktreeCleaned === true ||
+      Boolean(
+        pod.worktreeId &&
+          pod.workspaceKind === 'worktree' &&
+          params.isWorktreeCleaned?.(pod.worktreeId)
+      )
+    return {
+      ...pod,
+      coordinatorBotId: nextCoordBotId,
+      coordinatorChatId: nextCoordChatId,
+      ...(nextCleaned ? { worktreeCleaned: true } : {})
+    }
+  }
+
+  const decorateRelayChainPods = (
+    chain: readonly RelayNode[] | undefined,
+    cardBotId: string | null,
+    cardChatId: string | null
+  ): { chain: RelayNode[] | undefined; byPodId: Map<string, WorkerPod> } => {
+    const byPodId = new Map<string, WorkerPod>()
+    if (!chain) {
+      return { chain: undefined, byPodId }
+    }
+    const nextChain = chain.map((node) => {
+      if (!node.workerPods || node.workerPods.length === 0) {
+        return node
+      }
+      const nodeBotId =
+        node.roleKind === 'bot' && node.botId && node.botId.toLowerCase() !== 'worker'
+          ? node.botId
+          : cardBotId
+      const nodeChatId =
+        node.roleKind === 'bot' && node.chatId ? node.chatId : cardChatId
+      const nextPods = node.workerPods.map((p) => {
+        const decorated = decorateWorkerPod(p, nodeBotId, nodeChatId)
+        byPodId.set(decorated.podId, decorated)
+        return decorated
+      })
+      return { ...node, workerPods: nextPods }
+    })
+    return { chain: nextChain, byPodId }
+  }
+
+  for (let i = 0; i < finalItems.length; i++) {
+    const it = finalItems[i]
+    const fallbackBot = it.botId && it.botId.toLowerCase() !== 'worker' ? it.botId : null
+    const { chain, byPodId } = decorateRelayChainPods(
+      it.relayChain,
+      fallbackBot,
+      it.chatId || null
+    )
+    const nextTopPods = it.workerPods
+      ? it.workerPods.map((p) => byPodId.get(p.podId) ?? decorateWorkerPod(p, fallbackBot, it.chatId || null))
+      : it.workerPods
+    finalItems[i] = {
+      ...it,
+      ...(chain !== undefined ? { relayChain: chain } : {}),
+      ...(nextTopPods !== undefined ? { workerPods: nextTopPods } : {})
+    }
+  }
+  for (let i = 0; i < activePipelines.length; i++) {
+    const pipe = activePipelines[i]
+    const fallbackBot =
+      pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker'
+        ? pipe.currentBotId
+        : null
+    const { chain, byPodId } = decorateRelayChainPods(
+      pipe.relayChain,
+      fallbackBot,
+      pipe.currentChatId
+    )
+    activePipelines[i] = {
+      ...pipe,
+      relayChain: chain ?? pipe.relayChain,
+      workerPods: pipe.workerPods.map(
+        (p) => byPodId.get(p.podId) ?? decorateWorkerPod(p, fallbackBot, pipe.currentChatId)
+      )
+    }
+  }
+  for (let i = 0; i < finalCompleted.length; i++) {
+    const pipe = finalCompleted[i]
+    const fallbackBot =
+      pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker'
+        ? pipe.currentBotId
+        : null
+    const { chain } = decorateRelayChainPods(
+      pipe.relayChain,
+      fallbackBot,
+      pipe.currentChatId
+    )
+    finalCompleted[i] = {
+      ...pipe,
+      relayChain: chain ?? pipe.relayChain
+    }
+  }
 
   return {
     items: finalItems,

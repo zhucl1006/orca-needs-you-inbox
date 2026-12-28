@@ -344,6 +344,19 @@ export function bootstrapPanel() {
       return
     }
 
+    if (action === 'open-worker-coordinator') {
+      ev.preventDefault()
+      if (actionEl.hasAttribute('disabled') || actionEl.getAttribute('aria-disabled') === 'true') {
+        return
+      }
+      const podId = actionEl.dataset.podId || null
+      const agentName = actionEl.dataset.agentName || null
+      const botId = actionEl.dataset.botId ?? ''
+      const chatId = actionEl.dataset.chatId ?? ''
+      void ctrl.openWorkerCoordinator({ podId, agentName, botId, chatId })
+      return
+    }
+
     if (action === 'focus-worker') {
       ev.preventDefault()
       if (actionEl.hasAttribute('disabled') || actionEl.getAttribute('aria-disabled') === 'true') {

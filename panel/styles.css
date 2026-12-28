@@ -2651,6 +2651,42 @@ body.light .agents-modal-footer {
   gap: 4px;
 }
 
+.pod-coord-fallback-btn {
+  border-color: var(--ny-card-border, #475569);
+  color: var(--ny-fg, #e8ecf2);
+}
+
+.pod-coord-fallback-btn:hover:not(:disabled) {
+  border-color: var(--ny-blue-border, #3b82f6);
+  color: var(--ny-blue, #3b82f6);
+}
+
+.pod-degraded-reason {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--ny-muted, #94a3b8);
+  background-color: #1e293b;
+  background: var(--ny-pill-bg, rgba(148, 163, 184, 0.1));
+  border: 1px solid var(--ny-card-border, rgba(148, 163, 184, 0.22));
+  white-space: nowrap;
+}
+
+html[data-theme="light"] .pod-degraded-reason,
+body.light .pod-degraded-reason {
+  color: var(--ny-muted, #64748b);
+  background-color: #f1f5f9;
+  background: var(--ny-pill-bg, #f1f5f9);
+  border-color: var(--ny-card-border, #cbd5e1);
+}
+
+.pod-degraded-reason[hidden] {
+  display: none;
+}
+
 .pod-focus-btn.is-disabled,
 .pod-focus-btn:disabled {
   opacity: 0.48;

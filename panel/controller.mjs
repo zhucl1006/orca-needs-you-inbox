@@ -1813,9 +1813,10 @@ export function createPanelController(options) {
   /**
    * @param {readonly WorkerPod[]} pods
    * @param {number} nowMs
+   * @param {{ botId: string | null; chatId: string | null } | null} [coordinatorCtx]
    * @returns {string}
    */
-  function renderWorkerPodsHtml(pods, nowMs) {
+  function renderWorkerPodsHtml(pods, nowMs, coordinatorCtx = null) {
     if (!pods || pods.length === 0) {
       return ''
     }
@@ -1824,6 +1825,7 @@ export function createPanelController(options) {
       const isRunning = pod.status === 'running'
       const isPaused = pod.status === 'blocked' || pod.status === 'waiting'
       const isSettled = !isRunning && !isPaused
+      const isWorktreeCleaned = pod.worktreeCleaned === true
 
       let statusDot = ''
       let statePillHtml = ''
@@ -1856,36 +1858,101 @@ export function createPanelController(options) {
         typeof pod.terminalHandle === 'string' && pod.terminalHandle.trim()
       )
       const hasActivatableWorktree = Boolean(
-        typeof pod.worktreeId === 'string' &&
+        !isWorktreeCleaned &&
+          typeof pod.worktreeId === 'string' &&
           pod.worktreeId.trim() &&
           pod.workspaceKind === 'worktree'
       )
-      const hasFocusableTarget = hasTerminalHandle || hasActivatableWorktree
       const focusKey = resolvePodFocusKey(pod)
       const isFocusing = focusingWorkerKeys.has(focusKey)
       const focusFeedback = workerFocusFeedbackByKey[focusKey] ?? null
 
-      let focusReasonTitle = ''
-      if (isFocusing) {
-        focusReasonTitle = `正在聚焦到 Worker · ${pod.agentName}…`
-      } else if (!hasFocusableTarget) {
-        focusReasonTitle =
-          pod.workspaceKind === 'folder-workspace'
-            ? '不可聚焦：当前 Worker 运行在文件夹工作区（folder-workspace）且无绑定终端句柄，请在 Orca 侧边栏手动打开'
-            : '不可聚焦：当前 Worker 暂无关联终端句柄或可激活的 Worktree'
-      } else if (hasTerminalHandle) {
-        focusReasonTitle = `聚焦到 Worker · ${pod.agentName} 的终端`
-      } else {
-        focusReasonTitle = `该 Worker 无绑定终端句柄，点击回退激活所在 Worktree`
+      let coordBotId = ''
+      let coordChatId = ''
+      if (pod.coordinatorBotId !== undefined || pod.coordinatorChatId !== undefined) {
+        let rawBotId =
+          typeof pod.coordinatorBotId === 'string' ? pod.coordinatorBotId.trim() : ''
+        const rawChatId =
+          typeof pod.coordinatorChatId === 'string' ? pod.coordinatorChatId.trim() : ''
+        if (!rawBotId && rawChatId && coordinatorCtx && coordinatorCtx.chatId === rawChatId) {
+          rawBotId = coordinatorCtx.botId ?? ''
+        }
+        if (rawBotId && rawBotId.toLowerCase() !== 'worker' && rawChatId) {
+          coordBotId = rawBotId
+          coordChatId = rawChatId
+        }
+      } else if (coordinatorCtx && coordinatorCtx.botId && coordinatorCtx.chatId) {
+        coordBotId = coordinatorCtx.botId
+        coordChatId = coordinatorCtx.chatId
       }
+      const hasCoordinatorChat = Boolean(coordBotId && coordChatId)
+      const shouldDegradeFocus = isSettled || (isWorktreeCleaned && !hasTerminalHandle)
 
-      const focusDisabledAttr =
-        !hasFocusableTarget || isFocusing ? 'disabled aria-disabled="true"' : ''
-      const focusBtnStateCls = `${!hasFocusableTarget ? ' is-disabled' : ''}${isFocusing ? ' is-loading' : ''}`
-      const focusBtnContent = isFocusing
-        ? '<span class="pod-focus-spinner spin-ring" aria-hidden="true"></span><span>聚焦中…</span>'
-        : '聚焦'
-      const focusBtnHtml = `<button
+      let actionControlHtml = ''
+      if (shouldDegradeFocus) {
+        if (hasCoordinatorChat) {
+          const degradeTitle =
+            isSettled && isWorktreeCleaned
+              ? '该 Worker 已结束且 Worktree 已清理，点击打开所属协调会话'
+              : isWorktreeCleaned
+                ? '该 Worker 的 Worktree 已清理，点击打开所属协调会话'
+                : '该 Worker 已结束（终端已释放），点击打开所属协调会话'
+          const coordDisabledAttr = isFocusing ? 'disabled aria-disabled="true"' : ''
+          const coordStateCls = isFocusing ? ' is-loading' : ''
+          const coordBtnContent = isFocusing
+            ? '<span class="pod-focus-spinner spin-ring" aria-hidden="true"></span><span>打开中…</span>'
+            : '↗ 协调会话'
+          actionControlHtml = `<button
+                type="button"
+                class="btn btn-xs btn-outline pod-focus-btn pod-coord-fallback-btn${coordStateCls}"
+                data-action="open-worker-coordinator"
+                data-pod-id="${escapeHtml(pod.podId ?? '')}"
+                data-agent-name="${escapeHtml(pod.agentName ?? '')}"
+                data-bot-id="${escapeHtml(coordBotId)}"
+                data-chat-id="${escapeHtml(coordChatId)}"
+                title="${escapeHtml(degradeTitle)}"
+                ${coordDisabledAttr}
+              >${coordBtnContent}</button>`
+        } else {
+          const shortReason = isWorktreeCleaned
+            ? 'Worktree 已清理 · 无协调会话'
+            : '已结束 · 无协调会话'
+          const fullReason =
+            isSettled && isWorktreeCleaned
+              ? '该 Worker 已结束且 Worktree 已清理，且无关联的 Bot 协调会话可跳转'
+              : isWorktreeCleaned
+                ? '该 Worker 的 Worktree 已清理，且无关联的 Bot 协调会话可跳转'
+                : '该 Worker 已结束（终端已释放），且无关联的 Bot 协调会话可跳转'
+          actionControlHtml = `<span
+                class="pod-degraded-reason"
+                data-pod-id="${escapeHtml(pod.podId ?? '')}"
+                role="note"
+                title="${escapeHtml(fullReason)}"
+              >${escapeHtml(shortReason)}</span>`
+        }
+      } else {
+        const hasFocusableTarget = hasTerminalHandle || hasActivatableWorktree
+        let focusReasonTitle = ''
+        if (isFocusing) {
+          focusReasonTitle = `正在聚焦到 Worker · ${pod.agentName}…`
+        } else if (!hasFocusableTarget) {
+          focusReasonTitle =
+            pod.workspaceKind === 'folder-workspace'
+              ? '不可聚焦：当前 Worker 运行在文件夹工作区（folder-workspace）且无绑定终端句柄，请在 Orca 侧边栏手动打开'
+              : '不可聚焦：当前 Worker 暂无关联终端句柄或可激活的 Worktree'
+        } else if (hasTerminalHandle) {
+          focusReasonTitle = `聚焦到 Worker · ${pod.agentName} 的终端（不可直达时自动激活所在 Worktree）`
+        } else {
+          focusReasonTitle = `该 Worker 暂无绑定终端句柄，点击激活所在 Worktree`
+        }
+
+        const focusDisabledAttr =
+          !hasFocusableTarget || isFocusing ? 'disabled aria-disabled="true"' : ''
+        const focusBtnStateCls = `${!hasFocusableTarget ? ' is-disabled' : ''}${isFocusing ? ' is-loading' : ''}`
+        const focusBtnContent = isFocusing
+          ? '<span class="pod-focus-spinner spin-ring" aria-hidden="true"></span><span>聚焦中…</span>'
+          : '聚焦'
+        actionControlHtml = `<button
                 type="button"
                 class="btn btn-xs btn-outline pod-focus-btn${focusBtnStateCls}"
                 data-action="focus-worker"
@@ -1897,6 +1964,7 @@ export function createPanelController(options) {
                 title="${escapeHtml(focusReasonTitle)}"
                 ${focusDisabledAttr}
               >${focusBtnContent}</button>`
+      }
       const podFeedbackHtml = focusFeedback
         ? `<div class="pod-focus-feedback is-${focusFeedback.tone}" role="status">${escapeHtml(focusFeedback.message)}</div>`
         : ''
@@ -1914,7 +1982,7 @@ export function createPanelController(options) {
               </div>
               <div class="worker-pod-actions">
                 <span class="meta-time">${escapeHtml(formatRelativeTime(timeStampMs, nowMs))}</span>
-                ${focusBtnHtml}
+                ${actionControlHtml}
               </div>
             </div>
             <div class="worker-pod-summary">${escapeHtml(pod.taskSummary)}</div>
@@ -2219,7 +2287,16 @@ export function createPanelController(options) {
         : isApprovalNode
           ? (params.fallbackPods ?? [])
           : []
-    const podsHtml = renderWorkerPodsHtml(pods, nowMs)
+    const nodeHasRealCoord = Boolean(
+      node.roleKind === 'bot' &&
+        node.botId &&
+        node.botId.toLowerCase() !== 'worker' &&
+        node.chatId
+    )
+    const coordinatorCtx = nodeHasRealCoord
+      ? { botId: node.botId, chatId: node.chatId }
+      : null
+    const podsHtml = renderWorkerPodsHtml(pods, nowMs, coordinatorCtx)
 
     const links =
       node.links && node.links.length > 0
@@ -5411,6 +5488,51 @@ export function createPanelController(options) {
     },
 
     /**
+     * @param {{ podId?: string | null; agentName?: string | null; botId?: string | null; chatId?: string | null } | null | undefined} input
+     */
+    async openWorkerCoordinator(input) {
+      const botId = typeof input?.botId === 'string' ? input.botId.trim() : ''
+      const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+      const focusKey = resolvePodFocusKey(input)
+      const agentTag =
+        typeof input?.agentName === 'string' && input.agentName.trim()
+          ? ` Worker · ${input.agentName.trim()}`
+          : ' Worker'
+      if (!botId || botId.toLowerCase() === 'worker' || !chatId) {
+        const msg = `无法打开协调会话：该${agentTag} 暂无关联的归属 Bot 协调会话`
+        workerFocusFeedbackByKey[focusKey] = { tone: 'warning', message: msg }
+        actionNotice = { tone: 'warning', message: msg }
+        showViewportToast('warning', msg)
+        notifyRender()
+        return
+      }
+      if (focusingWorkerKeys.has(focusKey)) {
+        return
+      }
+      focusingWorkerKeys.add(focusKey)
+      delete workerFocusFeedbackByKey[focusKey]
+      actionNotice = null
+      notifyRender()
+      try {
+        await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        const successMsg = `✓ 已打开${agentTag} 所属协调会话`
+        workerFocusFeedbackByKey[focusKey] = { tone: 'success', message: successMsg }
+        showViewportToast('success', successMsg)
+      } catch (err) {
+        const rawErrMsg = toPanelError(err).message
+        const failMsg = `打开协调会话失败：${rawErrMsg}`
+        workerFocusFeedbackByKey[focusKey] = { tone: 'warning', message: failMsg }
+        actionNotice = { tone: 'warning', message: rawErrMsg }
+        showViewportToast('warning', failMsg)
+      } finally {
+        focusingWorkerKeys.delete(focusKey)
+        if (!disposed) {
+          notifyRender()
+        }
+      }
+    },
+
+    /**
      * @param {FocusWorkerInput} input
      */
     async focusWorker(input) {
@@ -5423,6 +5545,9 @@ export function createPanelController(options) {
       actionNotice = null
       notifyRender()
 
+      const hadTerminalHandle = Boolean(
+        typeof input?.terminalHandle === 'string' && input.terminalHandle.trim()
+      )
       /** @type {FocusWorkerInput} */
       const rpcPayload = {
         terminalHandle: input?.terminalHandle ?? null,
@@ -5438,7 +5563,9 @@ export function createPanelController(options) {
         const res = await orcaApi.plugin.request('inbox.focusWorker', rpcPayload)
         const successMsg =
           res?.method === 'worktree'
-            ? `✓ 已激活${agentTag} 所在 Worktree`
+            ? hadTerminalHandle
+              ? `✓ 终端直达未就绪，已回退激活${agentTag} 所在 Worktree`
+              : `✓ 已激活${agentTag} 所在 Worktree（无独立终端句柄）`
             : `✓ 已聚焦到${agentTag} 终端`
         workerFocusFeedbackByKey[focusKey] = { tone: 'success', message: successMsg }
         showViewportToast('success', successMsg)

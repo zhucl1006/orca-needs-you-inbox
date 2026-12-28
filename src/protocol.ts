@@ -115,6 +115,9 @@ export type WorkerPod = {
   sessionId?: string | null
   terminalHandle: string | null
   worktreeId: string | null
+  worktreeCleaned?: boolean
+  coordinatorBotId?: string | null
+  coordinatorChatId?: string | null
   workspaceKind: WorkerWorkspaceKind
   hostId: string
 }

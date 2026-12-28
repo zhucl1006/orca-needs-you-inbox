@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
+import { statSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -17,6 +18,7 @@ import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } 
 import {
   aggregateDualZoneState,
   annotateSharedSessionsAcrossPipelines,
+  areTaskKeysSuffixCompatible,
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
@@ -33,6 +35,7 @@ import {
   normalizeLocalWorktrees,
   parseSettings,
   parseTitleBotPrefix,
+  pickCanonicalTaskKey,
   reconcileRepliedSnapshots,
   sanitizeJsonValue,
   selectItemsToNotify,
@@ -1250,8 +1253,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
 
       let rawWorktrees: RawWorktreeEntry[] = []
+      let worktreePsSucceeded = false
       if (worktreePsSettled.status === 'fulfilled') {
         if (worktreePsSettled.value.ok) {
+          worktreePsSucceeded = true
           rawWorktrees = Array.isArray(worktreePsSettled.value.result?.worktrees)
             ? worktreePsSettled.value.result.worktrees
             : []
@@ -1550,13 +1555,25 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
             const targetChatKnownKey = evToChatId ? knownChatTaskKeys.get(evToChatId) ?? null : null
             const sourceChatKnownKey = evFromChatId ? knownChatTaskKeys.get(evFromChatId) ?? null : null
-            if (targetChatKnownKey && ev.taskKey && ev.taskKey !== targetChatKnownKey) {
+            if (
+              targetChatKnownKey &&
+              ev.taskKey &&
+              !areTaskKeysSuffixCompatible(ev.taskKey, targetChatKnownKey)
+            ) {
               continue
             }
-            if (sourceChatKnownKey && ev.taskKey && ev.taskKey !== sourceChatKnownKey) {
+            if (
+              sourceChatKnownKey &&
+              ev.taskKey &&
+              !areTaskKeysSuffixCompatible(ev.taskKey, sourceChatKnownKey)
+            ) {
               continue
             }
-            if (targetChatKnownKey && sourceChatKnownKey && targetChatKnownKey !== sourceChatKnownKey) {
+            if (
+              targetChatKnownKey &&
+              sourceChatKnownKey &&
+              !areTaskKeysSuffixCompatible(targetChatKnownKey, sourceChatKnownKey)
+            ) {
               continue
             }
             const isDirectDerivation = ev.type === 'handoff' || ev.type === 'question'
@@ -1576,10 +1593,32 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             if (!touchesTrackedChat && !touchesActiveTask && !touchesUnanchoredBot) {
               continue
             }
-            const discoveredKey = ev.taskKey ?? targetChatKnownKey ?? sourceChatKnownKey
+            let discoveredKey = ev.taskKey ?? targetChatKnownKey ?? sourceChatKnownKey
+            if (discoveredKey && targetChatKnownKey) {
+              discoveredKey = pickCanonicalTaskKey(discoveredKey, targetChatKnownKey)
+            }
+            if (discoveredKey && sourceChatKnownKey) {
+              discoveredKey = pickCanonicalTaskKey(discoveredKey, sourceChatKnownKey)
+            }
             if (discoveredKey && !activeTaskKeys.has(discoveredKey)) {
               activeTaskKeys.add(discoveredKey)
               grew = true
+            }
+            if (
+              evToChatId &&
+              discoveredKey &&
+              targetChatKnownKey &&
+              discoveredKey !== targetChatKnownKey
+            ) {
+              knownChatTaskKeys.set(evToChatId, discoveredKey)
+            }
+            if (
+              evFromChatId &&
+              discoveredKey &&
+              sourceChatKnownKey &&
+              discoveredKey !== sourceChatKnownKey
+            ) {
+              knownChatTaskKeys.set(evFromChatId, discoveredKey)
             }
             if (evFromChatId && !trackedChatIds.has(evFromChatId)) {
               trackedChatIds.add(evFromChatId)
@@ -1631,12 +1670,25 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             : Promise.resolve(),
           preliminaryPods.length > 0
             ? (async () => {
-                const { terminals, warning } = await fetchTerminalList(
-                  signal,
-                  getRemainingTimeout,
-                  checkBudgetExceeded
-                )
-                rawTerminals = terminals
+                const [{ terminals, warning }, structuredTerminals] = await Promise.all([
+                  fetchTerminalList(signal, getRemainingTimeout, checkBudgetExceeded),
+                  tokenDiagnosticsEnabled
+                    ? tokenEngine.readActiveWorkerTerminals().catch(() => [])
+                    : Promise.resolve([])
+                ])
+                if (structuredTerminals.length > 0) {
+                  const seenHandles = new Set<string>()
+                  const combined: RawTerminalEntry[] = []
+                  for (const t of [...terminals, ...structuredTerminals]) {
+                    const h = typeof t?.handle === 'string' ? t.handle.trim() : ''
+                    if (!h || seenHandles.has(h)) continue
+                    seenHandles.add(h)
+                    combined.push(t)
+                  }
+                  rawTerminals = combined
+                } else {
+                  rawTerminals = terminals
+                }
                 if (warning) {
                   partialWarnings.push(warning)
                 }
@@ -1820,6 +1872,52 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
         }
 
+        const livePsWorktreeIds = new Set<string>()
+        if (worktreePsSucceeded) {
+          for (const wt of rawWorktrees) {
+            if (!wt || typeof wt !== 'object' || wt.isArchived === true) continue
+            const wtId = typeof wt.worktreeId === 'string' ? wt.worktreeId.trim() : ''
+            if (wtId) livePsWorktreeIds.add(wtId)
+          }
+        }
+        const pathStatCache = new Map<string, boolean>()
+        const isWorktreeCleaned = worktreePsSucceeded
+          ? (wtId: string): boolean => {
+              const clean = wtId.trim()
+              if (!clean || clean.startsWith('folder:') || clean.startsWith('wt:')) {
+                return false
+              }
+              if (livePsWorktreeIds.has(clean)) {
+                return false
+              }
+              const sepIdx = clean.indexOf('::')
+              const candidatePath =
+                sepIdx >= 0
+                  ? clean.slice(sepIdx + 2).trim()
+                  : /^path:/i.test(clean)
+                    ? clean.slice(5).trim()
+                    : ''
+              if (
+                candidatePath &&
+                (candidatePath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(candidatePath))
+              ) {
+                let exists = pathStatCache.get(candidatePath)
+                if (exists === undefined) {
+                  try {
+                    exists = Boolean(statSync(candidatePath))
+                  } catch {
+                    exists = false
+                  }
+                  pathStatCache.set(candidatePath, exists)
+                }
+                if (exists) {
+                  return false
+                }
+              }
+              return true
+            }
+          : undefined
+
         const aggregated = allBotsFailed
           ? {
               items: sortInboxItems(finalItems),
@@ -1838,6 +1936,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               extraKnownChatItems: dbKnownChatItems,
               completedDispatches: recentCompletedDispatches,
               chatTriggerOrigins: dbChatTriggerOrigins,
+              isWorktreeCleaned,
               nowMs
             })
 
@@ -2648,12 +2747,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     if (terminalHandle) {
       try {
-        const termEnv = await runOrcaJson<unknown>(
+        const termEnv = await runOrcaJson<{ focus?: { navigated?: boolean } }>(
           cliRunner,
           ['terminal', 'switch', '--terminal', terminalHandle, '--json'],
           { timeoutMs: pollCliTimeoutMs, signal }
         )
-        if (termEnv.ok) {
+        if (termEnv.ok && termEnv.result?.focus?.navigated !== false) {
           return { ok: true, method: 'terminal' }
         }
       } catch (err) {
@@ -2672,6 +2771,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (wtEnv.ok) {
         return { ok: true, method: 'worktree' }
       }
+      throw new InboxRpcError(
+        'unavailable',
+        '目标 Worktree 已清理或不可用，无法激活。'
+      )
     }
 
     throw new InboxRpcError(
