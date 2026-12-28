@@ -49,7 +49,8 @@ export type InboxExternalLink = {
   kind: InboxExternalLinkKind
 }
 
-export type RelayNodeRoleKind = 'owner' | 'bot'
+export type RelayNodeRoleKind = 'owner' | 'bot' | 'automation' | 'system'
+export type PipelineTriggerKind = 'owner' | 'automation' | 'system'
 export type RelayNodeVisualState =
   | 'completed'
   | 'working'
@@ -414,6 +415,7 @@ export type ActivePipelineItem = {
   waitingNote: string | null
   externalLinks: InboxExternalLink[]
   updatedAt: number
+  triggerKind?: PipelineTriggerKind
   tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
@@ -433,6 +435,7 @@ export type CompletedPipelineItem = {
   externalLinks: InboxExternalLink[]
   completedAt: number
   updatedAt: number
+  triggerKind?: PipelineTriggerKind
   tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
@@ -454,6 +457,7 @@ export type InboxItem = {
   staleReplyWarning?: string | null
   taskKey?: string | null
   pipelineKey?: string | null
+  triggerKind?: PipelineTriggerKind
   relayChain?: RelayNode[]
   workerPods?: WorkerPod[]
   tokenBadge?: PipelineTokenBadgeSummary | null

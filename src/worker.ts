@@ -39,6 +39,7 @@ import {
   sortInboxItems,
   toEpochMs,
   truncateSnapshotForCache,
+  type ChatTriggerOrigin,
   type PluginSettingsValues,
   type RawBotChat,
   type RawBotItem,
@@ -1785,6 +1786,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           uid: string | null
           taskKey: string | null
         }> = []
+        let dbChatTriggerOrigins = new Map<string, ChatTriggerOrigin>()
         if (!allBotsFailed && tokenDiagnosticsEnabled) {
           try {
             const candidateChatIds = new Set<string>(trackedChatIds)
@@ -1806,9 +1808,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                 }
               }
             }
-            dbKnownChatItems = await tokenEngine.readKnownChatItemsForChats(candidateChatIds)
+            const [knownItemsRes, triggerOriginsRes] = await Promise.all([
+              tokenEngine.readKnownChatItemsForChats(candidateChatIds),
+              tokenEngine.readChatTriggerOriginsForChats(candidateChatIds)
+            ])
+            dbKnownChatItems = knownItemsRes
+            dbChatTriggerOrigins = triggerOriginsRes
           } catch {
             dbKnownChatItems = []
+            dbChatTriggerOrigins = new Map()
           }
         }
 
@@ -1829,6 +1837,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               chatsByBotId,
               extraKnownChatItems: dbKnownChatItems,
               completedDispatches: recentCompletedDispatches,
+              chatTriggerOrigins: dbChatTriggerOrigins,
               nowMs
             })
 

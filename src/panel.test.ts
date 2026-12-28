@@ -7070,4 +7070,111 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-63 AC-3 & AC-4 (panel): renders automation/system 1st-hop trigger nodes (including ensureNeedsYouChain fallback) while preserving human owner 1st hop', async () => {
+    // 1) NeedsYou item with empty `relayChain` but `triggerKind: 'automation'` -> `ensureNeedsYouChain` must NOT overwrite back to '你'
+    const autoFallbackItem = makeItem({
+      uid: 'uid-auto-fallback',
+      number: 631,
+      botId: 'bot-ops',
+      botName: 'ops-bot',
+      chatId: 'chat-auto-631',
+      title: '[OPS-631] 定时巡检异常待确认',
+      triggerKind: 'automation',
+      relayChain: []
+    })
+    // 2) Active pipeline with explicit `roleKind: 'system'` 1st hop
+    const sysActivePipe: ActivePipelineItem = {
+      pipelineKey: 'task:OPS-632',
+      taskKey: 'OPS-632',
+      title: '自动告警自愈',
+      status: 'working',
+      currentBotId: 'bot-ops',
+      currentBotName: 'ops-bot',
+      currentChatId: 'chat-sys-632',
+      itemNumber: 632,
+      triggerKind: 'system',
+      updatedAt: NOW - 3_000,
+      waitingNote: null,
+      externalLinks: [],
+      workerPods: [],
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'system',
+          botId: null,
+          displayName: '自动化触发',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: '系统告警触发',
+          assignmentSummary: '系统告警触发',
+          outputMarkdown: null,
+          links: []
+        },
+        {
+          nodeId: 'bot-ops:1',
+          roleKind: 'bot',
+          botId: 'bot-ops',
+          displayName: 'ops-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-sys-632',
+          chatAvailable: true,
+          handedOffAt: NOW - 3_000,
+          handoffSummary: '执行自愈中',
+          assignmentSummary: '自动告警自愈',
+          outputMarkdown: null,
+          links: []
+        }
+      ]
+    }
+    // 3) Human-initiated NeedsYou item (`relayChain: []`, no `triggerKind`) -> keeps '你'
+    const humanItem = makeItem({
+      uid: 'uid-human-633',
+      number: 633,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      chatId: 'chat-human-633',
+      title: '[PROJ-633] 人工需求审批',
+      relayChain: []
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [autoFallbackItem, humanItem],
+            activePipelines: [sysActivePipe],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    assert.ok(html.includes('avatar-automation') && html.includes('⏰'), 'Automation 1st hop must render ⏰ avatar-automation badge')
+    assert.ok(html.includes('定时任务'), 'Automation 1st hop must display 定时任务 instead of 你')
+    assert.ok(html.includes('avatar-system') && html.includes('⚡'), 'System 1st hop must render ⚡ avatar-system badge')
+    assert.ok(html.includes('自动化触发'), 'System 1st hop must display 自动化触发')
+    assert.ok(html.includes('avatar-owner') && html.includes('👤') && html.includes('>你<'), 'Human-initiated chain must still render 👤 你')
+
+    // Inspecting the automation 1st hop shows its trigger summary and NO open-chat button
+    ctrl.selectNode('needs:uid-auto-fallback', 'origin:0')
+    assert.ok(html.includes('触发定时巡检/自动调度'), 'Selecting automation origin:0 must display automation trigger summary')
+
+    ctrl.dispose()
+  })
 })

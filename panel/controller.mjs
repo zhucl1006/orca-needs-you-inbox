@@ -576,6 +576,31 @@ function sortItemsDesc(items) {
 }
 
 /**
+ * @param {InboxItem['triggerKind']} [triggerKind]
+ */
+function describeFallbackOrigin(triggerKind) {
+  if (triggerKind === 'automation') {
+    return {
+      roleKind: /** @type {const} */ ('automation'),
+      displayName: '定时任务',
+      summary: '触发定时巡检/自动调度'
+    }
+  }
+  if (triggerKind === 'system') {
+    return {
+      roleKind: /** @type {const} */ ('system'),
+      displayName: '自动化触发',
+      summary: '触发自动调度'
+    }
+  }
+  return {
+    roleKind: /** @type {const} */ ('owner'),
+    displayName: '你',
+    summary: '发起需求'
+  }
+}
+
+/**
  * @param {InboxItem} item
  * @returns {RelayNode[]}
  */
@@ -583,19 +608,20 @@ function ensureNeedsYouChain(item) {
   if (Array.isArray(item.relayChain) && item.relayChain.length > 0) {
     return item.relayChain
   }
+  const origin = describeFallbackOrigin(item.triggerKind)
   return [
     {
       nodeId: 'origin:0',
-      roleKind: 'owner',
+      roleKind: origin.roleKind,
       botId: null,
-      displayName: '你',
+      displayName: origin.displayName,
       visualState: 'completed',
       round: 1,
       chatId: null,
       chatAvailable: false,
       handedOffAt: item.askedAt,
-      handoffSummary: '发起需求',
-      assignmentSummary: '发起需求',
+      handoffSummary: origin.summary,
+      assignmentSummary: origin.summary,
       outputMarkdown: null,
       links: []
     },
@@ -793,6 +819,12 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
   const sizeClass = size === 'md' ? 'avatar-md' : 'avatar-sm'
   if (node.roleKind === 'owner') {
     return `<span class="avatar-fallback avatar-owner ${sizeClass}" aria-hidden="true">👤</span>`
+  }
+  if (node.roleKind === 'automation') {
+    return `<span class="avatar-fallback avatar-automation ${sizeClass}" aria-hidden="true">⏰</span>`
+  }
+  if (node.roleKind === 'system') {
+    return `<span class="avatar-fallback avatar-system ${sizeClass}" aria-hidden="true">⚡</span>`
   }
   const rawDataUri = node.botId ? avatarsByBotId[node.botId] : undefined
   const safeUri = sanitizeAvatarDataUri(rawDataUri)

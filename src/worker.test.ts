@@ -15,6 +15,7 @@ import {
   classifyLinkKind,
   computeStatusBarState,
   ensureSafeInboxSnapshot,
+  extractBranchTaskKey,
   extractCanonicalBusinessUrlKey,
   extractCanonicalBusinessUrlKeys,
   extractExternalLinks,
@@ -32,6 +33,8 @@ import {
   sanitizeExternalUrl,
   sanitizeJsonValue,
   truncateSnapshotForCache,
+  type RawBotChat,
+  type RawBotSummary,
   type RawWorktreeEntry
 } from './domain.ts'
 import {
@@ -14690,7 +14693,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
           dispatchedAt: nowMs - 90_000,
           completedAt: nowMs - 30_000
         },
-        // [P1-1b] Two taskKey-less dispatches sharing the same reused child worktree AND same non-home coordinatorChatId
+        // [P1-1b] Two taskKey-less dispatches sharing the same reused child worktree under Home Chat -> must NOT merge
         {
           dispatchId: 'ctx_tl_a',
           taskId: 'task_tl_a',
@@ -14699,7 +14702,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
           taskTitle: 'Normalize markdown headings',
           botId: 'bot-doc',
           botName: 'doc-bot',
-          coordinatorChatId: 'chat-doc-shared-coord',
+          coordinatorChatId: 'chat-doc-home',
           assigneeSessionId: 'sess-tl-a',
           agentName: 'codex',
           worktreeId: 'repo-1::/tmp/ws/reused-child',
@@ -14714,7 +14717,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
           taskTitle: 'Fix broken anchor links',
           botId: 'bot-doc',
           botName: 'doc-bot',
-          coordinatorChatId: 'chat-doc-shared-coord',
+          coordinatorChatId: 'chat-doc-home',
           assigneeSessionId: 'sess-tl-b',
           agentName: 'claude',
           worktreeId: 'repo-1::/tmp/ws/reused-child',
@@ -15086,6 +15089,576 @@ if (args[0] === 'bot' && args[1] === 'list') {
         workerModule.deactivate()
         workerModule.setWorkerTestDeps(undefined)
       }
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-63 AC-1 & AC-2: multi-segment taskKey extraction, 4-round non-home coordinator Worker merge (chronological order + zero duplicate Token), in-flight + settled round merge, and cross-task/Home anti-crosstalk', async () => {
+    // 1. Multi-segment & bare structured title taskKey extraction + noise guards
+    assert.equal(extractTaskKey('[AILE-BI-BUG-57] 修复报表导出为空'), 'AILE-BI-BUG-57')
+    assert.equal(
+      extractTaskKey('# Builder 任务规格：ORCA-NEEDS-YOU-INBOX-REQ-63\n正文含 OTHER-999 不应扫描'),
+      'ORCA-NEEDS-YOU-INBOX-REQ-63'
+    )
+    assert.equal(extractTaskKey('QA 复测：AILE-BI-BUG-57 导出校验'), 'AILE-BI-BUG-57')
+    assert.equal(extractTaskKey('ABC-123 常规单号标题'), 'ABC-123')
+    assert.equal(
+      extractTaskKey('普通标题第一行无单号\n第二行正文提到 AILE-BI-BUG-99 严禁提取'),
+      null
+    )
+    assert.equal(
+      extractTaskKey('修复 UTF-8 与 SHA-256 在 HTTP-503 / AC-01 / STEP-2 / GPT-4 / CLAUDE-4 下的提示'),
+      null
+    )
+    assert.equal(extractBranchTaskKey('feat/AILE-BI-BUG-57-export-fix'), 'AILE-BI-BUG-57')
+    assert.equal(extractBranchTaskKey('fix/aile-bi-bug-57-null-guard'), 'AILE-BI-BUG-57')
+    assert.equal(
+      extractBranchTaskKey('dev-bot/task-orca-needs-you-inbox-req-63'),
+      'ORCA-NEEDS-YOU-INBOX-REQ-63'
+    )
+
+    const nowMs = Date.parse('2026-12-28T07:00:00Z')
+    const bots: RawBotSummary[] = [{ id: 'bot-lead', name: 'lead-bot', paused: false }]
+    const chatsByBotId = new Map<string, RawBotChat[]>([
+      [
+        'bot-lead',
+        [
+          { id: 'chat-lead-home', title: 'Home', home: true, closed: false },
+          {
+            id: 'chat-lead-bug57',
+            title: '研发调度：AILE-BI-BUG-57 报表导出修复',
+            home: false,
+            closed: false
+          },
+          {
+            id: 'chat-lead-wt-only',
+            title: '无单号直驱重构支线',
+            home: false,
+            closed: false
+          },
+          {
+            id: 'chat-lead-mixed',
+            title: '多单复用调度支线',
+            home: false,
+            closed: false
+          },
+          {
+            id: 'chat-lead-inflight',
+            title: '在途第4轮复测支线：ORCA-NEEDS-YOU-INBOX-REQ-63',
+            home: false,
+            closed: false
+          }
+        ]
+      ]
+    ])
+
+    // Case A (AC-1): 4 sequential `worker-start` rounds (Builder -> QA -> Rework -> Re-verify)
+    // under the SAME non-home coordinatorChatId with distinct dispatchId/taskId/runId & multi-segment taskKey
+    // + Case B (AC-1): 4 sequential taskKey-less rounds sharing same non-home coordinatorChatId + non-shared worktree
+    // + Case C (AC-1 in-flight): 3 settled rounds + 1 running 4th round merged on the active card
+    // + Case D (AC-2): Different taskKeys (`AILE-BI-BUG-57` vs `AILE-BI-BUG-58`) under `chat-lead-mixed` & Home Chat dispatches MUST NOT merge
+    const agg = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [],
+      closedItems: [],
+      messages: [],
+      chatsByBotId,
+      nowMs,
+      completedDispatches: [
+        // Case A: 4 completed rounds for AILE-BI-BUG-57 (passed out-of-order to verify chronological sorting)
+        {
+          dispatchId: 'ctx_b57_r4',
+          taskId: 'task_b57_4',
+          runId: 'run_b57_4',
+          status: 'done',
+          taskTitle: 'Round 4 QA 复测通过：AILE-BI-BUG-57',
+          summary: '4-QA R2 复测通过',
+          resultMarkdown: '第 2 轮复测全部 AC 通过',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-bug57',
+          assigneeSessionId: 'sess-b57-w4',
+          agentName: 'verifier-r2',
+          worktreeId: 'repo-1::/tmp/ws/bug-57-qa2',
+          dispatchedAt: nowMs - 40_000,
+          completedAt: nowMs - 10_000
+        },
+        {
+          dispatchId: 'ctx_b57_r1',
+          taskId: 'task_b57_1',
+          runId: 'run_b57_1',
+          status: 'done',
+          taskTitle: 'Round 1 Builder 初版实现：AILE-BI-BUG-57',
+          summary: '1-Builder 初版实现',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-bug57',
+          assigneeSessionId: 'sess-b57-w1',
+          agentName: 'builder-r1',
+          worktreeId: 'repo-1::/tmp/ws/bug-57',
+          dispatchedAt: nowMs - 160_000,
+          completedAt: nowMs - 130_000
+        },
+        {
+          dispatchId: 'ctx_b57_r3',
+          taskId: 'task_b57_3',
+          runId: 'run_b57_3',
+          status: 'done',
+          taskTitle: 'Round 3 Builder 返修空指针：AILE-BI-BUG-57',
+          summary: '3-Builder R2 返修',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-bug57',
+          assigneeSessionId: 'sess-b57-w3',
+          agentName: 'builder-r2',
+          worktreeId: 'repo-1::/tmp/ws/bug-57',
+          dispatchedAt: nowMs - 80_000,
+          completedAt: nowMs - 50_000
+        },
+        {
+          dispatchId: 'ctx_b57_r2',
+          taskId: 'task_b57_2',
+          runId: 'run_b57_2',
+          status: 'done',
+          taskTitle: 'Round 2 QA 首轮验收打回：AILE-BI-BUG-57',
+          summary: '2-QA R1 打回返修',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-bug57',
+          assigneeSessionId: 'sess-b57-w2',
+          agentName: 'verifier-r1',
+          worktreeId: 'repo-1::/tmp/ws/bug-57-qa1',
+          dispatchedAt: nowMs - 120_000,
+          completedAt: nowMs - 90_000
+        },
+        // Case B: 4 taskKey-less rounds sharing same non-home `chat-lead-wt-only` + dedicated `repo-1::/tmp/ws/wt-dedicated`
+        ...[1, 2, 3, 4].map((round) => ({
+          dispatchId: `ctx_wt_r${round}`,
+          taskId: `task_wt_${round}`,
+          runId: `run_wt_${round}`,
+          status: 'done' as const,
+          taskTitle: `无单号阶段 ${round}`,
+          summary: `阶段-${round}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-wt-only',
+          assigneeSessionId: `sess-wt-w${round}`,
+          agentName: `worker-s${round}`,
+          worktreeId: 'repo-1::/tmp/ws/wt-dedicated',
+          dispatchedAt: nowMs - (200 - round * 20) * 1000,
+          completedAt: nowMs - (190 - round * 20) * 1000
+        })),
+        // Case C: 3 prior completed rounds while Round 4 is currently `working` in `worktrees` below
+        ...[1, 2, 3].map((round) => ({
+          dispatchId: `ctx_req63_r${round}`,
+          taskId: `task_req63_${round}`,
+          runId: `run_req63_${round}`,
+          status: 'done' as const,
+          taskTitle: `ORCA-NEEDS-YOU-INBOX-REQ-63 Round ${round}`,
+          summary: `REQ63-R${round}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-inflight',
+          assigneeSessionId: `sess-req63-w${round}`,
+          agentName: `agent-r${round}`,
+          worktreeId: 'repo-1::/tmp/ws/req-63',
+          dispatchedAt: nowMs - (150 - round * 30) * 1000,
+          completedAt: nowMs - (135 - round * 30) * 1000
+        })),
+        // Case D1 (AC-2): Same non-home coordinator `chat-lead-mixed` with DIFFERENT multi-segment taskKeys -> MUST stay split + reusedSession
+        {
+          dispatchId: 'ctx_mix_101',
+          taskId: 'task_mix_101',
+          runId: 'run_mix_101',
+          status: 'done',
+          taskTitle: '修复图表口径：AILE-BI-BUG-101',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-mixed',
+          assigneeSessionId: 'sess-mix-101',
+          agentName: 'codex',
+          worktreeId: 'repo-1::/tmp/ws/mix-shared',
+          dispatchedAt: nowMs - 60_000,
+          completedAt: nowMs - 20_000
+        },
+        {
+          dispatchId: 'ctx_mix_102',
+          taskId: 'task_mix_102',
+          runId: 'run_mix_102',
+          status: 'done',
+          taskTitle: '修复权限过滤：AILE-BI-BUG-102',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-mixed',
+          assigneeSessionId: 'sess-mix-102',
+          agentName: 'claude',
+          worktreeId: 'repo-1::/tmp/ws/mix-shared',
+          dispatchedAt: nowMs - 55_000,
+          completedAt: nowMs - 25_000
+        },
+        // Case D2 (AC-2): Home Chat dispatching two taskKey-less tasks -> MUST stay split
+        {
+          dispatchId: 'ctx_home_a',
+          taskId: 'task_home_a',
+          runId: 'run_home_a',
+          status: 'done',
+          taskTitle: '整理本地脚本 A',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-home',
+          assigneeSessionId: 'sess-home-a',
+          agentName: 'codex',
+          worktreeId: 'repo-1::/tmp/ws/home-wt-a',
+          dispatchedAt: nowMs - 50_000,
+          completedAt: nowMs - 30_000
+        },
+        {
+          dispatchId: 'ctx_home_b',
+          taskId: 'task_home_b',
+          runId: 'run_home_b',
+          status: 'done',
+          taskTitle: '整理本地脚本 B',
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-lead-home',
+          assigneeSessionId: 'sess-home-b',
+          agentName: 'claude',
+          worktreeId: 'repo-1::/tmp/ws/home-wt-b',
+          dispatchedAt: nowMs - 45_000,
+          completedAt: nowMs - 35_000
+        }
+      ],
+      worktrees: [
+        {
+          worktreeId: 'repo-1::/tmp/ws/req-63',
+          hostId: 'local',
+          bot: 'bot-lead',
+          isMainWorktree: false,
+          branch: 'feat/ORCA-NEEDS-YOU-INBOX-REQ-63-chain-merge',
+          status: 'working',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-req63-w4',
+              orcaSessionId: 'orca_session_id:sess-req63-w4',
+              parentPaneKey: 'structured-agent-session-chat-lead-inflight',
+              state: 'working',
+              agentType: 'agent-r4',
+              taskTitle: 'ORCA-NEEDS-YOU-INBOX-REQ-63 Round 4 Re-verify',
+              prompt: '--dispatch-id ctx_req63_r4\n=== TASK ===\nRe-verify REQ-63',
+              stateStartedAt: nowMs - 15_000,
+              updatedAt: nowMs - 2_000
+            }
+          ]
+        }
+      ] as unknown as RawWorktreeEntry[]
+    })
+
+    // Verify AC-1 Case A: AILE-BI-BUG-57 merged into 1 completed card, 1 coordinator node, 0 reusedSession, 4 pods in chronological order
+    const bug57Cards = agg.completedPipelines.filter((p) => p.taskKey === 'AILE-BI-BUG-57')
+    assert.equal(bug57Cards.length, 1, '4 rounds of AILE-BI-BUG-57 must merge into 1 completed card')
+    const bug57 = bug57Cards[0]
+    const bug57BotNodes = bug57.relayChain.filter((n) => n.roleKind === 'bot')
+    assert.equal(bug57BotNodes.length, 1, 'Merged chain must keep exactly 1 coordinator bot node')
+    assert.equal(Boolean(bug57BotNodes[0].reusedSession), false, 'Merged coordinator node must not be marked reusedSession')
+    assert.deepEqual(
+      (bug57BotNodes[0].workerPods ?? []).map((p) => p.agentName),
+      ['builder-r1', 'verifier-r1', 'builder-r2', 'verifier-r2'],
+      '4 WorkerPods must be attached in chronological order (Builder -> QA -> Rework -> Re-verify)'
+    )
+
+    // Verify AC-1 Case B: 4 taskKey-less rounds on dedicated non-shared worktree under same non-home coordinator merged into 1 card
+    const wtOnlyCards = agg.completedPipelines.filter((p) => p.currentChatId === 'chat-lead-wt-only')
+    assert.equal(wtOnlyCards.length, 1, '4 taskKey-less rounds on dedicated worktree + non-home coordinator must merge into 1 card')
+    const wtOnlyCoordNode = wtOnlyCards[0].relayChain.find((n) => n.roleKind === 'bot')!
+    assert.equal(Boolean(wtOnlyCoordNode.reusedSession), false)
+    assert.deepEqual(
+      (wtOnlyCoordNode.workerPods ?? []).map((p) => p.agentName),
+      ['worker-s1', 'worker-s2', 'worker-s3', 'worker-s4']
+    )
+
+    // Verify AC-1 Case C: In-flight Round 4 active card includes prior settled Rounds 1..3 in chronological order
+    assert.equal(agg.activePipelines.length, 1)
+    assert.equal(agg.activePipelines[0].taskKey, 'ORCA-NEEDS-YOU-INBOX-REQ-63')
+    const activeCoordNode = agg.activePipelines[0].relayChain.find((n) => n.roleKind === 'bot')!
+    assert.deepEqual(
+      (activeCoordNode.workerPods ?? []).map((p) => ({ agent: p.agentName, status: p.status })),
+      [
+        { agent: 'agent-r1', status: 'completed' },
+        { agent: 'agent-r2', status: 'completed' },
+        { agent: 'agent-r3', status: 'completed' },
+        { agent: 'agent-r4', status: 'running' }
+      ]
+    )
+    assert.equal(
+      agg.completedPipelines.some((p) => p.taskKey === 'ORCA-NEEDS-YOU-INBOX-REQ-63'),
+      false,
+      'Prior settled rounds consumed into active card must not leak duplicate completed card'
+    )
+
+    // Verify AC-2 Case D1 & D2: Different taskKeys (`AILE-BI-BUG-101` vs `AILE-BI-BUG-102`) & Home Chat tasks remain separate with reusedSession dedup
+    const mix101 = agg.completedPipelines.find((p) => p.taskKey === 'AILE-BI-BUG-101')!
+    const mix102 = agg.completedPipelines.find((p) => p.taskKey === 'AILE-BI-BUG-102')!
+    assert.ok(mix101 && mix102, 'Distinct multi-segment taskKeys under same coordinator must split into separate cards')
+    const mixReusedFlags = [mix101, mix102].map((p) =>
+      Boolean(p.relayChain.find((n) => n.roleKind === 'bot')?.reusedSession)
+    )
+    assert.deepEqual(
+      mixReusedFlags.sort(),
+      [false, true],
+      'Split cross-task cards sharing non-home coordinator must retain primary vs reusedSession deduplication'
+    )
+    const homeCompleted = agg.completedPipelines.filter((p) => p.currentChatId === 'chat-lead-home')
+    assert.equal(homeCompleted.length, 2, 'Home Chat distinct taskKey-less dispatches must stay separate')
+
+    // Verify AC-1 End-to-End Token Diagnostics: Coordinator session + 4 Worker sessions summed accurately with 0 duplicate billing
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const sessDb = new DatabaseSync(env.sessDbPath)
+      const insRec = sessDb.prepare(
+        'INSERT OR REPLACE INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      const claudeProjDir = path.join(env.claudeProjectsDir, 'proj-bug57')
+      await fs.mkdir(claudeProjDir, { recursive: true })
+      const registerClaudeBill = async (orcaSid: string, nativeId: string, inputTok: number, outTok: number) => {
+        insRec.run(
+          orcaSid,
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { agent: 'claude', nativeId } }]
+          })
+        )
+        const line = JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(nowMs - 20_000).toISOString(),
+          message: {
+            id: `msg_${nativeId}_1`,
+            model: 'claude-sonnet-4-6',
+            usage: {
+              input_tokens: inputTok,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+              output_tokens: outTok
+            }
+          }
+        })
+        await fs.writeFile(path.join(claudeProjDir, `${nativeId}.jsonl`), `${line}\n`, 'utf8')
+      }
+      // Coordinator = 1000 + 200 = 1200; 4 Workers = 2000+100, 3000+100, 4000+100, 5000+100 (total = 1200 + 14400 = 15600, 5 LLM calls)
+      await registerClaudeBill('chat-lead-bug57', 'native-coord-57', 1000, 200)
+      await registerClaudeBill('sess-b57-w1', 'native-b57-w1', 2000, 100)
+      await registerClaudeBill('sess-b57-w2', 'native-b57-w2', 3000, 100)
+      await registerClaudeBill('sess-b57-w3', 'native-b57-w3', 4000, 100)
+      await registerClaudeBill('sess-b57-w4', 'native-b57-w4', 5000, 100)
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+      const diag = await engine.diagnosePipeline({
+        pipelineKey: bug57.pipelineKey,
+        taskKey: bug57.taskKey,
+        title: bug57.title,
+        isCompleted: true,
+        updatedAt: bug57.updatedAt,
+        relayChain: bug57.relayChain,
+        workerPods: []
+      })
+      assert.equal(
+        diag.badge.totalInputTokens + diag.badge.totalOutputTokens,
+        15_600,
+        'Coordinator (1200) + 4 Workers (14400) must sum to 15600 without duplicate billing'
+      )
+      assert.equal(diag.badge.llmCalls, 5, '1 coordinator call + 4 worker calls = 5 calls total')
+      assert.equal(diag.totalSessionsCount, 5, '5 distinct sessions (1 coordinator + 4 workers) accounted once each')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-63 AC-3 & AC-4: restores real automation/system trigger origins (SQLite bot_conversation_acts_for, chat metadata, orca:*/run:* handles) while preserving human owner origin', async () => {
+    const nowMs = Date.parse('2026-12-28T07:30:00Z')
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      orchDb.exec(`
+        CREATE TABLE IF NOT EXISTS bot_conversation_acts_for (
+          session_id TEXT PRIMARY KEY,
+          acts_for TEXT,
+          triggered_by TEXT,
+          created_at TEXT,
+          list_holder TEXT,
+          automation_id TEXT
+        );
+      `)
+      const insActs = orchDb.prepare(
+        'INSERT INTO bot_conversation_acts_for (session_id, acts_for, triggered_by, automation_id) VALUES (?, ?, ?, ?)'
+      )
+      // 1) Scheduled automation session (`automation_id` present, even when acts_for contains owner)
+      insActs.run('chat-auto- patrol'.replace(/\s+/g, ''), '[{"kind":"owner"}]', null, 'auto_daily_patrol_01')
+      // 2) Normal human session (`acts_for: owner`, `automation_id: null`)
+      insActs.run('chat-human-1', '[{"kind":"owner"}]', null, null)
+      orchDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+      const dbOrigins = await engine.readChatTriggerOriginsForChats([
+        'orca_session_id:chat-auto-patrol',
+        'chat-human-1'
+      ])
+      assert.equal(dbOrigins.get('chat-auto-patrol')?.roleKind, 'automation')
+      assert.equal(dbOrigins.has('chat-human-1'), false)
+
+      const bots: RawBotSummary[] = [
+        { id: 'bot-ops', name: 'ops-bot', paused: false },
+        { id: 'bot-dev', name: 'dev-bot', paused: false }
+      ]
+      const chatsByBotId = new Map<string, RawBotChat[]>([
+        [
+          'bot-ops',
+          [
+            { id: 'chat-ops-home', title: 'Home', home: true, closed: false },
+            { id: 'chat-auto-patrol', title: '[OPS-10] 每日零Token巡检', home: false, closed: false },
+            { id: 'chat-sys-run', title: '[OPS-20] 系统守护自动调度', home: false, closed: false },
+            { id: 'chat-human-1', title: '[OPS-30] 人工发起配置调整', home: false, closed: false }
+          ]
+        ],
+        [
+          'bot-dev',
+          [{ id: 'chat-dev-20', title: '[OPS-20] 自动修复执行', home: false, closed: false }]
+        ]
+      ])
+
+      const agg = aggregateThreeZoneState({
+        bots,
+        needsYouItems: [
+          {
+            uid: 'uid-auto-10',
+            number: 10,
+            botId: 'bot-ops',
+            botName: 'ops-bot',
+            chatId: 'chat-auto-patrol',
+            title: '[OPS-10] 巡检发现异常待确认',
+            context: '定时巡检报告',
+            questions: [],
+            externalLinks: [],
+            version: 1,
+            askEventId: 'ev-10',
+            askedAt: nowMs - 10_000,
+            updatedAt: nowMs - 10_000,
+            staleReplyWarning: null
+          },
+          {
+            uid: 'uid-human-30',
+            number: 30,
+            botId: 'bot-ops',
+            botName: 'ops-bot',
+            chatId: 'chat-human-1',
+            title: '[OPS-30] 人工发起配置待拍板',
+            context: '请确认变更',
+            questions: [],
+            externalLinks: [],
+            version: 1,
+            askEventId: 'ev-30',
+            askedAt: nowMs - 5_000,
+            updatedAt: nowMs - 5_000,
+            staleReplyWarning: null
+          }
+        ],
+        activeItems: [
+          {
+            bot: bots[1],
+            rawItem: {
+              uid: 'uid-sys-20',
+              number: 20,
+              title: '[OPS-20] 自动修复执行',
+              status: 'in_progress',
+              chat: { id: 'chat-dev-20', kind: 'chat', title: '[OPS-20] 自动修复执行' },
+              updatedAt: nowMs - 8_000
+            }
+          }
+        ],
+        closedItems: [],
+        messages: [
+          // System handle `run:*` initiating OPS-20 into ops-bot, which then hands off to dev-bot (no human owner)
+          {
+            id: 'm_sys_init',
+            type: 'status',
+            from_handle: 'run:run_watchdog_20',
+            to_handle: 'orca_session_id:chat-sys-run',
+            subject: '[OPS-20] 自动触发告警修复',
+            body: '检测到服务指标异常，自动调度修复',
+            created_at: new Date(nowMs - 30_000).toISOString()
+          },
+          {
+            id: 'm_sys_handoff',
+            type: 'handoff',
+            from_handle: 'orca_session_id:chat-sys-run',
+            to_handle: 'orca_session_id:chat-dev-20',
+            subject: '[OPS-20] 委派 dev-bot 修复',
+            body: '请执行自愈脚本',
+            created_at: new Date(nowMs - 20_000).toISOString()
+          },
+          // Noise guard for AC-4: `orca:items` notifying bot that human owner updated item 30 + `run:* -> dispatch:*` reply MUST NOT turn OPS-30 into system trigger!
+          {
+            id: 'm_human_owner_notice',
+            type: 'status',
+            from_handle: 'orca:items',
+            to_handle: 'orca_session_id:chat-human-1',
+            subject: 'Your owner updated (item 30 "[OPS-30] 人工发起配置待拍板")',
+            body: 'Owner updated item',
+            created_at: new Date(nowMs - 6_000).toISOString()
+          },
+          {
+            id: 'm_internal_reply',
+            type: 'status',
+            from_handle: 'run:run_human_30',
+            to_handle: 'dispatch:ctx_human_30',
+            subject: 'Re: Question',
+            body: 'Proceed with default',
+            created_at: new Date(nowMs - 5_500).toISOString()
+          }
+        ],
+        worktrees: [],
+        chatsByBotId,
+        chatTriggerOrigins: dbOrigins,
+        nowMs
+      })
+
+      // AC-3a: NeedsYou item triggered by scheduled automation shows `automation` ('定时任务') as 1st hop
+      const itemAuto = agg.items.find((i) => i.uid === 'uid-auto-10')!
+      assert.equal(itemAuto.triggerKind, 'automation')
+      assert.equal(itemAuto.relayChain?.[0]?.roleKind, 'automation')
+      assert.equal(itemAuto.relayChain?.[0]?.displayName, '定时任务')
+      assert.equal(itemAuto.relayChain?.[0]?.assignmentSummary, '触发定时巡检/自动调度')
+
+      // AC-3b: Multi-hop active pipeline initiated by `run:*` system handle without owner shows `system` ('自动化触发') as 1st hop
+      const pipeSys = agg.activePipelines.find((p) => p.taskKey === 'OPS-20')!
+      assert.equal(pipeSys.relayChain[0]?.roleKind, 'system')
+      assert.equal(pipeSys.relayChain[0]?.displayName, '自动化触发')
+      assert.deepEqual(
+        pipeSys.relayChain.map((n) => n.displayName),
+        ['自动化触发', 'ops-bot', 'dev-bot']
+      )
+
+      // AC-4: Human-initiated item keeps `owner` ('你') as 1st hop despite `orca:items` owner-update & `run:* -> dispatch:*` status messages
+      const itemHuman = agg.items.find((i) => i.uid === 'uid-human-30')!
+      assert.equal(itemHuman.triggerKind, undefined)
+      assert.equal(itemHuman.relayChain?.[0]?.roleKind, 'owner')
+      assert.equal(itemHuman.relayChain?.[0]?.displayName, '你')
+      assert.equal(itemHuman.relayChain?.[0]?.assignmentSummary, '发起需求')
     } finally {
       await env.cleanup()
     }

@@ -704,6 +704,16 @@ html.light .node-worker-badge {
   color: var(--ny-fg);
 }
 
+.avatar-fallback.avatar-automation {
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--ny-fg);
+}
+
+.avatar-fallback.avatar-system {
+  background: rgba(59, 130, 246, 0.22);
+  color: var(--ny-fg);
+}
+
 /* Node status indicators */
 .spin-ring {
   display: inline-block;
