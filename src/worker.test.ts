@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -143,6 +144,19 @@ async function flushAsync(): Promise<void> {
   for (let i = 0; i < 6; i++) {
     await new Promise((resolve) => setTimeout(resolve, 0))
   }
+}
+
+async function waitForInitialSync(
+  worker: { request: (method: string, params?: unknown) => Promise<unknown> },
+  timeoutMs = 2_000
+): Promise<InboxSnapshot> {
+  const deadline = Date.now() + timeoutMs
+  let snap = (await worker.request('inbox.getState')) as InboxSnapshot
+  while (snap.lastSyncedAt === null && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    snap = (await worker.request('inbox.getState')) as InboxSnapshot
+  }
+  return snap
 }
 
 describe('worker & domain behavior', () => {
@@ -962,7 +976,7 @@ describe('worker & domain behavior', () => {
                 nextCursor: null
               })
             )
-          }, 35)
+          }, 100)
         })
       }
       if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
@@ -978,19 +992,19 @@ describe('worker & domain behavior', () => {
     workerModule.setWorkerTestDeps({
       cliRunner: runner,
       pollConcurrency: 4,
-      pollTotalBudgetMs: 90,
-      pollCliTimeoutMs: 500
+      pollTotalBudgetMs: 260,
+      pollCliTimeoutMs: 1000
     })
     const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
     const startMs = Date.now()
     const worker = await mountWorker(workerModule, { host })
     try {
-      await new Promise((r) => setTimeout(r, 120))
+      await new Promise((r) => setTimeout(r, 320))
       const state = await worker.request('inbox.getState')
       const elapsedMs = Date.now() - startMs
 
       assert.equal(sawAborted, true, 'in-flight wave 3 CLI calls should be aborted when budget expires')
-      assert.ok(elapsedMs < 200, `poll should stop near budget, took ${elapsedMs}ms`)
+      assert.ok(elapsedMs < 500, `poll should stop near budget, took ${elapsedMs}ms`)
       assert.equal(state.items.length, 8, 'healthy bots from waves 1 and 2 must be preserved')
       assert.ok(state.pollError, 'pollError must be non-null on total budget exceedance')
 
@@ -5982,6 +5996,35 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
     assert.ok(sPaths.includes('~/secret/id_rsa'))
     assert.ok(sPaths.includes('~/.config/creds.json'))
     assert.ok(sPaths.includes('~\\secrets.txt'))
+
+    // Same-prefix different-user paths must respect directory boundary (never turn C:\Users\dev-admin into ~-admin)
+    const winHome = 'C:\\Users\\dev'
+    const sWinSamePrefixRaw = sanitizeToolArgsForPrompt(
+      'type C:\\Users\\dev\\a.txt C:\\Users\\dev-admin\\secret.txt',
+      winHome
+    )
+    assert.equal(sWinSamePrefixRaw.includes('dev-admin'), false)
+    assert.equal(sWinSamePrefixRaw.includes('~-admin'), false)
+    assert.ok(sWinSamePrefixRaw.includes('~\\a.txt'))
+    assert.ok(sWinSamePrefixRaw.includes('~\\secret.txt'))
+
+    const sWinSamePrefixJson = sanitizeToolArgsForPrompt(
+      { own: 'C:\\Users\\dev\\a.txt', other: 'C:\\Users\\dev-admin\\secret.txt' },
+      winHome
+    )
+    assert.equal(sWinSamePrefixJson.includes('dev-admin'), false)
+    assert.equal(sWinSamePrefixJson.includes('~-admin'), false)
+    assert.ok(sWinSamePrefixJson.includes('"own":"~\\\\a.txt"'))
+    assert.ok(sWinSamePrefixJson.includes('"other":"~\\\\secret.txt"'))
+
+    const sPosixSamePrefix = sanitizeToolArgsForPrompt(
+      'cat /Users/dev/a.txt /Users/dev-admin/secret.txt',
+      '/Users/dev'
+    )
+    assert.equal(sPosixSamePrefix.includes('dev-admin'), false)
+    assert.equal(sPosixSamePrefix.includes('~-admin'), false)
+    assert.ok(sPosixSamePrefix.includes('~/a.txt'))
+    assert.ok(sPosixSamePrefix.includes('~/secret.txt'))
   })
 
   test('REQ-22 QA-Round-1 Regression (P2-3): launchOptimizationChat prefers path:<dir> selector, retries once without --worktree on selector_not_found, and surfaces error when both fail', async () => {
@@ -9616,7 +9659,17 @@ if (args[0] === 'bot' && args[1] === 'list') {
         platform: 'win32',
         execPath: desktopTrapPath,
         cwd: tmpRoot,
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ORCA_CLI_COMMAND: '' }
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ORCA_CLI_COMMAND: '' },
+        // Windows CreateProcess cannot execute a #! shebang script named `.exe`; delegate to real node subprocess with identical opts/env.
+        execFileFn:
+          process.platform === 'win32'
+            ? ((
+                file: string,
+                args: readonly string[],
+                opts: Record<string, unknown>,
+                cb: (err: Error | null, stdout: string, stderr: string) => void
+              ) => execFile(process.execPath, [file, ...args], opts, cb))
+            : undefined
       } as Record<string, unknown>)
 
       workerModule.setWorkerTestDeps({ cliRunner: realWinSimRunner })
@@ -14602,7 +14655,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
       const worker = await mountWorker(workerModule, { host })
       try {
         await flushAsync()
-        const state = (await worker.request('inbox.getState')) as InboxSnapshot
+        const state = await waitForInitialSync(worker)
 
         assert.equal(
           calls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'ps' && c.args.includes('7d')),
@@ -15059,7 +15112,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
       const worker = await mountWorker(workerModule, { host })
       try {
         await flushAsync()
-        const snap1 = (await worker.request('inbox.getState')) as InboxSnapshot
+        const snap1 = await waitForInitialSync(worker)
         assert.equal(snap1.completedPipelines?.length, 1)
         assert.equal(snap1.completedPipelines?.[0]?.taskKey, 'PROJ-777')
         assert.equal(snap1.completedPipelines?.[0]?.currentBotId, '')

@@ -365,9 +365,18 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
   }
 
   let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
-  const home = homeDirOverride ?? os.homedir()
+  const rawHome = homeDirOverride ?? os.homedir()
+  const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
   if (home && home.length > 1) {
-    cleaned = cleaned.split(home).join('~')
+    const replaceHomeWithBoundary = (input: string, prefix: string): string => {
+      const escapedRegex = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return input.replace(new RegExp(`${escapedRegex}(?=$|[\\\\/\\s"';,)}\\]])`, 'g'), '~')
+    }
+    const escapedHome = home.replace(/\\/g, '\\\\')
+    if (escapedHome !== home) {
+      cleaned = replaceHomeWithBoundary(cleaned, escapedHome)
+    }
+    cleaned = replaceHomeWithBoundary(cleaned, home)
   }
 
   cleaned = cleaned

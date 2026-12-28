@@ -181,3 +181,7 @@ declare module 'node:crypto' {
   }
   export function createHash(algorithm: string): Hash
 }
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string | URL): string
+}

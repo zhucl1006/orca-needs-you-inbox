@@ -123,7 +123,7 @@ function selectPathApi(platform: string, samplePath?: string): path.PlatformPath
     }
     return path.win32
   }
-  return path
+  return path.posix
 }
 
 function isWindowsDesktopOrcaBinary(

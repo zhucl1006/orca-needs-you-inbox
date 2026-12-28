@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { escapeHtml, renderSafeMarkdown, sanitizeAvatarDataUri } from '../panel/markdown.mjs'
 import { createPanelController } from '../panel/controller.mjs'
@@ -1033,7 +1034,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
   })
 
   test('REQ-14 AC-03 sticky guardrail: styles.css uses overflow-x: clip on html/body and keeps .telemetry-bar ancestors free of scroll-container overflow', async () => {
-    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const cssPath = fileURLToPath(new URL('../panel/styles.css', import.meta.url))
     const cssText = await fs.readFile(cssPath, 'utf8')
     const strippedCss = cssText.replace(/\/\*[\s\S]*?\*\//g, '')
 
@@ -1962,7 +1963,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('复制优化 Prompt'), 'failure fallback must guide user to copy prompt')
 
     // Verify overflow-x: clip preserved in panel/styles.css
-    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const cssPath = fileURLToPath(new URL('../panel/styles.css', import.meta.url))
     const css = await fs.readFile(cssPath, 'utf8')
     assert.match(css, /overflow-x:\s*clip/)
 
@@ -3586,7 +3587,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
   })
 
   test('REQ-28 AC-02, AC-03 & AC-04 CSS guardrails: all var(--ny-*) references are defined, .agents-rule-list[hidden] collapses cleanly, and modal/select surfaces never use transparent --ny-card-bg', async () => {
-    const cssPath = decodeURIComponent(new URL('../panel/styles.css', import.meta.url).pathname)
+    const cssPath = fileURLToPath(new URL('../panel/styles.css', import.meta.url))
     const rawCss = await fs.readFile(cssPath, 'utf8')
     const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '')
 
