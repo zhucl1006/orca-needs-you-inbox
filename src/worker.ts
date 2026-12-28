@@ -2777,9 +2777,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       )
     }
 
+    if (workspaceKind === 'folder-workspace') {
+      throw new InboxRpcError(
+        'unavailable',
+        terminalHandle
+          ? '当前文件夹工作区 Worker 的终端句柄已失效或未就绪，且文件夹工作区暂不支持 CLI 激活，请在 Orca 侧边栏手动打开。'
+          : '当前 Worker 运行在文件夹工作区且暂无可聚焦终端句柄，请在 Orca 侧边栏手动打开。'
+      )
+    }
+
     throw new InboxRpcError(
       'unavailable',
-      '当前 Worker 暂无可聚焦终端句柄（或属于文件夹工作区），请在 Orca 侧边栏手动打开。'
+      '当前 Worker 暂无可聚焦终端句柄或可激活的 Worktree，请在 Orca 侧边栏手动打开。'
     )
   }
 

@@ -118,6 +118,7 @@ export type WorkerPod = {
   worktreeCleaned?: boolean
   coordinatorBotId?: string | null
   coordinatorChatId?: string | null
+  coordinatorUnavailableReason?: 'home_chat' | 'chat_closed' | 'no_coordinator'
   workspaceKind: WorkerWorkspaceKind
   hostId: string
 }

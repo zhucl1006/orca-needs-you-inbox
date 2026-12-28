@@ -11,6 +11,7 @@ import {
   extractTaskKey,
   normalizeChatId,
   normalizeDispatchRef,
+  pickCanonicalTaskKey,
   toEpochMs,
   type ChatTriggerOrigin,
   type RawBotSummary,
@@ -2557,6 +2558,7 @@ export function createTokenDiagnosticsEngine(deps: {
           }
 
           let isSharedHomeByDb = false
+          const extraCompatibleLinkUids = new Set<string>()
           if (chatId) {
             const chatQueryKeys = Array.from(
               new Set(
@@ -2602,9 +2604,45 @@ export function createTokenDiagnosticsEngine(deps: {
               updatedAt: number | null
               closedAt: number | null
             }> = []
+            const sessionCandidateTaskKeys: string[] = []
+            if (!isKnownHomeSession) {
+              if (target.taskKey) {
+                sessionCandidateTaskKeys.push(target.taskKey)
+              }
+              for (const cr of chatRows) {
+                const tk = extractItemOwnTaskKey(typeof cr.title === 'string' ? cr.title : '')
+                if (tk) sessionCandidateTaskKeys.push(tk)
+              }
+            }
+            const upgradeNonHomeRowTaskKey = (rawRowTk: string | null): string | null => {
+              if (!rawRowTk || isKnownHomeSession) return rawRowTk
+              const compatibles = new Set<string>()
+              for (const cand of sessionCandidateTaskKeys) {
+                if (
+                  cand &&
+                  cand.length > rawRowTk.length &&
+                  areTaskKeysSuffixCompatible(rawRowTk, cand)
+                ) {
+                  compatibles.add(cand)
+                }
+              }
+              if (compatibles.size === 0) return rawRowTk
+              let longest = ''
+              for (const c of compatibles) {
+                if (c.length > longest.length) longest = c
+              }
+              for (const c of compatibles) {
+                if (c !== longest && !areTaskKeysSuffixCompatible(c, longest)) {
+                  return rawRowTk
+                }
+              }
+              return pickCanonicalTaskKey(rawRowTk, longest)
+            }
+
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
-              const rowTaskKey = extractItemOwnTaskKey(titleStr)
+              const rawRowTaskKey = extractItemOwnTaskKey(titleStr)
+              const rowTaskKey = upgradeNonHomeRowTaskKey(rawRowTaskKey)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
@@ -2701,12 +2739,28 @@ export function createTokenDiagnosticsEngine(deps: {
               })
               chatSiblingsByChatId.set(chatId, siblings)
             }
+            if (!isKnownHomeSession && !node.reusedSession && !node.sharedSession) {
+              for (const mr of matchingTaskRows) {
+                const isPriorClosedRound =
+                  (mr.status === 'done' || mr.status === 'canceled' || mr.closedAt !== null) &&
+                  (itemNumber === null ||
+                    (mr.number !== null && mr.number < itemNumber) ||
+                    (createdAt !== null && mr.createdAt !== null && mr.createdAt < createdAt))
+                if (mr.uid && isPriorClosedRound) {
+                  extraCompatibleLinkUids.add(mr.uid)
+                }
+              }
+            }
           }
 
+          const uidsForLinks = new Set<string>(extraCompatibleLinkUids)
           if (uid) {
-            itemUidsToQuery.add(uid)
+            uidsForLinks.add(uid)
+          }
+          for (const linkUid of uidsForLinks) {
+            itemUidsToQuery.add(linkUid)
             if (linksStmt) {
-              const links = linksStmt.all(uid)
+              const links = linksStmt.all(linkUid)
               for (const l of links) {
                 addDispatchRef(l.ref as string | undefined, node.displayName, {
                   nodeId: node.nodeId,
@@ -4337,6 +4391,30 @@ export function createTokenDiagnosticsEngine(deps: {
       }
       const entries: RawTerminalEntry[] = []
       const seenHandles = new Set<string>()
+      const blockedHandles = new Set<string>()
+      const isTerminalDcStatus = (st: string): boolean =>
+        st === 'completed' ||
+        st === 'done' ||
+        st === 'succeeded' ||
+        st === 'failed' ||
+        st === 'failure' ||
+        st === 'error' ||
+        st === 'canceled' ||
+        st === 'cancelled' ||
+        st === 'stopped' ||
+        st === 'abandoned' ||
+        st === 'interrupted' ||
+        st === 'timeout' ||
+        st === 'crash' ||
+        st === 'killed' ||
+        st === 'terminated'
+      const isActiveDcStatus = (st: string): boolean =>
+        st === 'dispatched' ||
+        st === 'in_progress' ||
+        st === 'ready' ||
+        st === 'blocked' ||
+        st === 'running' ||
+        st === 'waiting'
       const parseExecutionHostId = (rawHostScope: unknown): string => {
         if (typeof rawHostScope !== 'string' || !rawHostScope.trim()) {
           return 'local'
@@ -4395,7 +4473,11 @@ export function createTokenDiagnosticsEngine(deps: {
             wtrCols.has('host_scope') ? 'wtr.host_scope AS host_scope' : 'NULL AS host_scope',
             joinExpr && dcCols.has('assignee_orca_session_id')
               ? 'dc.assignee_orca_session_id AS assignee_sid'
-              : 'NULL AS assignee_sid'
+              : 'NULL AS assignee_sid',
+            joinExpr && dcCols.has('status') ? 'dc.status AS dc_status' : 'NULL AS dc_status',
+            joinExpr && dcCols.has('completed_at')
+              ? 'dc.completed_at AS dc_completed_at'
+              : 'NULL AS dc_completed_at'
           ]
           const rows = db
             .prepare(
@@ -4405,18 +4487,24 @@ export function createTokenDiagnosticsEngine(deps: {
           for (const r of rows) {
             const handle =
               typeof r.terminal_handle === 'string' ? r.terminal_handle.trim() : ''
-            if (!handle || seenHandles.has(handle)) continue
+            if (!handle || seenHandles.has(handle) || blockedHandles.has(handle)) continue
             const ownershipState =
               typeof r.ownership_state === 'string'
                 ? r.ownership_state.trim().toLowerCase()
                 : ''
             const releaseState =
               typeof r.release_state === 'string' ? r.release_state.trim().toLowerCase() : ''
+            const dcStatus =
+              typeof r.dc_status === 'string' ? r.dc_status.trim().toLowerCase() : ''
+            const dcCompletedAtMs = parseIsoOrEpochMs(r.dc_completed_at)
             if (
               ownershipState === 'released' ||
               releaseState === 'released' ||
-              releaseState === 'release_pending'
+              releaseState === 'release_pending' ||
+              dcCompletedAtMs !== null ||
+              (dcStatus !== '' && isTerminalDcStatus(dcStatus))
             ) {
+              blockedHandles.add(handle)
               continue
             }
             const paneKey =
@@ -4471,17 +4559,18 @@ export function createTokenDiagnosticsEngine(deps: {
           for (const r of rows) {
             const handle =
               typeof r.assignee_handle === 'string' ? r.assignee_handle.trim() : ''
-            if (!handle || seenHandles.has(handle)) continue
+            if (!handle || seenHandles.has(handle) || blockedHandles.has(handle)) continue
             const dcStatus =
               typeof r.dc_status === 'string' ? r.dc_status.trim().toLowerCase() : ''
             const completedAtMs = parseIsoOrEpochMs(r.completed_at)
             const isActive =
-              completedAtMs === null ||
-              dcStatus === 'dispatched' ||
-              dcStatus === 'in_progress' ||
-              dcStatus === 'ready' ||
-              dcStatus === 'blocked'
-            if (!isActive) continue
+              completedAtMs === null &&
+              !isTerminalDcStatus(dcStatus) &&
+              isActiveDcStatus(dcStatus)
+            if (!isActive) {
+              blockedHandles.add(handle)
+              continue
+            }
             const paneKey =
               typeof r.assignee_pane_key === 'string' && r.assignee_pane_key.trim()
                 ? r.assignee_pane_key.trim()

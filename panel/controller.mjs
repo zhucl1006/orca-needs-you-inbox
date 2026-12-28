@@ -1813,7 +1813,7 @@ export function createPanelController(options) {
   /**
    * @param {readonly WorkerPod[]} pods
    * @param {number} nowMs
-   * @param {{ botId: string | null; chatId: string | null } | null} [coordinatorCtx]
+   * @param {{ botId: string | null; chatId: string | null; isHomeChat?: boolean; chatAvailable?: boolean } | null} [coordinatorCtx]
    * @returns {string}
    */
   function renderWorkerPodsHtml(pods, nowMs, coordinatorCtx = null) {
@@ -1869,23 +1869,43 @@ export function createPanelController(options) {
 
       let coordBotId = ''
       let coordChatId = ''
-      if (pod.coordinatorBotId !== undefined || pod.coordinatorChatId !== undefined) {
-        let rawBotId =
-          typeof pod.coordinatorBotId === 'string' ? pod.coordinatorBotId.trim() : ''
-        const rawChatId =
-          typeof pod.coordinatorChatId === 'string' ? pod.coordinatorChatId.trim() : ''
-        if (!rawBotId && rawChatId && coordinatorCtx && coordinatorCtx.chatId === rawChatId) {
-          rawBotId = coordinatorCtx.botId ?? ''
+      let unavailableReason = pod.coordinatorUnavailableReason ?? null
+      const ctxChatMatchesPod =
+        !pod.coordinatorChatId ||
+        (coordinatorCtx && coordinatorCtx.chatId === pod.coordinatorChatId)
+      if (!unavailableReason && ctxChatMatchesPod && coordinatorCtx) {
+        if (coordinatorCtx.isHomeChat === true) {
+          unavailableReason = 'home_chat'
+        } else if (coordinatorCtx.chatAvailable === false && coordinatorCtx.chatId) {
+          unavailableReason = 'chat_closed'
         }
-        if (rawBotId && rawBotId.toLowerCase() !== 'worker' && rawChatId) {
-          coordBotId = rawBotId
-          coordChatId = rawChatId
-        }
-      } else if (coordinatorCtx && coordinatorCtx.botId && coordinatorCtx.chatId) {
-        coordBotId = coordinatorCtx.botId
-        coordChatId = coordinatorCtx.chatId
       }
-      const hasCoordinatorChat = Boolean(coordBotId && coordChatId)
+
+      if (!unavailableReason) {
+        if (pod.coordinatorBotId !== undefined || pod.coordinatorChatId !== undefined) {
+          let rawBotId =
+            typeof pod.coordinatorBotId === 'string' ? pod.coordinatorBotId.trim() : ''
+          const rawChatId =
+            typeof pod.coordinatorChatId === 'string' ? pod.coordinatorChatId.trim() : ''
+          if (!rawBotId && rawChatId && coordinatorCtx && coordinatorCtx.chatId === rawChatId) {
+            rawBotId = coordinatorCtx.botId ?? ''
+          }
+          if (rawBotId && rawBotId.toLowerCase() !== 'worker' && rawChatId) {
+            coordBotId = rawBotId
+            coordChatId = rawChatId
+          }
+        } else if (
+          coordinatorCtx &&
+          coordinatorCtx.botId &&
+          coordinatorCtx.chatId &&
+          coordinatorCtx.isHomeChat !== true &&
+          coordinatorCtx.chatAvailable !== false
+        ) {
+          coordBotId = coordinatorCtx.botId
+          coordChatId = coordinatorCtx.chatId
+        }
+      }
+      const hasCoordinatorChat = Boolean(coordBotId && coordChatId && !unavailableReason)
       const shouldDegradeFocus = isSettled || (isWorktreeCleaned && !hasTerminalHandle)
 
       let actionControlHtml = ''
@@ -1914,15 +1934,26 @@ export function createPanelController(options) {
                 ${coordDisabledAttr}
               >${coordBtnContent}</button>`
         } else {
-          const shortReason = isWorktreeCleaned
-            ? 'Worktree 已清理 · 无协调会话'
-            : '已结束 · 无协调会话'
+          const prefixLabel = isWorktreeCleaned ? 'Worktree 已清理' : '已结束'
+          const reasonSuffix =
+            unavailableReason === 'chat_closed'
+              ? '协调会话已关闭'
+              : unavailableReason === 'home_chat'
+                ? '禁回退主会话'
+                : '无协调会话'
+          const shortReason = `${prefixLabel} · ${reasonSuffix}`
+          const detailSuffix =
+            unavailableReason === 'chat_closed'
+              ? '所属协调会话已关闭不可用，无法跳转'
+              : unavailableReason === 'home_chat'
+                ? '所属为主会话（Home），为防串台不回退跳转主会话'
+                : '无关联的 Bot 协调会话可跳转'
           const fullReason =
             isSettled && isWorktreeCleaned
-              ? '该 Worker 已结束且 Worktree 已清理，且无关联的 Bot 协调会话可跳转'
+              ? `该 Worker 已结束且 Worktree 已清理，且${detailSuffix}`
               : isWorktreeCleaned
-                ? '该 Worker 的 Worktree 已清理，且无关联的 Bot 协调会话可跳转'
-                : '该 Worker 已结束（终端已释放），且无关联的 Bot 协调会话可跳转'
+                ? `该 Worker 的 Worktree 已清理，且${detailSuffix}`
+                : `该 Worker 已结束（终端已释放），且${detailSuffix}`
           actionControlHtml = `<span
                 class="pod-degraded-reason"
                 data-pod-id="${escapeHtml(pod.podId ?? '')}"
@@ -2294,7 +2325,12 @@ export function createPanelController(options) {
         node.chatId
     )
     const coordinatorCtx = nodeHasRealCoord
-      ? { botId: node.botId, chatId: node.chatId }
+      ? {
+          botId: node.botId,
+          chatId: node.chatId,
+          isHomeChat: node.isHomeChat === true,
+          chatAvailable: node.chatAvailable !== false
+        }
       : null
     const podsHtml = renderWorkerPodsHtml(pods, nowMs, coordinatorCtx)
 

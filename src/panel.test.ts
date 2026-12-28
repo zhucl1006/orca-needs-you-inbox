@@ -7480,4 +7480,146 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('REQ-64 QA Round 1 Regression (P1-3): blocks coordinator fallback to Home Chat or closed sessions and renders explicit reason badges instead of broken jump buttons', async () => {
+    const NOW = 1_776_930_000_000
+    const homeCard = makeItem({
+      uid: 'uid-req64-home-guard',
+      number: 641,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      chatId: 'chat-home-dev',
+      isHomeChat: true,
+      title: '[PROJ-641] Home 会话派生子任务',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-home-dev',
+          isHomeChat: true,
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          outputMarkdown: '主会话下子 Worker 已结束',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-home-settled',
+              status: 'completed',
+              agentName: 'codex-home-worker',
+              branch: 'fix/proj-641',
+              taskSummary: '主会话派生已完成任务',
+              startedAt: NOW - 30_000,
+              settledAt: NOW - 5_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::/tmp/ws/proj-641',
+              worktreeCleaned: true,
+              coordinatorBotId: null,
+              coordinatorChatId: null,
+              coordinatorUnavailableReason: 'home_chat',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    })
+
+    const closedCoordPipe = {
+      pipelineKey: 'active:closed-coord-642',
+      taskKey: 'PROJ-642',
+      title: '协调会话已关闭的子任务',
+      status: 'waiting' as const,
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-closed-642',
+      itemNumber: 642,
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 4_000,
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot' as const,
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting' as const,
+          round: 1,
+          chatId: 'chat-closed-642',
+          chatAvailable: false,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: null,
+          outputMarkdown: '所属协调会话已关闭',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-closed-coord-cleaned',
+              status: 'waiting' as const,
+              agentName: 'claude-worker',
+              branch: 'fix/proj-642',
+              taskSummary: 'Worktree 已清理且协调会话已关闭',
+              startedAt: NOW - 15_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::/tmp/ws/proj-642',
+              worktreeCleaned: true,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [homeCard],
+            activePipelines: [closedCoordPipe],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-home-settled"/s.test(html),
+      false,
+      'Home Chat pod must NOT render ↗ 协调会话 fallback button (forbid fallback to Home)'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-home-settled"[^>]*>Worktree 已清理 · 禁回退主会话<\/span>/s,
+      'Home Chat pod must render explicit 禁回退主会话 reason badge'
+    )
+
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-closed-coord-cleaned"/s.test(html),
+      false,
+      'Closed coordinator chat pod must NOT render broken ↗ 协调会话 button'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-closed-coord-cleaned"[^>]*>Worktree 已清理 · 协调会话已关闭<\/span>/s,
+      'Closed coordinator chat pod must render explicit 协调会话已关闭 reason badge'
+    )
+
+    ctrl.dispose()
+  })
 })
