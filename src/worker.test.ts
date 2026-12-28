@@ -15112,7 +15112,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
       null
     )
     assert.equal(extractBranchTaskKey('feat/AILE-BI-BUG-57-export-fix'), 'AILE-BI-BUG-57')
-    assert.equal(extractBranchTaskKey('fix/aile-bi-bug-57-null-guard'), 'AILE-BI-BUG-57')
+    assert.equal(extractBranchTaskKey('u/task-aile-bi-bug-57-r2'), 'AILE-BI-BUG-57')
     assert.equal(
       extractBranchTaskKey('dev-bot/task-orca-needs-you-inbox-req-63'),
       'ORCA-NEEDS-YOU-INBOX-REQ-63'
@@ -15519,7 +15519,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
         'chat-human-1'
       ])
       assert.equal(dbOrigins.get('chat-auto-patrol')?.roleKind, 'automation')
-      assert.equal(dbOrigins.has('chat-human-1'), false)
+      assert.equal(dbOrigins.get('chat-human-1')?.roleKind, 'owner')
 
       const bots: RawBotSummary[] = [
         { id: 'bot-ops', name: 'ops-bot', paused: false },
@@ -15592,10 +15592,10 @@ if (args[0] === 'bot' && args[1] === 'list') {
         ],
         closedItems: [],
         messages: [
-          // System handle `run:*` initiating OPS-20 into ops-bot, which then hands off to dev-bot (no human owner)
+          // System handle `run:*` initiating OPS-20 into ops-bot via entry dispatch/handoff, which then hands off to dev-bot (no human owner)
           {
             id: 'm_sys_init',
-            type: 'status',
+            type: 'handoff',
             from_handle: 'run:run_watchdog_20',
             to_handle: 'orca_session_id:chat-sys-run',
             subject: '[OPS-20] 自动触发告警修复',
@@ -15659,6 +15659,448 @@ if (args[0] === 'bot' && args[1] === 'list') {
       assert.equal(itemHuman.relayChain?.[0]?.roleKind, 'owner')
       assert.equal(itemHuman.relayChain?.[0]?.displayName, '你')
       assert.equal(itemHuman.relayChain?.[0]?.assignmentSummary, '发起需求')
+    } finally {
+      await env.cleanup()
+    }
+  })
+
+  test('REQ-63 QA-Round-1 Regression: P1-1 URL/hyphen/task-suffix extraction, P1-2 cross-worktree/cohabiting-parent/Bot-Item multi-round Worker merge without evaporation, and P1-3 human owner origin short-circuit & allowlist', async () => {
+    // [P1-1] Exact adversarial extraction assertions from QA Round 1
+    assert.equal(extractTaskKey('Check https://x.io/API-DOCS-2/g'), null)
+    assert.equal(extractTaskKey('Open https://x.io/p%BC-12'), null)
+    assert.equal(extractTaskKey('Fix END-TO-END-2'), null)
+    assert.equal(extractBranchTaskKey('fix/login-page-bug-2'), null)
+    assert.equal(
+      extractBranchTaskKey('u/task-orca-needs-you-inbox-req-63-r2'),
+      'ORCA-NEEDS-YOU-INBOX-REQ-63'
+    )
+    assert.equal(
+      extractBranchTaskKey('u/task-orca-needs-you-inbox-req-63-round-2'),
+      'ORCA-NEEDS-YOU-INBOX-REQ-63'
+    )
+
+    const nowMs = Date.parse('2026-12-28T08:00:00Z')
+    const bots: RawBotSummary[] = [
+      { id: 'bot-lead', name: 'lead-bot', paused: false },
+      { id: 'bot-qa', name: 'qa-bot', paused: false }
+    ]
+    const chatsByBotId = new Map<string, RawBotChat[]>([
+      [
+        'bot-lead',
+        [
+          { id: 'chat-diff-wts-done', title: '无单号跨子仓全完结支线', home: false, closed: false },
+          { id: 'chat-diff-wts-active', title: '无单号跨子仓在途支线', home: false, closed: false },
+          { id: 'chat-cohabit-wt', title: '父子同仓协调支线', home: false, closed: false },
+          { id: 'chat-bound-active-42', title: '[PROJ-42] 进行中绑单协调支线', home: false, closed: false },
+          { id: 'chat-bound-done-43', title: '[PROJ-43] 已结案绑单协调支线', home: false, closed: true },
+          { id: 'chat-human-cron', title: '[Cron] 修复周报定时发送', home: false, closed: false },
+          { id: 'chat-human-hop1', title: '[PROJ-50] 多跳人工首棒', home: false, closed: false },
+          { id: 'chat-person-alice', title: '[PROJ-51] Alice 触发会话', home: false, closed: false }
+        ]
+      ],
+      [
+        'bot-qa',
+        [{ id: 'chat-human-hop2', title: '[PROJ-50] 多跳下游第2棒', home: false, closed: false }]
+      ]
+    ])
+
+    // [P1-2] 1) Taskless 4 rounds across DIFFERENT child worktrees (all settled & 3 settled + 1 active);
+    // 2) Dedicated worktree cohabited by parent coordinator (`parentPaneKey: null`) + child workers;
+    // 3) Non-home coordinator bound to `in_progress` Bot Item #42 and `done` Bot Item #43
+    const aggP12 = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[0],
+          rawItem: {
+            uid: 'uid-item-42',
+            number: 42,
+            title: '[PROJ-42] 进行中绑单多轮派发',
+            status: 'in_progress',
+            chat: { id: 'chat-bound-active-42', kind: 'chat', title: '[PROJ-42] 进行中绑单协调支线' },
+            updatedAt: nowMs - 5_000
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: bots[0],
+          rawItem: {
+            uid: 'uid-item-43',
+            number: 43,
+            title: '[PROJ-43] 已结案绑单多轮派发',
+            status: 'done',
+            closeNote: '全部 4 轮验收通过',
+            chat: { id: 'chat-bound-done-43', kind: 'chat', title: '[PROJ-43] 已结案绑单协调支线' },
+            closedAt: nowMs - 8_000,
+            updatedAt: nowMs - 8_000
+          }
+        }
+      ],
+      messages: [],
+      chatsByBotId,
+      nowMs,
+      completedDispatches: [
+        // P1-2(1a): 4 settled taskless rounds each on a DIFFERENT child worktree under `chat-diff-wts-done`
+        ...[1, 2, 3, 4].map((r) => ({
+          dispatchId: `ctx_dw_done_${r}`,
+          taskId: `task_dw_done_${r}`,
+          runId: `run_dw_done_${r}`,
+          status: 'done' as const,
+          taskTitle: `重构子模块步骤 ${r}`,
+          summary: `跨仓完成-${r}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-diff-wts-done',
+          assigneeSessionId: `sess-dw-done-${r}`,
+          agentName: `dw-done-w${r}`,
+          worktreeId: `repo-1::/tmp/ws/dw-done-${r}`,
+          dispatchedAt: nowMs - (200 - r * 20) * 1000,
+          completedAt: nowMs - (190 - r * 20) * 1000
+        })),
+        // P1-2(1b): 3 settled taskless rounds on DIFFERENT child worktrees while Round 4 runs on a 4th worktree
+        ...[1, 2, 3].map((r) => ({
+          dispatchId: `ctx_dw_act_${r}`,
+          taskId: `task_dw_act_${r}`,
+          runId: `run_dw_act_${r}`,
+          status: 'done' as const,
+          taskTitle: `在途跨仓步骤 ${r}`,
+          summary: `在途跨仓-${r}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-diff-wts-active',
+          assigneeSessionId: `sess-dw-act-${r}`,
+          agentName: `dw-act-w${r}`,
+          worktreeId: `repo-1::/tmp/ws/dw-act-${r}`,
+          dispatchedAt: nowMs - (180 - r * 20) * 1000,
+          completedAt: nowMs - (170 - r * 20) * 1000
+        })),
+        // P1-2(2): 3 settled taskless rounds on `repo-1::/tmp/ws/cohabit` cohabited by parent coordinator + child worker
+        ...[1, 2, 3].map((r) => ({
+          dispatchId: `ctx_coh_${r}`,
+          taskId: `task_coh_${r}`,
+          runId: `run_coh_${r}`,
+          status: 'done' as const,
+          taskTitle: `同仓步骤 ${r}`,
+          summary: `同仓-${r}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-cohabit-wt',
+          assigneeSessionId: `sess-coh-${r}`,
+          agentName: `coh-w${r}`,
+          worktreeId: 'repo-1::/tmp/ws/cohabit',
+          dispatchedAt: nowMs - (180 - r * 20) * 1000,
+          completedAt: nowMs - (170 - r * 20) * 1000
+        })),
+        // P1-2(3a): 3 settled rounds under coordinator bound to `in_progress` Bot Item #42 (Round 4 is live below)
+        ...[1, 2, 3].map((r) => ({
+          dispatchId: `ctx_item42_${r}`,
+          taskId: `task_item42_${r}`,
+          runId: `run_item42_${r}`,
+          status: 'done' as const,
+          taskTitle: `[PROJ-42] Round ${r}`,
+          summary: `Item42-R${r}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-bound-active-42',
+          assigneeSessionId: `sess-i42-${r}`,
+          agentName: `i42-w${r}`,
+          worktreeId: `repo-1::/tmp/ws/i42-${r}`,
+          dispatchedAt: nowMs - (160 - r * 20) * 1000,
+          completedAt: nowMs - (150 - r * 20) * 1000
+        })),
+        // P1-2(3b): 4 settled rounds under coordinator bound to `done` Bot Item #43
+        ...[1, 2, 3, 4].map((r) => ({
+          dispatchId: `ctx_item43_${r}`,
+          taskId: `task_item43_${r}`,
+          runId: `run_item43_${r}`,
+          status: 'done' as const,
+          taskTitle: `[PROJ-43] Round ${r}`,
+          summary: `Item43-R${r}`,
+          botId: 'bot-lead',
+          botName: 'lead-bot',
+          coordinatorChatId: 'chat-bound-done-43',
+          assigneeSessionId: `sess-i43-${r}`,
+          agentName: `i43-w${r}`,
+          worktreeId: `repo-1::/tmp/ws/i43-${r}`,
+          dispatchedAt: nowMs - (180 - r * 20) * 1000,
+          completedAt: nowMs - (170 - r * 20) * 1000
+        }))
+      ],
+      worktrees: [
+        // Round 4 running for P1-2(1b) on a 4th child worktree
+        {
+          worktreeId: 'repo-1::/tmp/ws/dw-act-4',
+          hostId: 'local',
+          bot: 'bot-lead',
+          isMainWorktree: false,
+          branch: 'fix/refactor-step-4',
+          status: 'working',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-dw-act-4',
+              orcaSessionId: 'orca_session_id:sess-dw-act-4',
+              parentPaneKey: 'structured-agent-session-chat-diff-wts-active',
+              state: 'working',
+              agentType: 'dw-act-w4',
+              taskTitle: '在途跨仓步骤 4',
+              stateStartedAt: nowMs - 10_000,
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        },
+        // Cohabited worktree for P1-2(2): parent coordinator (`parentPaneKey: null`) + Round 4 child worker
+        {
+          worktreeId: 'repo-1::/tmp/ws/cohabit',
+          hostId: 'local',
+          bot: 'bot-lead',
+          isMainWorktree: false,
+          branch: 'fix/cohabit-work',
+          status: 'working',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-chat-cohabit-wt',
+              orcaSessionId: 'orca_session_id:chat-cohabit-wt',
+              parentPaneKey: null,
+              state: 'waiting',
+              agentType: 'claude',
+              conversationName: '父子同仓协调支线',
+              stateStartedAt: nowMs - 200_000,
+              updatedAt: nowMs - 2_000
+            },
+            {
+              paneKey: 'structured-agent-session-sess-coh-4',
+              orcaSessionId: 'orca_session_id:sess-coh-4',
+              parentPaneKey: 'structured-agent-session-chat-cohabit-wt',
+              state: 'working',
+              agentType: 'coh-w4',
+              taskTitle: '同仓步骤 4',
+              stateStartedAt: nowMs - 10_000,
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        },
+        // Round 4 running for P1-2(3a) (`in_progress` Bot Item #42)
+        {
+          worktreeId: 'repo-1::/tmp/ws/i42-4',
+          hostId: 'local',
+          bot: 'bot-lead',
+          isMainWorktree: false,
+          branch: 'feat/PROJ-42-r4',
+          status: 'working',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-sess-i42-4',
+              orcaSessionId: 'orca_session_id:sess-i42-4',
+              parentPaneKey: 'structured-agent-session-chat-bound-active-42',
+              state: 'working',
+              agentType: 'i42-w4',
+              taskTitle: '[PROJ-42] Round 4',
+              stateStartedAt: nowMs - 9_000,
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        }
+      ] as unknown as RawWorktreeEntry[]
+    })
+
+    // Assert P1-2(1a): 4 taskless rounds across different child worktrees -> 1 completed card, 0 reusedSession, 4 chronological pods
+    const dwDoneCards = aggP12.completedPipelines.filter((p) => p.currentChatId === 'chat-diff-wts-done')
+    assert.equal(dwDoneCards.length, 1)
+    const dwDoneNode = dwDoneCards[0].relayChain.find((n) => n.roleKind === 'bot')!
+    assert.equal(Boolean(dwDoneNode.reusedSession), false)
+    assert.deepEqual(
+      (dwDoneNode.workerPods ?? []).map((p) => p.agentName),
+      ['dw-done-w1', 'dw-done-w2', 'dw-done-w3', 'dw-done-w4']
+    )
+
+    // Assert P1-2(1b): 3 settled + 1 active across different child worktrees -> 1 active card with all 4 pods, 0 evaporation
+    const dwActCard = aggP12.activePipelines.find((p) => p.currentChatId === 'chat-diff-wts-active')!
+    assert.ok(dwActCard)
+    assert.deepEqual(
+      dwActCard.workerPods.map((p) => p.agentName),
+      ['dw-act-w1', 'dw-act-w2', 'dw-act-w3', 'dw-act-w4']
+    )
+
+    // Assert P1-2(2): Parent coordinator cohabiting child worktree -> 1 active card with all 4 pods, 0 evaporation
+    const cohCard = aggP12.activePipelines.find((p) => p.currentChatId === 'chat-cohabit-wt')!
+    assert.ok(cohCard)
+    assert.deepEqual(
+      cohCard.workerPods.map((p) => p.agentName),
+      ['coh-w1', 'coh-w2', 'coh-w3', 'coh-w4']
+    )
+
+    // Assert P1-2(3a & 3b): Bound `in_progress` Item #42 and `done` Item #43 retain all 4 chronological WorkerPods
+    const item42Card = aggP12.activePipelines.find((p) => p.itemNumber === 42)!
+    assert.ok(item42Card)
+    assert.deepEqual(
+      item42Card.workerPods.map((p) => p.agentName),
+      ['i42-w1', 'i42-w2', 'i42-w3', 'i42-w4']
+    )
+    const item43Card = aggP12.completedPipelines.find((p) => p.itemNumber === 43)!
+    assert.ok(item43Card)
+    const item43Node = item43Card.relayChain.find((n) => n.roleKind === 'bot')!
+    assert.deepEqual(
+      (item43Node.workerPods ?? []).map((p) => p.agentName),
+      ['i43-w1', 'i43-w2', 'i43-w3', 'i43-w4']
+    )
+
+    // [P1-3] Human owner SQLite truth short-circuit, mid-run/downstream status immunity, and strict allowlist
+    const env = await createSyntheticOrcaEnv()
+    try {
+      const orchDb = new DatabaseSync(env.orchDbPath)
+      orchDb.exec(`
+        CREATE TABLE IF NOT EXISTS bot_conversation_acts_for (
+          session_id TEXT PRIMARY KEY,
+          acts_for TEXT,
+          triggered_by TEXT,
+          created_at TEXT,
+          list_holder TEXT,
+          automation_id TEXT
+        );
+      `)
+      const insActs = orchDb.prepare(
+        'INSERT INTO bot_conversation_acts_for (session_id, acts_for, triggered_by, automation_id) VALUES (?, ?, ?, ?)'
+      )
+      insActs.run('chat-human-cron', '[{"kind":"owner"}]', null, null)
+      insActs.run('chat-human-hop1', '[{"kind":"owner"}]', null, null)
+      insActs.run('chat-person-alice', '[{"kind":"owner"}]', 'person:alice', null)
+      orchDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: env.orcaDataDir,
+          claudeProjectsDir: env.claudeProjectsDir,
+          codexSessionsDir: env.codexSessionsDir
+        },
+        now: () => nowMs
+      })
+      const origins = await engine.readChatTriggerOriginsForChats([
+        'chat-human-cron',
+        'chat-human-hop1',
+        'chat-person-alice'
+      ])
+      assert.equal(origins.get('chat-human-cron')?.roleKind, 'owner')
+      assert.equal(origins.get('chat-human-hop1')?.roleKind, 'owner')
+      assert.equal(origins.get('chat-person-alice')?.roleKind, 'owner', 'triggered_by="person:alice" must classify as owner, never system')
+
+      const aggP13 = aggregateThreeZoneState({
+        bots,
+        needsYouItems: [
+          // 1) Human chat titled `"[Cron] 修复周报定时发送"` + mid-run `orca:scheduler` status notice
+          {
+            uid: 'uid-cron-title-human',
+            number: 90,
+            botId: 'bot-lead',
+            botName: 'lead-bot',
+            chatId: 'chat-human-cron',
+            title: '[Cron] 修复周报定时发送',
+            context: '请确认修复方案',
+            questions: [],
+            externalLinks: [],
+            version: 1,
+            askEventId: 'ev-90',
+            askedAt: nowMs - 5_000,
+            updatedAt: nowMs - 5_000,
+            staleReplyWarning: null
+          },
+          // 3) `triggered_by="person:alice"` human chat
+          {
+            uid: 'uid-alice-human',
+            number: 91,
+            botId: 'bot-lead',
+            botName: 'lead-bot',
+            chatId: 'chat-person-alice',
+            title: '[PROJ-51] Alice 发起的需求',
+            context: '请确认',
+            questions: [],
+            externalLinks: [],
+            version: 1,
+            askEventId: 'ev-91',
+            askedAt: nowMs - 4_000,
+            updatedAt: nowMs - 4_000,
+            staleReplyWarning: null
+          }
+        ],
+        activeItems: [
+          // 2) Multi-hop human chain (lead-bot -> qa-bot) without explicit owner message, receiving mid-run/2nd-hop `orca:scheduler` & `run:*` status
+          {
+            bot: bots[1],
+            rawItem: {
+              uid: 'uid-multihop-50',
+              number: 50,
+              title: '[PROJ-50] 多跳下游验收',
+              status: 'in_progress',
+              chat: { id: 'chat-human-hop2', kind: 'chat', title: '[PROJ-50] 多跳下游第2棒' },
+              updatedAt: nowMs - 3_000
+            }
+          }
+        ],
+        closedItems: [],
+        messages: [
+          {
+            id: 'm_mid_sched_90',
+            type: 'status',
+            from_handle: 'orca:scheduler',
+            to_handle: 'orca_session_id:chat-human-cron',
+            subject: 'Scheduler heartbeat check',
+            body: 'Status ping',
+            created_at: new Date(nowMs - 8_000).toISOString()
+          },
+          {
+            id: 'm_hop1_to_hop2',
+            type: 'handoff',
+            from_handle: 'orca_session_id:chat-human-hop1',
+            to_handle: 'orca_session_id:chat-human-hop2',
+            subject: '[PROJ-50] 提测 qa-bot',
+            body: '请验收 PR',
+            created_at: new Date(nowMs - 20_000).toISOString()
+          },
+          {
+            id: 'm_downstream_run_notice',
+            type: 'status',
+            from_handle: 'run:run_50_sub',
+            to_handle: 'orca_session_id:chat-human-hop2',
+            subject: '[PROJ-50] Worker status update',
+            body: 'Sub-run progress',
+            created_at: new Date(nowMs - 10_000).toISOString()
+          },
+          {
+            id: 'm_downstream_sched_handoff',
+            type: 'handoff',
+            from_handle: 'orca:scheduler',
+            to_handle: 'orca_session_id:chat-human-hop2',
+            subject: '[PROJ-50] Downstream reminder',
+            body: 'Reminder on 2nd hop',
+            created_at: new Date(nowMs - 9_000).toISOString()
+          }
+        ],
+        worktrees: [],
+        chatsByBotId,
+        chatTriggerOrigins: origins,
+        nowMs
+      })
+
+      const cronHumanItem = aggP13.items.find((i) => i.uid === 'uid-cron-title-human')!
+      assert.equal(cronHumanItem.triggerKind, undefined)
+      assert.equal(cronHumanItem.relayChain?.[0]?.roleKind, 'owner')
+      assert.equal(cronHumanItem.relayChain?.[0]?.displayName, '你')
+
+      const aliceItem = aggP13.items.find((i) => i.uid === 'uid-alice-human')!
+      assert.equal(aliceItem.triggerKind, undefined)
+      assert.equal(aliceItem.relayChain?.[0]?.roleKind, 'owner')
+      assert.equal(aliceItem.relayChain?.[0]?.displayName, '你')
+
+      const multiHop50 = aggP13.activePipelines.find((p) => p.taskKey === 'PROJ-50')!
+      assert.deepEqual(
+        multiHop50.relayChain.map((n) => ({ roleKind: n.roleKind, name: n.displayName })),
+        [
+          { roleKind: 'bot', name: 'lead-bot' },
+          { roleKind: 'bot', name: 'qa-bot' }
+        ],
+        'Multi-hop human chain without explicit owner event must keep its original 1st-hop Bot without prepending fake automation/system node'
+      )
     } finally {
       await env.cleanup()
     }

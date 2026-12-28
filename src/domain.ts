@@ -476,11 +476,11 @@ export type RawCompletedDispatchRecord = {
   completedAt: number | string
   followUpOfDispatchId?: string | null
   linkedToBotItem?: boolean
-  triggerKind?: 'automation' | 'system' | null
+  triggerKind?: 'owner' | 'automation' | 'system' | null
 }
 
 export type ChatTriggerOrigin = {
-  roleKind: 'automation' | 'system'
+  roleKind: 'owner' | 'automation' | 'system'
   summary?: string | null
 }
 
@@ -1077,7 +1077,9 @@ export function mapRawItemToInboxItem(
       ? rawItem.title.trim()
       : `Item #${number}`
 
-  const triggerKind = detectRawItemTriggerKind(rawItem)
+  const rawTriggerKind = detectRawItemTriggerKind(rawItem)
+  const triggerKind =
+    rawTriggerKind === 'automation' || rawTriggerKind === 'system' ? rawTriggerKind : undefined
 
   return {
     uid,
@@ -1417,9 +1419,11 @@ export function truncateSnapshotForCache(snapshot: InboxSnapshot): InboxSnapshot
   }
 }
 
-const TASK_KEY_BRACKET_RE = /\[([A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*-\d+)\]/g
-const TASK_KEY_BARE_RE =
-  /(?<![A-Za-z0-9_-])([A-Z]{2}[A-Z0-9_]{0,22}(?:-[A-Z]{2}[A-Z0-9_]{0,22})*-\d+)(?![A-Za-z0-9_-])/g
+const TASK_KEY_BRACKET_RE = /(?<!\])\[([A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*-\d+)\](?!\()/g
+const TASK_KEY_BARE_MULTI_AGILE_RE =
+  /(?<![A-Za-z0-9_%/:.-])([A-Z]{2}[A-Z0-9_]{0,22}(?:-[A-Z]{2}[A-Z0-9_]{0,22})*?-(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+)(?=$|[^A-Za-z0-9_%/:]|-[A-Za-z0-9_])/g
+const TASK_KEY_BARE_SINGLE_RE =
+  /(?<![A-Za-z0-9_%/:.-])([A-Z]{2}[A-Z0-9_]{0,22}-\d+)(?![A-Za-z0-9_%/:.-])/g
 const BRANCH_CATEGORY_PREFIX_RE = /^(?:feat|fix|bugfix|hotfix|chore|refactor|docs|test|release)\//i
 const TITLE_BOT_PREFIX_RE = /^([^:\uff1a]{1,24})[:\uff1a]\s*(.+)$/
 
@@ -1445,6 +1449,24 @@ function isAllowedExtractedTaskKey(candidate: string): boolean {
   return true
 }
 
+function scrubUrlsAndPercentEncodings(line: string): string {
+  return line
+    .replace(/\]\((?:https?:\/\/|mailto:)[^)\s]*\)/gi, '] ')
+    .replace(/\bhttps?:\/\/\S+/gi, ' ')
+    .replace(/%[0-9A-Fa-f]{2}/g, ' ')
+}
+
+function extractBracketedTaskKeyFromLine(line: string): string | null {
+  TASK_KEY_BRACKET_RE.lastIndex = 0
+  let bracketMatch: RegExpExecArray | null
+  while ((bracketMatch = TASK_KEY_BRACKET_RE.exec(line)) !== null) {
+    if (bracketMatch[1] && isAllowedExtractedTaskKey(bracketMatch[1])) {
+      return bracketMatch[1]
+    }
+  }
+  return null
+}
+
 export function extractTaskKey(...titles: ReadonlyArray<string | null | undefined>): string | null {
   for (const rawTitle of titles) {
     if (typeof rawTitle !== 'string' || !rawTitle) {
@@ -1457,20 +1479,32 @@ export function extractTaskKey(...titles: ReadonlyArray<string | null | undefine
     if (!firstLine) {
       continue
     }
-    const slice = firstLine.slice(0, 240)
-    TASK_KEY_BRACKET_RE.lastIndex = 0
-    let bracketMatch: RegExpExecArray | null
-    while ((bracketMatch = TASK_KEY_BRACKET_RE.exec(slice)) !== null) {
-      if (bracketMatch[1] && isAllowedExtractedTaskKey(bracketMatch[1])) {
-        return bracketMatch[1]
+    const scrubbed = scrubUrlsAndPercentEncodings(firstLine.slice(0, 240))
+    const bracketed = extractBracketedTaskKeyFromLine(scrubbed)
+    if (bracketed) {
+      return bracketed
+    }
+    let bestBare: { key: string; index: number } | null = null
+    TASK_KEY_BARE_MULTI_AGILE_RE.lastIndex = 0
+    let multiMatch: RegExpExecArray | null
+    while ((multiMatch = TASK_KEY_BARE_MULTI_AGILE_RE.exec(scrubbed)) !== null) {
+      if (multiMatch[1] && isAllowedExtractedTaskKey(multiMatch[1])) {
+        bestBare = { key: multiMatch[1], index: multiMatch.index }
+        break
       }
     }
-    TASK_KEY_BARE_RE.lastIndex = 0
-    let bareMatch: RegExpExecArray | null
-    while ((bareMatch = TASK_KEY_BARE_RE.exec(slice)) !== null) {
-      if (bareMatch[1] && isAllowedExtractedTaskKey(bareMatch[1])) {
-        return bareMatch[1]
+    TASK_KEY_BARE_SINGLE_RE.lastIndex = 0
+    let singleMatch: RegExpExecArray | null
+    while ((singleMatch = TASK_KEY_BARE_SINGLE_RE.exec(scrubbed)) !== null) {
+      if (singleMatch[1] && isAllowedExtractedTaskKey(singleMatch[1])) {
+        if (!bestBare || singleMatch.index < bestBare.index) {
+          bestBare = { key: singleMatch[1], index: singleMatch.index }
+        }
+        break
       }
+    }
+    if (bestBare) {
+      return bestBare.key
     }
   }
   return null
@@ -1506,8 +1540,8 @@ export function extractBranchTaskKey(rawBranch: string | null | undefined): stri
   if (typeof rawBranch !== 'string' || !rawBranch.trim()) {
     return null
   }
-  let cleaned = rawBranch.trim().replace(/^refs\/heads\//, '')
-  const bracketed = extractTaskKey(cleaned)
+  let cleaned = scrubUrlsAndPercentEncodings(rawBranch.trim()).trim().replace(/^refs\/heads\//, '')
+  const bracketed = extractBracketedTaskKeyFromLine(cleaned)
   if (bracketed) {
     return bracketed
   }
@@ -1522,26 +1556,37 @@ export function extractBranchTaskKey(rawBranch: string | null | undefined): stri
         : rest
     }
   }
-  const orcaTaskMatch = /^task-([a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d+)$/i.exec(cleaned)
-  if (orcaTaskMatch?.[1]) {
-    const candidate = orcaTaskMatch[1].toUpperCase()
-    if (isAllowedExtractedTaskKey(candidate)) {
-      return candidate
+  if (/^task-/i.test(cleaned)) {
+    const taskBody = cleaned.slice(5)
+    const agileTaskMatch =
+      /^((?:[a-z][a-z0-9_]*?-)*?(?:req|bug|task|feat|epic|story|issue|ticket|hotfix|inc|proj)-\d+)(?:$|[/_-])/i.exec(
+        taskBody
+      )
+    if (agileTaskMatch?.[1]) {
+      const candidate = agileTaskMatch[1].toUpperCase()
+      if (isAllowedExtractedTaskKey(candidate)) {
+        return candidate
+      }
     }
+    const singleTaskMatch = /^([a-z][a-z0-9_]*-\d+)(?:$|[/_-])/i.exec(taskBody)
+    if (singleTaskMatch?.[1]) {
+      const candidate = singleTaskMatch[1].toUpperCase()
+      if (isAllowedExtractedTaskKey(candidate)) {
+        return candidate
+      }
+    }
+    return null
   }
-  const upperTicketMatch = /^([A-Z][A-Z0-9_]*(?:-[A-Z][A-Z0-9_]*)*-\d+)(?:$|[/_-])/.exec(cleaned)
-  if (upperTicketMatch?.[1] && isAllowedExtractedTaskKey(upperTicketMatch[1])) {
-    return upperTicketMatch[1]
-  }
-  const lowerMultiSegmentAgileMatch =
-    /^((?:[a-z][a-z0-9_]*-)+(?:req|bug|task|feat|epic|story|issue|ticket|hotfix|inc|proj)-\d+)(?:$|[/_-])/i.exec(
+  const upperMultiAgileMatch =
+    /^([A-Z][A-Z0-9_]*(?:-[A-Z][A-Z0-9_]*)*?-(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+)(?:$|[/_-])/.exec(
       cleaned
     )
-  if (lowerMultiSegmentAgileMatch?.[1]) {
-    const candidate = lowerMultiSegmentAgileMatch[1].toUpperCase()
-    if (isAllowedExtractedTaskKey(candidate)) {
-      return candidate
-    }
+  if (upperMultiAgileMatch?.[1] && isAllowedExtractedTaskKey(upperMultiAgileMatch[1])) {
+    return upperMultiAgileMatch[1]
+  }
+  const upperSingleTicketMatch = /^([A-Z][A-Z0-9_]{1,39}-\d+)(?:$|[/_-])/.exec(cleaned)
+  if (upperSingleTicketMatch?.[1] && isAllowedExtractedTaskKey(upperSingleTicketMatch[1])) {
+    return upperSingleTicketMatch[1]
   }
   return null
 }
@@ -1813,14 +1858,16 @@ function defaultTriggerAssignmentSummary(roleKind: 'owner' | 'automation' | 'sys
   return '发起需求'
 }
 
-function classifyRawTriggerToken(raw: unknown): 'automation' | 'system' | null {
+export function classifyAuthoritativeTriggerToken(
+  raw: unknown
+): 'owner' | 'automation' | 'system' | null {
   if (typeof raw !== 'string') {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const rec = raw as Record<string, unknown>
       return (
-        classifyRawTriggerToken(rec.kind) ??
-        classifyRawTriggerToken(rec.source) ??
-        classifyRawTriggerToken(rec.trigger)
+        classifyAuthoritativeTriggerToken(rec.kind) ??
+        classifyAuthoritativeTriggerToken(rec.source) ??
+        classifyAuthoritativeTriggerToken(rec.trigger)
       )
     }
     return null
@@ -1834,65 +1881,70 @@ function classifyRawTriggerToken(raw: unknown): 'automation' | 'system' | null {
       const parsed = JSON.parse(s) as unknown
       if (Array.isArray(parsed)) {
         let hasOwner = false
-        let found: 'automation' | 'system' | null = null
+        let foundNonOwner: 'automation' | 'system' | null = null
         for (const el of parsed) {
           if (el && typeof el === 'object') {
-            const k = String((el as Record<string, unknown>).kind ?? '').trim().toLowerCase()
-            if (k === 'owner' || k === 'user' || k === 'human') {
+            const k = classifyAuthoritativeTriggerToken((el as Record<string, unknown>).kind)
+            if (k === 'owner') {
               hasOwner = true
-            } else {
-              found = found ?? classifyRawTriggerToken(k)
+            } else if (k === 'automation' || k === 'system') {
+              foundNonOwner = foundNonOwner ?? k
             }
           }
         }
-        return hasOwner ? null : found
+        if (hasOwner) {
+          return 'owner'
+        }
+        return foundNonOwner
       }
-      return classifyRawTriggerToken(parsed)
+      return classifyAuthoritativeTriggerToken(parsed)
     } catch {
       // fall through
     }
   }
   const lower = s.toLowerCase()
   if (
+    lower === 'owner' ||
+    lower === 'user' ||
+    lower === 'human' ||
+    lower === 'person' ||
+    lower === 'manual' ||
+    /^(?:owner|user|human|person):/.test(lower)
+  ) {
+    return 'owner'
+  }
+  if (
     lower === 'automation' ||
     lower === 'automations' ||
     lower === 'schedule' ||
     lower === 'scheduled' ||
+    lower === 'scheduler' ||
     lower === 'cron' ||
     lower === 'timer' ||
-    lower.startsWith('automation:') ||
-    lower.startsWith('schedule:') ||
-    lower.startsWith('cron:') ||
-    lower.startsWith('orca:automation') ||
-    lower.startsWith('orca:schedule') ||
-    lower.startsWith('orca:cron')
+    /^(?:automation|automations|schedule|scheduled|scheduler|cron|timer):/.test(lower) ||
+    /^orca:(?:automation|automations|schedule|scheduled|scheduler|cron|timer)(?:$|:)/.test(lower)
   ) {
     return 'automation'
   }
   if (
     lower === 'system' ||
-    lower === 'orca' ||
-    lower === 'auto' ||
-    lower === 'self' ||
     lower === 'bot_self' ||
-    lower.startsWith('system:') ||
-    lower.startsWith('orca:')
+    lower === 'self' ||
+    /^system:/.test(lower) ||
+    /^orca:(?:system|trigger|watchdog|daemon|auto)(?:$|:)/.test(lower)
   ) {
     return 'system'
   }
   return null
 }
 
-const EXPLICIT_AUTOMATION_ENVELOPE_RE =
-  /^\[(?:Automation|Scheduled(?:\s+Run|\s+Task)?|Cron|Orca\s+Automation|定时任务|定时巡检|自动巡检)(?:[:\s|#\-\]]|$)/i
-const EXPLICIT_SYSTEM_ENVELOPE_RE =
-  /^\[(?:System\s+Trigger|Auto\s+Trigger|自动化触发|系统触发)(?:[:\s|#\-\]]|$)/i
-
 export function detectRawChatTriggerOrigin(
   chat: RawBotChat | null | undefined
 ): ChatTriggerOrigin | null {
   if (!chat || typeof chat !== 'object' || chat.home === true || chat.kind === 'home') {
-    return null
+    return chat && typeof chat === 'object' && (chat.home === true || chat.kind === 'home')
+      ? { roleKind: 'owner' }
+      : null
   }
   const autoId =
     (typeof chat.automationId === 'string' && chat.automationId.trim()) ||
@@ -1902,21 +1954,13 @@ export function detectRawChatTriggerOrigin(
     return { roleKind: 'automation' }
   }
   const fromMeta =
-    classifyRawTriggerToken(chat.kind) ??
-    classifyRawTriggerToken(chat.trigger) ??
-    classifyRawTriggerToken(chat.source)
+    classifyAuthoritativeTriggerToken(chat.kind) ??
+    classifyAuthoritativeTriggerToken(chat.trigger) ??
+    classifyAuthoritativeTriggerToken(chat.source)
   if (fromMeta) {
     return { roleKind: fromMeta }
   }
   if (chat.self === true) {
-    return { roleKind: 'system' }
-  }
-  const title = typeof chat.title === 'string' ? chat.title.trim() : ''
-  const lastAsked = typeof chat.lastAsked === 'string' ? chat.lastAsked.trim() : ''
-  if (EXPLICIT_AUTOMATION_ENVELOPE_RE.test(title) || EXPLICIT_AUTOMATION_ENVELOPE_RE.test(lastAsked)) {
-    return { roleKind: 'automation' }
-  }
-  if (EXPLICIT_SYSTEM_ENVELOPE_RE.test(title) || EXPLICIT_SYSTEM_ENVELOPE_RE.test(lastAsked)) {
     return { roleKind: 'system' }
   }
   return null
@@ -1924,9 +1968,12 @@ export function detectRawChatTriggerOrigin(
 
 export function detectRawItemTriggerKind(
   rawItem: RawBotItem | null | undefined
-): 'automation' | 'system' | null {
-  if (!rawItem || typeof rawItem !== 'object' || rawItem.chat?.kind === 'home') {
+): 'owner' | 'automation' | 'system' | null {
+  if (!rawItem || typeof rawItem !== 'object') {
     return null
+  }
+  if (rawItem.chat?.kind === 'home') {
+    return 'owner'
   }
   const autoId =
     (typeof rawItem.automationId === 'string' && rawItem.automationId.trim()) ||
@@ -1937,25 +1984,17 @@ export function detectRawItemTriggerKind(
     return 'automation'
   }
   const fromMeta =
-    classifyRawTriggerToken(rawItem.chat?.kind) ??
-    classifyRawTriggerToken(rawItem.chat?.trigger) ??
-    classifyRawTriggerToken(rawItem.chat?.source) ??
-    classifyRawTriggerToken(rawItem.trigger) ??
-    classifyRawTriggerToken(rawItem.source) ??
-    classifyRawTriggerToken(rawItem.madeBy) ??
-    classifyRawTriggerToken(rawItem.made_by)
+    classifyAuthoritativeTriggerToken(rawItem.chat?.kind) ??
+    classifyAuthoritativeTriggerToken(rawItem.chat?.trigger) ??
+    classifyAuthoritativeTriggerToken(rawItem.chat?.source) ??
+    classifyAuthoritativeTriggerToken(rawItem.trigger) ??
+    classifyAuthoritativeTriggerToken(rawItem.source) ??
+    classifyAuthoritativeTriggerToken(rawItem.madeBy) ??
+    classifyAuthoritativeTriggerToken(rawItem.made_by)
   if (fromMeta) {
     return fromMeta
   }
   if (rawItem.chat?.self === true) {
-    return 'system'
-  }
-  const title = typeof rawItem.title === 'string' ? rawItem.title.trim() : ''
-  const chatTitle = typeof rawItem.chat?.title === 'string' ? rawItem.chat.title.trim() : ''
-  if (EXPLICIT_AUTOMATION_ENVELOPE_RE.test(title) || EXPLICIT_AUTOMATION_ENVELOPE_RE.test(chatTitle)) {
-    return 'automation'
-  }
-  if (EXPLICIT_SYSTEM_ENVELOPE_RE.test(title) || EXPLICIT_SYSTEM_ENVELOPE_RE.test(chatTitle)) {
     return 'system'
   }
   return null
@@ -1970,7 +2009,13 @@ function detectHandleTriggerOrigin(params: {
   type: string
   subject: string
   body: string
-}): ChatTriggerOrigin | null {
+}): { roleKind: 'automation' | 'system'; summary?: string | null } | null {
+  // Only explicit initiation/dispatch message types can ever represent a chain launch trigger;
+  // mid-run `status`, `worker_done`, or `escalation` notifications must never rewrite 1st-hop origin.
+  const normType = params.type.trim().toLowerCase()
+  if (normType !== 'handoff' && normType !== 'dispatch' && normType !== 'trigger') {
+    return null
+  }
   const fromHandle = typeof params.rawFromHandle === 'string' ? params.rawFromHandle.trim() : ''
   if (!fromHandle) {
     return null
@@ -1978,7 +2023,6 @@ function detectHandleTriggerOrigin(params: {
   const lowerFrom = fromHandle.toLowerCase()
   const toHandle = typeof params.rawToHandle === 'string' ? params.rawToHandle.trim() : ''
   const lowerTo = toHandle.toLowerCase()
-  // Internal worker/run acknowledgements (`run:* -> dispatch:*` or `-> run:*`) and `Re:` replies are NOT chain triggers
   if (lowerTo.startsWith('dispatch:') || lowerTo.startsWith('run:')) {
     return null
   }
@@ -1986,30 +2030,20 @@ function detectHandleTriggerOrigin(params: {
   if (/^re:/i.test(trimmedSubj)) {
     return null
   }
-  if (params.type === 'worker_done' || params.type === 'escalation') {
+  if (OWNER_ACTIVITY_NOTICE_RE.test(`${trimmedSubj}\n${params.body}`)) {
     return null
   }
   if (
-    lowerFrom.startsWith('automation:') ||
-    lowerFrom.startsWith('schedule:') ||
-    lowerFrom.startsWith('cron:') ||
-    lowerFrom.startsWith('orca:automation') ||
-    lowerFrom.startsWith('orca:schedule') ||
-    lowerFrom.startsWith('orca:cron')
+    /^(?:automation|automations|schedule|scheduled|scheduler|cron|timer):/.test(lowerFrom) ||
+    /^orca:(?:automation|automations|schedule|scheduled|scheduler|cron|timer)(?:$|:)/.test(lowerFrom)
   ) {
     return { roleKind: 'automation' }
   }
-  if (lowerFrom.startsWith('orca:') || lowerFrom.startsWith('system:')) {
-    // Filter out system notifications informing a bot that its human owner updated/replied on an item
-    if (OWNER_ACTIVITY_NOTICE_RE.test(`${trimmedSubj}\n${params.body}`)) {
-      return null
-    }
-    return { roleKind: 'system' }
-  }
-  if (lowerFrom.startsWith('run:')) {
-    if (OWNER_ACTIVITY_NOTICE_RE.test(`${trimmedSubj}\n${params.body}`)) {
-      return null
-    }
+  if (
+    /^system:/.test(lowerFrom) ||
+    /^orca:(?:system|trigger|watchdog|daemon|auto)(?:$|:)/.test(lowerFrom) ||
+    lowerFrom.startsWith('run:')
+  ) {
     return { roleKind: 'system' }
   }
   return null
@@ -2702,6 +2736,23 @@ export function normalizeLocalWorktrees(
     const entryDisplayName =
       typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
     const entryPreview = typeof entry.preview === 'string' ? entry.preview.trim() : ''
+    const parentCoordIdsInEntry = new Set<string>()
+    for (const a of agents) {
+      if (!a || typeof a !== 'object') continue
+      const aSid =
+        typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
+          ? normalizeChatId(a.orcaSessionId)
+          : extractChatIdFromPaneKey(a.paneKey)
+      const aMeta = extractAgentDispatchMeta(a)
+      const pSid =
+        extractChatIdFromPaneKey(a.parentPaneKey) ??
+        (aMeta.coordinatorChatId && aMeta.coordinatorChatId !== aSid
+          ? aMeta.coordinatorChatId
+          : null)
+      if (pSid) {
+        parentCoordIdsInEntry.add(pSid)
+      }
+    }
 
     for (let aIdx = 0; aIdx < agents.length; aIdx++) {
       const agent = agents[aIdx]
@@ -2760,6 +2811,15 @@ export function normalizeLocalWorktrees(
         (dispatchMeta.coordinatorChatId && dispatchMeta.coordinatorChatId !== agentChatId
           ? dispatchMeta.coordinatorChatId
           : null)
+      // Do not emit the cohabiting parent coordinator session itself as a self-referential child WorkerPod
+      if (
+        !parentChatId &&
+        !dispatchMeta.dispatchRef &&
+        agentChatId &&
+        parentCoordIdsInEntry.has(agentChatId)
+      ) {
+        continue
+      }
 
       drafts.push({
         wIdx,
@@ -3396,7 +3456,7 @@ export function buildRelayChain(params: {
   workingChatIds?: ReadonlySet<string>
   workingBotIds?: ReadonlySet<string>
   chatTriggerOrigins?: ReadonlyMap<string, ChatTriggerOrigin>
-  seedTriggerKind?: 'automation' | 'system' | null
+  seedTriggerKind?: 'owner' | 'automation' | 'system' | null
 }): RelayNode[] {
   const hops: HopDraft[] = []
   const roundsByActor = new Map<string, number>()
@@ -3634,7 +3694,7 @@ export function buildRelayChain(params: {
     const entryChatId =
       hops.length > 0 && hops[0].roleKind === 'bot'
         ? (hops[0].chatId ?? params.currentChatId)
-        : params.currentChatId
+        : (sortedClusterItems[0]?.chatId ?? params.currentChatId)
     const entryIsHome = isChatHome(
       entryChatId,
       params.currentRawItem?.chat?.kind,
@@ -3655,7 +3715,7 @@ export function buildRelayChain(params: {
       !chatOrigin && !itemTriggerKind && sortedClusterItems.length > 0
         ? (() => {
             const firstCi = sortedClusterItems[0]
-            if (firstCi.isHome) return null
+            if (firstCi.isHome) return { roleKind: 'owner' as const }
             if (firstCi.chatId && params.chatTriggerOrigins?.get(firstCi.chatId)) {
               return params.chatTriggerOrigins.get(firstCi.chatId)!
             }
@@ -3668,48 +3728,70 @@ export function buildRelayChain(params: {
           })()
         : null
 
-    const triggerEv = params.events.find((ev) => {
-      if (!ev.triggerOrigin) return false
-      if (entryIsHome && ev.triggerOrigin.roleKind !== 'automation') {
-        return false
-      }
-      return true
-    })
+    const authoritativeKind =
+      chatOrigin?.roleKind ??
+      itemTriggerKind ??
+      clusterEntryOrigin?.roleKind ??
+      params.seedTriggerKind ??
+      null
 
-    if (chatOrigin) {
-      resolvedNonOwnerOrigin = {
-        roleKind: chatOrigin.roleKind,
-        summary: chatOrigin.summary ?? triggerEv?.summary ?? null,
-        handedOffAt: triggerEv?.timestamp ?? null,
-        links: triggerEv?.links ?? []
-      }
-    } else if (itemTriggerKind) {
-      resolvedNonOwnerOrigin = {
-        roleKind: itemTriggerKind,
-        summary: triggerEv?.summary ?? null,
-        handedOffAt: triggerEv?.timestamp ?? null,
-        links: triggerEv?.links ?? []
-      }
-    } else if (clusterEntryOrigin) {
-      resolvedNonOwnerOrigin = {
-        roleKind: clusterEntryOrigin.roleKind,
-        summary: clusterEntryOrigin.summary ?? triggerEv?.summary ?? null,
-        handedOffAt: triggerEv?.timestamp ?? null,
-        links: triggerEv?.links ?? []
-      }
-    } else if (params.seedTriggerKind && !entryIsHome) {
-      resolvedNonOwnerOrigin = {
-        roleKind: params.seedTriggerKind,
-        summary: triggerEv?.summary ?? null,
-        handedOffAt: triggerEv?.timestamp ?? null,
-        links: triggerEv?.links ?? []
-      }
-    } else if (triggerEv?.triggerOrigin) {
-      resolvedNonOwnerOrigin = {
-        roleKind: triggerEv.triggerOrigin.roleKind,
-        summary: triggerEv.triggerOrigin.summary ?? triggerEv.summary ?? null,
-        handedOffAt: triggerEv.timestamp,
-        links: triggerEv.links
+    // Short-circuit immediately when SQLite / session metadata confirms human `owner` or Home Chat
+    const isConfirmedHumanOrigin = entryIsHome || authoritativeKind === 'owner'
+
+    if (!isConfirmedHumanOrigin) {
+      // Only the very first entry-hop initiation event (`params.events[0]`) targeting `entryChatId`
+      // may act as an event-level trigger; mid-run or downstream-hop notifications must NEVER rewrite 1st hop.
+      const firstEv = params.events.length > 0 ? params.events[0] : null
+      const firstEvTargetChatId = firstEv ? (firstEv.toChatId ?? firstEv.toActor?.chatId ?? null) : null
+      const firstEvMatchesEntryHop = Boolean(
+        firstEv?.triggerOrigin &&
+          ((entryChatId && firstEvTargetChatId === entryChatId) ||
+            (!entryChatId && hops.length === 0))
+      )
+      const triggerEv = firstEvMatchesEntryHop ? firstEv : null
+
+      if (chatOrigin && (chatOrigin.roleKind === 'automation' || chatOrigin.roleKind === 'system')) {
+        resolvedNonOwnerOrigin = {
+          roleKind: chatOrigin.roleKind,
+          summary: chatOrigin.summary ?? triggerEv?.summary ?? null,
+          handedOffAt: triggerEv?.timestamp ?? null,
+          links: triggerEv?.links ?? []
+        }
+      } else if (itemTriggerKind === 'automation' || itemTriggerKind === 'system') {
+        resolvedNonOwnerOrigin = {
+          roleKind: itemTriggerKind,
+          summary: triggerEv?.summary ?? null,
+          handedOffAt: triggerEv?.timestamp ?? null,
+          links: triggerEv?.links ?? []
+        }
+      } else if (
+        clusterEntryOrigin &&
+        (clusterEntryOrigin.roleKind === 'automation' || clusterEntryOrigin.roleKind === 'system')
+      ) {
+        resolvedNonOwnerOrigin = {
+          roleKind: clusterEntryOrigin.roleKind,
+          summary: clusterEntryOrigin.summary ?? triggerEv?.summary ?? null,
+          handedOffAt: triggerEv?.timestamp ?? null,
+          links: triggerEv?.links ?? []
+        }
+      } else if (params.seedTriggerKind === 'automation' || params.seedTriggerKind === 'system') {
+        resolvedNonOwnerOrigin = {
+          roleKind: params.seedTriggerKind,
+          summary: triggerEv?.summary ?? null,
+          handedOffAt: triggerEv?.timestamp ?? null,
+          links: triggerEv?.links ?? []
+        }
+      } else if (
+        triggerEv?.triggerOrigin &&
+        (triggerEv.triggerOrigin.roleKind === 'automation' ||
+          triggerEv.triggerOrigin.roleKind === 'system')
+      ) {
+        resolvedNonOwnerOrigin = {
+          roleKind: triggerEv.triggerOrigin.roleKind,
+          summary: triggerEv.triggerOrigin.summary ?? triggerEv.summary ?? null,
+          handedOffAt: triggerEv.timestamp,
+          links: triggerEv.links
+        }
       }
     }
   }
@@ -4781,7 +4863,13 @@ export function aggregateDualZoneState(params: {
   if (params.chatTriggerOrigins) {
     for (const [rawCid, origin] of params.chatTriggerOrigins.entries()) {
       const cid = typeof rawCid === 'string' && rawCid.trim() ? normalizeChatId(rawCid) : ''
-      if (cid && origin && (origin.roleKind === 'automation' || origin.roleKind === 'system')) {
+      if (
+        cid &&
+        origin &&
+        (origin.roleKind === 'owner' ||
+          origin.roleKind === 'automation' ||
+          origin.roleKind === 'system')
+      ) {
         resolvedChatTriggerOrigins.set(cid, origin)
       }
     }
@@ -6891,7 +6979,7 @@ export function aggregateDualZoneState(params: {
       if (cleanEntryWtId && agents.length > 1) {
         const entryAgentTaskKeys = new Set<string>()
         const entryNonHomeCoordChats = new Set<string>()
-        let hasUnanchoredOrHomeAgent = false
+        const agentIdentities: Array<{ sid: string | null; coordSid: string | null }> = []
         for (const a of agents) {
           if (!a || typeof a !== 'object') continue
           const sid =
@@ -6911,9 +6999,19 @@ export function aggregateDualZoneState(params: {
           if (tk) entryAgentTaskKeys.add(tk)
           if (coordSid && !isChatHome(coordSid, undefined, chatLookup)) {
             entryNonHomeCoordChats.add(coordSid)
-          } else {
-            hasUnanchoredOrHomeAgent = true
           }
+          agentIdentities.push({ sid, coordSid })
+        }
+        let hasUnanchoredOrHomeAgent = false
+        for (const item of agentIdentities) {
+          if (item.coordSid && !isChatHome(item.coordSid, undefined, chatLookup)) {
+            continue
+          }
+          // Parent coordinator session itself (`sid` is referenced as `coordSid` by child workers in the same worktree)
+          if (item.sid && entryNonHomeCoordChats.has(item.sid)) {
+            continue
+          }
+          hasUnanchoredOrHomeAgent = true
         }
         const isSingleTaskMultiRoundChild =
           entryAgentTaskKeys.size <= 1 &&
@@ -6950,7 +7048,7 @@ export function aggregateDualZoneState(params: {
       startedAt: number
       completedAt: number
       externalLinks: InboxExternalLink[]
-      triggerKind?: 'automation' | 'system' | null
+      triggerKind?: 'owner' | 'automation' | 'system' | null
     }
 
     const resolveSeedBot = (
@@ -7135,10 +7233,45 @@ export function aggregateDualZoneState(params: {
         liveTerminalCount > 0 ||
         entry.hasAttachedPty === true ||
         workspaceKind === 'folder-workspace'
+      const settledParentCoordIdsInEntry = new Set<string>()
+      for (const a of agents) {
+        if (!a || typeof a !== 'object') continue
+        const aSid =
+          typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
+            ? normalizeChatId(a.orcaSessionId)
+            : extractChatIdFromPaneKey(a.paneKey)
+        const aMeta = extractAgentDispatchMeta(a)
+        const pSid =
+          extractChatIdFromPaneKey(a.parentPaneKey) ??
+          (aMeta.coordinatorChatId && aMeta.coordinatorChatId !== aSid
+            ? aMeta.coordinatorChatId
+            : null)
+        if (pSid) {
+          settledParentCoordIdsInEntry.add(pSid)
+        }
+      }
 
       for (let aIdx = 0; aIdx < agents.length; aIdx++) {
         const agent = agents[aIdx]
         if (!agent || typeof agent !== 'object') continue
+        const checkSid =
+          typeof agent.orcaSessionId === 'string' && agent.orcaSessionId.trim()
+            ? normalizeChatId(agent.orcaSessionId)
+            : extractChatIdFromPaneKey(agent.paneKey)
+        const checkMeta = extractAgentDispatchMeta(agent)
+        const checkParent =
+          extractChatIdFromPaneKey(agent.parentPaneKey) ??
+          (checkMeta.coordinatorChatId && checkMeta.coordinatorChatId !== checkSid
+            ? checkMeta.coordinatorChatId
+            : null)
+        if (
+          !checkParent &&
+          !checkMeta.dispatchRef &&
+          checkSid &&
+          settledParentCoordIdsInEntry.has(checkSid)
+        ) {
+          continue
+        }
         const rawState = typeof agent.state === 'string' ? agent.state.trim().toLowerCase() : ''
         const mainObj =
           agent.mainAgent && typeof agent.mainAgent === 'object'
@@ -7426,13 +7559,103 @@ export function aggregateDualZoneState(params: {
       })
     }
 
-    // Merge prior completed rounds into an in-flight standalone active pipeline sharing the same
-    // non-home coordinatorChatId (and matching taskKey or non-shared child worktree without taskKey conflict)
+    // Track distinct explicit taskKeys observed per non-home coordinatorChatId across all 3 zones and settled seeds
+    const distinctTaskKeysByCoordChat = new Map<string, Set<string>>()
+    const recordCoordTaskKey = (cid: string | null | undefined, tk: string | null | undefined): void => {
+      if (!cid || !tk || isChatHome(cid, undefined, chatLookup)) return
+      let set = distinctTaskKeysByCoordChat.get(cid)
+      if (!set) {
+        set = new Set<string>()
+        distinctTaskKeysByCoordChat.set(cid, set)
+      }
+      set.add(tk)
+    }
+    for (const it of enrichedItems) {
+      recordCoordTaskKey(it.chatId, it.taskKey)
+      for (const n of it.relayChain ?? []) {
+        if (n.roleKind === 'bot') recordCoordTaskKey(n.chatId, it.taskKey)
+      }
+    }
+    for (const pipe of activePipelines) {
+      recordCoordTaskKey(pipe.currentChatId, pipe.taskKey)
+      for (const n of pipe.relayChain) {
+        if (n.roleKind === 'bot') recordCoordTaskKey(n.chatId, pipe.taskKey)
+      }
+    }
+    for (const pipe of completedPipelines) {
+      recordCoordTaskKey(pipe.currentChatId, pipe.taskKey)
+      for (const n of pipe.relayChain) {
+        if (n.roleKind === 'bot') recordCoordTaskKey(n.chatId, pipe.taskKey)
+      }
+    }
+    for (const s of seeds) {
+      if (s.source !== 'inbox') {
+        recordCoordTaskKey(s.coordinatorChatId, s.taskKey)
+      }
+    }
+
+    const appendSettledSeedToRelayChainNode = (
+      chain: RelayNode[],
+      coordChatId: string,
+      podToAdd: WorkerPod,
+      seedLinks: readonly InboxExternalLink[]
+    ): boolean => {
+      let targetNodeIdx = -1
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (chain[i].roleKind === 'bot' && chain[i].chatId === coordChatId && !chain[i].reusedSession) {
+          targetNodeIdx = i
+          break
+        }
+      }
+      if (targetNodeIdx < 0) {
+        for (let i = chain.length - 1; i >= 0; i--) {
+          if (chain[i].roleKind === 'bot' && chain[i].chatId === coordChatId) {
+            targetNodeIdx = i
+            break
+          }
+        }
+      }
+      if (targetNodeIdx < 0) {
+        return false
+      }
+      const node = chain[targetNodeIdx]
+      const existingPods = node.workerPods ?? []
+      const cleanAddDisp = normalizeDispatchRef(podToAdd.dispatchRef)
+      const duplicateIdx = existingPods.findIndex((ep) => {
+        const epDisp = normalizeDispatchRef(ep.dispatchRef)
+        if (cleanAddDisp && epDisp) {
+          return cleanAddDisp === epDisp
+        }
+        if (podToAdd.sessionId && ep.sessionId && !cleanAddDisp && !epDisp) {
+          return podToAdd.sessionId === ep.sessionId
+        }
+        return ep.podId === podToAdd.podId
+      })
+      if (duplicateIdx >= 0) {
+        const ep = existingPods[duplicateIdx]
+        existingPods[duplicateIdx] = {
+          ...ep,
+          branch: ep.branch ?? podToAdd.branch,
+          worktreeId: ep.worktreeId ?? podToAdd.worktreeId,
+          ...(ep.sessionId || podToAdd.sessionId ? { sessionId: ep.sessionId ?? podToAdd.sessionId } : {})
+        }
+        node.workerPods = sortWorkerPodsChronologically([...existingPods])
+      } else {
+        node.workerPods = sortWorkerPodsChronologically([...existingPods, podToAdd])
+      }
+      if (seedLinks.length > 0) {
+        node.links = mergeLinks(node.links ?? [], seedLinks)
+      }
+      return true
+    }
+
+    // Merge prior completed rounds into any existing pipeline (Active standalone or Bot Item, Needs You item,
+    // or Completed Bot Item) sharing the same non-home coordinatorChatId without conflicting taskKey
     const consumedIntoActiveSeedIdxs = new Set<number>()
     for (let sIdx = 0; sIdx < seeds.length; sIdx++) {
       const s = seeds[sIdx]
       if (s.source === 'inbox') continue
-      if (s.dispatchRef && (allItemDispatchRefs.has(s.dispatchRef) || activeOrUpperDispatchRefs.has(s.dispatchRef))) {
+      if (s.dispatchRef && activeOrUpperDispatchRefs.has(s.dispatchRef)) {
         continue
       }
       if (s.assigneeSessionId && activeSessionIds.has(s.assigneeSessionId)) {
@@ -7445,59 +7668,114 @@ export function aggregateDualZoneState(params: {
         s.worktreeId && !s.worktreeId.startsWith('wt:') && !sharedOrMainWorktreeIds.has(s.worktreeId)
           ? s.worktreeId
           : null
-      const targetPipe = activePipelines.find((pipe) => {
-        if (pipe.itemNumber !== null || pipe.currentChatId !== s.coordinatorChatId) {
-          return false
-        }
-        if (s.taskKey && pipe.taskKey && s.taskKey !== pipe.taskKey) {
-          return false
-        }
-        if (s.taskKey && pipe.taskKey && s.taskKey === pipe.taskKey) {
-          return true
-        }
-        if (cleanWt && pipe.workerPods.some((wp) => wp.worktreeId === cleanWt)) {
-          return true
-        }
-        return false
-      })
-      if (!targetPipe) {
-        continue
+      const isMultiTaskCoord = (distinctTaskKeysByCoordChat.get(s.coordinatorChatId)?.size ?? 0) > 1
+      const canAttachToCard = (
+        cardTaskKey: string | null | undefined,
+        cardCoordMatch: boolean,
+        cardPods: readonly WorkerPod[]
+      ): boolean => {
+        if (!cardCoordMatch) return false
+        if (s.taskKey && cardTaskKey && s.taskKey !== cardTaskKey) return false
+        if (s.taskKey && cardTaskKey && s.taskKey === cardTaskKey) return true
+        if (cleanWt && cardPods.some((wp) => wp.worktreeId === cleanWt)) return true
+        return !isMultiTaskCoord
       }
-      consumedIntoActiveSeedIdxs.add(sIdx)
+
       const podId =
         (s.dispatchRef ? `dispatch:${s.dispatchRef}` : null) ??
         (s.assigneeSessionId ? `session:${s.assigneeSessionId}` : null) ??
         (cleanWt ? `wt:${cleanWt}:${s.completedAt}` : `seed:${s.completedAt}:${sIdx}`)
-      mergeOrphanPodsIntoActivePipeline(targetPipe, [
-        {
-          pod: {
-            podId,
-            status: s.status === 'canceled' ? 'stopped' : 'completed',
-            agentName: s.agentName,
-            branch: s.branch,
-            taskSummary: s.summaryCandidate || s.titleCandidate,
-            startedAt: s.startedAt,
-            settledAt: s.completedAt,
-            ...(s.dispatchRef ? { dispatchRef: s.dispatchRef } : {}),
-            ...(s.assigneeSessionId ? { sessionId: s.assigneeSessionId } : {}),
-            terminalHandle: null,
-            worktreeId: cleanWt,
-            workspaceKind: s.workspaceKind,
-            hostId: 'local'
-          },
-          botId: s.botId,
-          botName: s.botName,
-          taskKey: s.taskKey,
-          parentChatId: s.coordinatorChatId,
-          agentChatId: s.assigneeSessionId,
-          linkedItemNumbers: [],
-          linkedItemUids: [],
-          explicitItemNumbers: [],
-          explicitScopedItemKeys: [],
-          externalLinks: s.externalLinks,
-          dispatchRef: s.dispatchRef
+      const settledPod: WorkerPod = {
+        podId,
+        status: s.status === 'canceled' ? 'stopped' : 'completed',
+        agentName: s.agentName,
+        branch: s.branch,
+        taskSummary: s.summaryCandidate || s.titleCandidate,
+        startedAt: s.startedAt,
+        settledAt: s.completedAt,
+        ...(s.dispatchRef ? { dispatchRef: s.dispatchRef } : {}),
+        ...(s.assigneeSessionId ? { sessionId: s.assigneeSessionId } : {}),
+        terminalHandle: null,
+        worktreeId: cleanWt,
+        workspaceKind: s.workspaceKind,
+        hostId: 'local'
+      }
+
+      // 1) Try matching Active Zone card (both item-less standalone and Bot-Item-bound active pipelines)
+      const targetActivePipe = activePipelines.find((pipe) => {
+        const hasCoord =
+          pipe.currentChatId === s.coordinatorChatId ||
+          pipe.relayChain.some((n) => n.roleKind === 'bot' && n.chatId === s.coordinatorChatId)
+        return canAttachToCard(pipe.taskKey, hasCoord, pipe.workerPods)
+      })
+      if (targetActivePipe) {
+        if (
+          appendSettledSeedToRelayChainNode(
+            targetActivePipe.relayChain,
+            s.coordinatorChatId,
+            settledPod,
+            s.externalLinks
+          )
+        ) {
+          targetActivePipe.workerPods = targetActivePipe.relayChain.flatMap((n) => n.workerPods ?? [])
+          targetActivePipe.externalLinks = mergeLinks(targetActivePipe.externalLinks, s.externalLinks)
+          consumedIntoActiveSeedIdxs.add(sIdx)
+          continue
         }
-      ])
+      }
+
+      // 2) Try matching Needs You Zone item
+      const targetNeedIdx = enrichedItems.findIndex((it) => {
+        const chain = it.relayChain ?? []
+        const hasCoord =
+          it.chatId === s.coordinatorChatId ||
+          chain.some((n) => n.roleKind === 'bot' && n.chatId === s.coordinatorChatId)
+        return canAttachToCard(it.taskKey, hasCoord, it.workerPods ?? [])
+      })
+      if (targetNeedIdx >= 0) {
+        const targetNeed = enrichedItems[targetNeedIdx]
+        const nextChain = (targetNeed.relayChain ?? []).map((n) => ({
+          ...n,
+          ...(n.workerPods ? { workerPods: [...n.workerPods] } : {})
+        }))
+        if (appendSettledSeedToRelayChainNode(nextChain, s.coordinatorChatId, settledPod, s.externalLinks)) {
+          const allPods = nextChain.flatMap((n) => n.workerPods ?? [])
+          enrichedItems[targetNeedIdx] = {
+            ...targetNeed,
+            relayChain: nextChain,
+            workerPods: allPods,
+            externalLinks: mergeLinks(targetNeed.externalLinks, s.externalLinks)
+          }
+          consumedIntoActiveSeedIdxs.add(sIdx)
+          continue
+        }
+      }
+
+      // 3) Try matching Completed Bot-Item pipeline
+      const targetCompletedPipe = completedPipelines.find((pipe) => {
+        const hasCoord =
+          pipe.currentChatId === s.coordinatorChatId ||
+          pipe.relayChain.some((n) => n.roleKind === 'bot' && n.chatId === s.coordinatorChatId)
+        const allPods = pipe.relayChain.flatMap((n) => n.workerPods ?? [])
+        return canAttachToCard(pipe.taskKey, hasCoord, allPods)
+      })
+      if (targetCompletedPipe) {
+        if (
+          appendSettledSeedToRelayChainNode(
+            targetCompletedPipe.relayChain,
+            s.coordinatorChatId,
+            settledPod,
+            s.externalLinks
+          )
+        ) {
+          targetCompletedPipe.externalLinks = mergeLinks(
+            targetCompletedPipe.externalLinks,
+            s.externalLinks
+          )
+          consumedIntoActiveSeedIdxs.add(sIdx)
+          continue
+        }
+      }
     }
 
     // Pre-filter seeds bound to any Bot Item or still active in Needs You / Active zones
@@ -7664,7 +7942,7 @@ export function aggregateDualZoneState(params: {
       const hasConflictingIdentity = (
         a: number,
         b: number,
-        mode: 'strong' | 'worktree'
+        mode: 'strong' | 'worktree' | 'coord'
       ): boolean => {
         const ra = findSeedRoot(a)
         const rb = findSeedRoot(b)
@@ -7681,13 +7959,16 @@ export function aggregateDualZoneState(params: {
           tksA.size > 0 && tksB.size > 0 && Array.from(tksA).some((tk) => tksB.has(tk))
         const coordA = getSingleNonHomeCoord(groupA)
         const coordB = getSingleNonHomeCoord(groupB)
-        const shareSameNonHomeCoordAndWorktree = Boolean(
+        const shareSameNonHomeCoord = Boolean(
           coordA &&
             coordB &&
             coordA === coordB &&
-            (mode === 'worktree' || hasSharedDedicatedWorktree(groupA, groupB))
+            (mode === 'coord' ||
+              mode === 'worktree' ||
+              hasSharedDedicatedWorktree(groupA, groupB) ||
+              (distinctTaskKeysByCoordChat.get(coordA)?.size ?? 0) <= 1)
         )
-        if (!shareCommonTk && !shareSameNonHomeCoordAndWorktree) {
+        if (!shareCommonTk && !shareSameNonHomeCoord) {
           const tidsA = new Set(groupA.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
           const tidsB = new Set(groupB.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
           if (tidsA.size > 0 && tidsB.size > 0) {
@@ -7722,7 +8003,11 @@ export function aggregateDualZoneState(params: {
         }
         return false
       }
-      const unionSeeds = (a: number, b: number, mode: 'strong' | 'worktree' = 'strong'): void => {
+      const unionSeeds = (
+        a: number,
+        b: number,
+        mode: 'strong' | 'worktree' | 'coord' = 'strong'
+      ): void => {
         const ra = findSeedRoot(a)
         const rb = findSeedRoot(b)
         if (ra !== rb && !hasConflictingIdentity(ra, rb, mode)) {
@@ -7735,6 +8020,7 @@ export function aggregateDualZoneState(params: {
       const byTaskKey = new Map<string, number>()
       const byAssigneeSession = new Map<string, number>()
       const byWorktree = new Map<string, number>()
+      const byNonHomeCoord = new Map<string, number>()
       for (let i = 0; i < eligibleSeeds.length; i++) {
         const s = eligibleSeeds[i]
         if (s.dispatchRef) {
@@ -7774,6 +8060,20 @@ export function aggregateDualZoneState(params: {
             unionSeeds(byWorktree.get(s.worktreeId)!, i, 'worktree')
           } else {
             byWorktree.set(s.worktreeId, i)
+          }
+        }
+      }
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const s = eligibleSeeds[i]
+        if (
+          s.coordinatorChatId &&
+          !isChatHome(s.coordinatorChatId, undefined, chatLookup) &&
+          (distinctTaskKeysByCoordChat.get(s.coordinatorChatId)?.size ?? 0) <= 1
+        ) {
+          if (byNonHomeCoord.has(s.coordinatorChatId)) {
+            unionSeeds(byNonHomeCoord.get(s.coordinatorChatId)!, i, 'coord')
+          } else {
+            byNonHomeCoord.set(s.coordinatorChatId, i)
           }
         }
       }

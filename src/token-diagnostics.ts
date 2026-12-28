@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   buildItemSliceKey,
+  classifyAuthoritativeTriggerToken,
   extractItemOwnTaskKey,
   extractTaskKey,
   normalizeChatId,
@@ -4309,49 +4310,14 @@ export function createTokenDiagnosticsEngine(deps: {
             out.set(cid, { roleKind: 'automation' })
             continue
           }
-          const trig =
-            typeof row.triggered_by === 'string' && row.triggered_by.trim()
-              ? row.triggered_by.trim().toLowerCase()
-              : ''
-          if (trig && trig !== 'owner' && trig !== 'user' && trig !== 'human') {
-            if (
-              trig === 'automation' ||
-              trig === 'schedule' ||
-              trig === 'scheduled' ||
-              trig === 'cron' ||
-              trig.startsWith('automation:') ||
-              trig.startsWith('schedule:') ||
-              trig.startsWith('cron:')
-            ) {
-              out.set(cid, { roleKind: 'automation' })
-            } else {
-              out.set(cid, { roleKind: 'system' })
-            }
+          const fromTrig = classifyAuthoritativeTriggerToken(row.triggered_by)
+          if (fromTrig) {
+            out.set(cid, { roleKind: fromTrig })
             continue
           }
-          const actsRaw = typeof row.acts_for === 'string' ? row.acts_for.trim() : ''
-          if (actsRaw.startsWith('[')) {
-            try {
-              const arr = JSON.parse(actsRaw) as Array<Record<string, unknown>>
-              if (Array.isArray(arr) && arr.length > 0) {
-                let hasOwner = false
-                let hasAuto = false
-                let hasSystem = false
-                for (const el of arr) {
-                  const k = typeof el?.kind === 'string' ? el.kind.trim().toLowerCase() : ''
-                  if (k === 'owner' || k === 'user' || k === 'human') hasOwner = true
-                  else if (k === 'automation' || k === 'schedule' || k === 'cron') hasAuto = true
-                  else if (k === 'system' || k === 'orca' || k === 'self') hasSystem = true
-                }
-                if (!hasOwner && hasAuto) {
-                  out.set(cid, { roleKind: 'automation' })
-                } else if (!hasOwner && hasSystem) {
-                  out.set(cid, { roleKind: 'system' })
-                }
-              }
-            } catch {
-              // ignore malformed acts_for json
-            }
+          const fromActs = classifyAuthoritativeTriggerToken(row.acts_for)
+          if (fromActs) {
+            out.set(cid, { roleKind: fromActs })
           }
         }
       })
@@ -4678,10 +4644,6 @@ export function createTokenDiagnosticsEngine(deps: {
         ) {
           return false
         }
-        const tk = extractTaskKey(r.taskTitle ?? '', r.displayName ?? '')
-        if (tk && existingItemTaskKeys.has(tk)) {
-          return false
-        }
         return true
       })
 
@@ -4737,15 +4699,16 @@ export function createTokenDiagnosticsEngine(deps: {
         })
       }
 
-      const coordTriggerKindById = new Map<string, 'automation' | 'system'>()
+      const coordTriggerKindById = new Map<string, 'owner' | 'automation' | 'system'>()
       if (sessionIdsToInspect.size > 0) {
         withReadOnlySqlite(orchDbPath, (db) => {
           const actsCols = getTableColumns(db, 'bot_conversation_acts_for')
           if (!actsCols.has('session_id')) return
           const autoSel = actsCols.has('automation_id') ? ', automation_id' : ', NULL AS automation_id'
           const trigSel = actsCols.has('triggered_by') ? ', triggered_by' : ', NULL AS triggered_by'
+          const actsSel = actsCols.has('acts_for') ? ', acts_for' : ', NULL AS acts_for'
           const stmt = db.prepare(
-            `SELECT session_id${autoSel}${trigSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
+            `SELECT session_id${autoSel}${trigSel}${actsSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
           )
           for (const sid of sessionIdsToInspect) {
             const row = stmt.get(sid, `orca_session_id:${sid}`) as Record<string, unknown> | undefined
@@ -4756,15 +4719,11 @@ export function createTokenDiagnosticsEngine(deps: {
               coordTriggerKindById.set(sid, 'automation')
               continue
             }
-            const trig =
-              typeof row.triggered_by === 'string' ? row.triggered_by.trim().toLowerCase() : ''
-            if (trig && trig !== 'owner' && trig !== 'user' && trig !== 'human') {
-              coordTriggerKindById.set(
-                sid,
-                trig.includes('auto') || trig.includes('sched') || trig.includes('cron')
-                  ? 'automation'
-                  : 'system'
-              )
+            const classified =
+              classifyAuthoritativeTriggerToken(row.triggered_by) ??
+              classifyAuthoritativeTriggerToken(row.acts_for)
+            if (classified) {
+              coordTriggerKindById.set(sid, classified)
             }
           }
         })
