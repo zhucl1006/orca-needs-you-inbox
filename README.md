@@ -2,11 +2,11 @@
 
 ![Needs You Inbox Cover](./assets/cover.png)
 
-**Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向 Orca 多智能体并行研发场景的 **跨 Bot 协同指挥塔、统一审批收件箱与执行链 Token 治理面板**（原生支持 **macOS & Windows**）。它将本机所有 Orca Bot 的待拍板决策、在途推进接力链、Token 健康度归因与项目级防复发护栏沉淀汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
+**Needs You Inbox**（`zhucl1006.needs-you-inbox`）是面向 Orca 多智能体并行研发场景的 **跨 Bot 协同指挥塔、统一审批收件箱与执行链 Token 治理面板**（原生支持 **macOS & Windows**）。它将本机与已配对远端 Orca 服务器上所有 Bot 的待拍板决策、在途推进接力链、Token 健康度归因与项目级防复发护栏沉淀汇聚于同一侧边栏，告别在十几个会话与工作区之间反复切屏排查阻塞。
 
-| 核心能力支柱 | 关键价值速览（截至 `v0.7.11`） |
+| 核心能力支柱 | 关键价值速览（截至 `v0.7.12`） |
 | --- | --- |
-| **1. Needs You 聚合收件箱** | 跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视上下级委派与 `├─ / └─` 子 Worker 树（含聚焦反馈，卡片专注审批零 Token 噪音）、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
+| **1. Needs You 聚合收件箱** | 本机与已配对远端服务器 Bot 统一巡检（`🌐` 环境徽章与 `--environment` 自动透传）、跨级父子单自动合流、`🟠 待拍板 · 🔵 正在执行 · 🟢 已完成` 三区同屏、四态微章头图接力链、就地检视上下级委派与 `├─ / └─` 子 Worker 树（含聚焦反馈，卡片专注审批零 Token 噪音）、乐观锁零冲突批复与 `5s~60s` 免重启热调频 |
 | **2. 执行链 Token 全景归因诊断** | 纯只读零锁适配 **Antigravity / Claude Code / Codex** 三源本地账单（零价格表/零金额换算），支持顶栏 KPI（整链合计与 `cacheRead` 缓存命中）点击释义、异常优先全景面板（健康项与分 Bot 去重明细默认折叠、同名异 `botId` 隔离、断层单行紧凑化）、角色动态呼叫基线、热轮次缓存与 `5m` TTL 二分类、`>200k` 越界与 Top 突刺定位及一键独立会话分析 |
 | **3. 动态归因规则沉淀至 `AGENTS.md`** | 基于执行链真实命中的 5 维病灶动态合成专属祈使句护栏，支持跨平台 UTF-8 校验复制、拉起独立 Chat 智能合入，或经白名单软链校验 + `git status` 脏工作区确认 + 双层指纹去重 + `<=120` 行 / `<=15` 条门禁的 **安全 Diff 预览原子直写** |
 | **4. macOS & Windows 跨平台支持** | Windows 真实 `orca` CLI 精准解析（规避同名 Electron 桌面版 `orca.exe`）、剥离 `ELECTRON_RUN_AS_NODE`、`windowsHide: true` 无弹窗静默运行、双平台 UTF-8 剪贴板回读校验及 `60s~120s` 自适应预算支撑 **70+ 多 Bot** 稳定巡检 |
@@ -109,6 +109,10 @@ orca plugin install https://github.com/zhucl1006/orca-needs-you-inbox
 ```sh
 orca plugin update zhucl1006.needs-you-inbox
 ```
+
+#### `v0.7.12` 变更摘要
+
+- **已配对远端 Orca 服务器 Bot 轮询、展示与批复 `--environment` 全链路透传（#41 / #40）**：保留 `orca bot list --json` 远端 `server: { name, on }` 元数据并按 `getBotScopeKey` 隔离跨主机同 ID / 同单据号作用域；轮询（`bot item list` / `show` / `chats`）、会话跳转（`bot chats open`）与批复回写（`agent send` / `read` 及休眠会话唤醒重开）全链路经 `withEnvironmentArgs` 自动透传 `--environment <server.on>`，修复远端 Bot `No bot named <uuid>` 报错；面板新增 `🌐 <server.name>` 远端环境徽章并隔离本机头像与审批归属（本机 Bot 100% 零回归）。
 
 #### `v0.7.11` 变更摘要
 
