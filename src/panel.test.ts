@@ -7623,3 +7623,246 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     ctrl.dispose()
   })
 })
+
+describe('REQ-68 remote Bot display differentiation, avatar isolation & environment action passthrough', () => {
+  test('AC-03 & AC-04: panel renders remote server badges, isolates remote avatars from same-ID local bots, and forwards environment on openChat / openWorkerCoordinator / submitReply', async () => {
+    const REMOTE_CHAT_ID = '00000000-0000-4000-8000-000000000488'
+    const LOCAL_CHAT_ID = '00000000-0000-4000-8000-000000000188'
+    const REMOTE_COORD_CHAT_ID = '00000000-0000-4000-8000-000000000499'
+
+    const localItem = makeItem({
+      uid: 'uid-local-shared',
+      number: 1,
+      botId: 'shared-bot-id',
+      botName: 'dev-bot',
+      chatId: LOCAL_CHAT_ID,
+      taskKey: 'PROJ-10',
+      title: '[PROJ-10] 本机审批卡片',
+      relayChain: undefined
+    })
+
+    const remoteItem = makeItem({
+      uid: 'uid-remote-shared',
+      number: 1,
+      botId: 'shared-bot-id',
+      botName: 'dev-bot',
+      server: { name: 'Win-Server', on: 'env-win-server' },
+      chatId: REMOTE_CHAT_ID,
+      taskKey: 'PROJ-40',
+      title: '[PROJ-40] 远端审批卡片',
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '发起跨机任务',
+          links: []
+        },
+        {
+          nodeId: 'shared-bot-id:1',
+          roleKind: 'bot',
+          botId: 'shared-bot-id',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: LOCAL_CHAT_ID,
+          chatAvailable: true,
+          handedOffAt: NOW - 40_000,
+          handoffSummary: '本机首棒处理',
+          itemNumber: 1,
+          itemStatus: 'done',
+          links: []
+        },
+        {
+          nodeId: 'shared-bot-id:2',
+          roleKind: 'bot',
+          botId: 'shared-bot-id',
+          displayName: 'dev-bot',
+          server: { name: 'Win-Server', on: 'env-win-server' },
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: REMOTE_CHAT_ID,
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '远端等待拍板',
+          itemNumber: 1,
+          itemStatus: 'needs_you',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-remote-settled',
+              status: 'completed',
+              agentName: 'codex-worker',
+              branch: 'feat/proj-40',
+              taskSummary: '远端已完结子任务',
+              startedAt: NOW - 20_000,
+              settledAt: NOW - 12_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::C:/ws/proj-40',
+              worktreeCleaned: true,
+              workspaceKind: 'worktree',
+              hostId: 'env-win-server'
+            }
+          ]
+        }
+      ]
+    })
+
+    const remoteOnlyItem = makeItem({
+      uid: 'uid-remote-only',
+      number: 9,
+      botId: 'only-remote-bot',
+      botName: 'qa-bot',
+      server: { name: 'QA-Box', on: 'env-qa-box' },
+      chatId: REMOTE_COORD_CHAT_ID,
+      taskKey: 'PROJ-49',
+      title: '[PROJ-49] 纯远端无预构建链卡片',
+      relayChain: undefined
+    })
+
+    const openChatPayloads: Array<Record<string, unknown>> = []
+    const submitPayloads: Array<Record<string, unknown>> = []
+    const avatarRequests: Array<string[]> = []
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [localItem, remoteItem, remoteOnlyItem],
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': (input) => {
+          const req = (input as { botIds?: string[] } | undefined)?.botIds ?? []
+          avatarRequests.push(req)
+          return {
+            avatars: {
+              'shared-bot-id': SAMPLE_PNG_DATA_URI
+            }
+          }
+        },
+        'inbox.openChat': (input) => {
+          openChatPayloads.push(input as Record<string, unknown>)
+          return { ok: true }
+        },
+        'inbox.submitReply': (input) => {
+          submitPayloads.push(input as Record<string, unknown>)
+          const repliedUid = (input as { uid?: string }).uid
+          return {
+            ok: true,
+            snapshot: makeSnapshot({
+              items: [localItem, remoteItem, remoteOnlyItem].filter((it) => it.uid !== repliedUid)
+            })
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Remote-only botIds are NOT sent to local filesystem avatar lookup
+    assert.deepEqual(avatarRequests, [['shared-bot-id']])
+
+    // 2. Remote card displays server-badge, node-server-tag, inspector-server-tag, and data-environment
+    assert.equal(html.includes('🌐 Win-Server'), true, 'Remote card must display 🌐 Win-Server badge')
+    assert.equal(html.includes('🌐 QA-Box'), true, 'Fallback remote chain must display 🌐 QA-Box badge')
+    assert.match(
+      html,
+      /data-action="open-chat"[^>]*data-chat-id="00000000-0000-4000-8000-000000000488"[^>]*data-environment="env-win-server"/s,
+      'Remote inspector open-chat button must carry data-environment="env-win-server"'
+    )
+    assert.match(
+      html,
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-remote-settled"[^>]*data-environment="env-win-server"/s,
+      'Settled worker coordinator button on remote node must carry data-environment="env-win-server"'
+    )
+
+    // Local card open-chat button must NOT carry data-environment
+    assert.equal(
+      /data-action="open-chat"[^>]*data-chat-id="00000000-0000-4000-8000-000000000188"[^>]*data-environment=/s.test(
+        html
+      ),
+      false,
+      'Local open-chat button must omit data-environment'
+    )
+
+    // Remote node sharing `shared-bot-id` with local bot must use fallback initial avatar instead of local avatar PNG
+    let remoteCardStart = html.indexOf('data-card-key="needs:uid-remote-shared"')
+    assert.ok(remoteCardStart >= 0, 'Remote card must exist in rendered HTML')
+    let remoteCardEnd = html.indexOf('</article>', remoteCardStart)
+    let remoteCardHtml = html.slice(remoteCardStart, remoteCardEnd)
+    assert.equal(
+      remoteCardHtml.includes('data-action="quick-reply"'),
+      true,
+      'Default focus on remote #1 hop must render approval quick-reply actions'
+    )
+    const remoteInspectorIdx = remoteCardHtml.indexOf('class="node-inspector"')
+    const remoteInspectorHtml = remoteCardHtml.slice(remoteInspectorIdx)
+    assert.equal(
+      remoteInspectorHtml.includes('class="avatar-img'),
+      false,
+      'Remote inspector must not reuse local bot avatar.png for same-ID remote bot'
+    )
+
+    // Selecting hop 1 (local #1 on the same cross-host chain) must NOT falsely match remote approvalItem #1
+    ctrl.selectNode('needs:uid-remote-shared', 'shared-bot-id:1')
+    remoteCardStart = html.indexOf('data-card-key="needs:uid-remote-shared"')
+    remoteCardEnd = html.indexOf('</article>', remoteCardStart)
+    remoteCardHtml = html.slice(remoteCardStart, remoteCardEnd)
+    assert.equal(
+      remoteCardHtml.includes('data-action="quick-reply"'),
+      false,
+      'Cross-host same itemNumber #1 on local hop must NOT render remote approval form'
+    )
+    ctrl.selectNode('needs:uid-remote-shared', 'shared-bot-id:2')
+
+    // 3. Action passthrough: openChat (local vs remote) & openWorkerCoordinator (remote)
+    await ctrl.openChat('shared-bot-id', LOCAL_CHAT_ID, undefined)
+    await ctrl.openChat('shared-bot-id', REMOTE_CHAT_ID, 'env-win-server')
+    await ctrl.openWorkerCoordinator({
+      podId: 'pod-remote-settled',
+      agentName: 'codex-worker',
+      botId: 'shared-bot-id',
+      chatId: REMOTE_CHAT_ID,
+      environment: 'env-win-server'
+    })
+    assert.deepEqual(openChatPayloads, [
+      { botId: 'shared-bot-id', chatId: LOCAL_CHAT_ID },
+      { botId: 'shared-bot-id', chatId: REMOTE_CHAT_ID, environment: 'env-win-server' },
+      { botId: 'shared-bot-id', chatId: REMOTE_CHAT_ID, environment: 'env-win-server' }
+    ])
+
+    // 4. Submit reply on remote card passes environment; local card omits environment
+    await ctrl.quickReplyByIndex('uid-local-shared', 0)
+    await ctrl.quickReplyByIndex('uid-remote-shared', 0)
+
+    assert.equal(submitPayloads.length, 2)
+    assert.equal(
+      'environment' in submitPayloads[0]!,
+      false,
+      'Local submitReply payload must omit environment field'
+    )
+    assert.equal(
+      submitPayloads[1]?.environment,
+      'env-win-server',
+      'Remote submitReply payload must pass environment: server.on'
+    )
+
+    ctrl.dispose()
+  })
+})

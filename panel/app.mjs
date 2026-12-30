@@ -340,7 +340,8 @@ export function bootstrapPanel() {
       ev.preventDefault()
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
-      void ctrl.openChat(botId, chatId)
+      const environment = actionEl.dataset.environment || undefined
+      void ctrl.openChat(botId, chatId, environment)
       return
     }
 
@@ -353,7 +354,14 @@ export function bootstrapPanel() {
       const agentName = actionEl.dataset.agentName || null
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
-      void ctrl.openWorkerCoordinator({ podId, agentName, botId, chatId })
+      const environment = actionEl.dataset.environment || undefined
+      void ctrl.openWorkerCoordinator({
+        podId,
+        agentName,
+        botId,
+        chatId,
+        ...(environment ? { environment } : {})
+      })
       return
     }
 

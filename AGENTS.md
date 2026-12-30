@@ -10,7 +10,7 @@
 - `src/worker.ts`: 后台轮询调度（`POLL_CONCURRENCY=10`、`POLL_TOTAL_BUDGET_MS=60_000`、`computeAdaptivePollBudgetMs`）、三区聚合、轻量 Token 健康微章摘要、按需头像缩略图、UTF-8 回读校验系统剪贴板（`buildUtf8ClipboardEnv`/`createSystemClipboardWriter`）、诊断与 `AGENTS.md` 沉淀/直写 RPC、乐观锁校验及批复幂等投递。
 - `panel/index.html`, `panel/styles.css`, `panel/app.mjs`, `panel/controller.mjs`, `panel/markdown.mjs`: 零构建沙盒 HTML 三区态势面板、风险微章与 5 指标诊断抽屉、`AGENTS.md` 动态归因规则沉淀模态弹窗、安全 Diff 预览确认弹窗、多层剪贴板回退兜底与草稿保留。
 - `src/worker.test.ts`, `src/panel.test.ts`, `src/agents-md-rules.test.ts`: 覆盖领域层、诊断引擎、`AGENTS.md` 规则直写引擎、后台 Worker 与沙盒 HTML 面板的自动化测试套件。
-- `.github/workflows/release.yml`, `docs/README.md`, `docs/harness/lessons.md`: GitHub Actions 门禁/发版流水线、架构计划索引与历史归档经验库。
+- `.github/workflows/release.yml`, `docs/README.md`, `docs/feature-map.md`, `docs/harness/lessons.md`: GitHub Actions 门禁/发版流水线、架构计划索引、面板功能选择器自验证地图与历史归档经验库。
 
 ## 2. Hard Gates
 每次提交与开具 PR 前，必须在仓库根目录全部跑通以下门禁且零错误：

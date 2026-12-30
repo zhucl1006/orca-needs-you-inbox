@@ -200,4 +200,25 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       )
     }
   })
+
+  test('REQ-68 CI Hardening: every bot/item/chats/agent-session CLI invocation in src/worker.ts must wrap args with withEnvironmentArgs', async () => {
+    const workerSrc = await fs.readFile(path.join(REPO_ROOT, 'src', 'worker.ts'), 'utf8')
+
+    // Forbid bare array literals passed directly to runOrcaJson for bot item / bot chats / agent send / agent read
+    const bareRemoteCapableCallRe =
+      /runOrcaJson<[^>]*>\(\s*cliRunner\s*,\s*\[\s*(?:'bot'\s*,\s*'(?:item|chats)'|'agent'\s*,\s*'(?:send|read)')/g
+    const bareMatches = workerSrc.match(bareRemoteCapableCallRe) ?? []
+    assert.deepEqual(
+      bareMatches,
+      [],
+      'All bot item / bot chats / agent send / agent read CLI calls in src/worker.ts must use withEnvironmentArgs(...) so paired remote Orca servers never regress to No bot named <uuid>'
+    )
+
+    // Verify all 8 remote-capable call sites in src/worker.ts are wired through withEnvironmentArgs
+    const wrappedMatches = workerSrc.match(/withEnvironmentArgs\(/g) ?? []
+    assert.ok(
+      wrappedMatches.length >= 8,
+      `Expected >= 8 withEnvironmentArgs(...) call sites in src/worker.ts (item list, item show x3, bot chats, bot chats open x2, agent send x2, agent read), found ${wrappedMatches.length}`
+    )
+  })
 })

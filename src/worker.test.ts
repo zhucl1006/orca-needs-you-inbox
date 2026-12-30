@@ -30,6 +30,8 @@ import {
   mapDecisionsToQuestions,
   mapRawItemToInboxItem,
   mergeQuestionDetails,
+  normalizeBotServer,
+  normalizeEnvironmentSelector,
   normalizeLocalWorktrees,
   parseSettings,
   parseTitleBotPrefix,
@@ -38,6 +40,8 @@ import {
   sanitizeExternalUrl,
   sanitizeJsonValue,
   truncateSnapshotForCache,
+  withEnvironmentArgs,
+  getBotScopeKey,
   type RawBotChat,
   type RawBotSummary,
   type RawWorktreeEntry
@@ -17204,6 +17208,438 @@ if (args[0] === 'bot' && args[1] === 'list') {
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('REQ-68 paired remote Orca server Bot polling, environment passthrough & collision isolation', () => {
+  test('AC-01 & AC-04: normalizeBotServer, withEnvironmentArgs, and aggregateThreeZoneState isolate same-ID/same-number local vs remote bots without local regression', () => {
+    assert.deepEqual(normalizeBotServer({ name: 'win-remote', on: 'env-win-01' }), {
+      name: 'win-remote',
+      on: 'env-win-01'
+    })
+    assert.deepEqual(normalizeBotServer({ name: 'win-fallback', on: '  ' }), {
+      name: 'win-fallback',
+      on: 'win-fallback'
+    })
+    assert.equal(normalizeBotServer(undefined), null)
+    assert.equal(normalizeBotServer(null), null)
+    assert.equal(normalizeBotServer({ name: 'local', on: 'local' }), null)
+    assert.equal(normalizeEnvironmentSelector('  env-win-01 '), 'env-win-01')
+    assert.equal(normalizeEnvironmentSelector('local'), null)
+    assert.equal(getBotScopeKey('dev-bot', null), 'dev-bot')
+    assert.equal(getBotScopeKey('dev-bot', { name: 'win', on: 'env-win' }), 'env-win::dev-bot')
+
+    assert.deepEqual(withEnvironmentArgs(['bot', 'item', 'list', '--bot', 'b1', '--json'], null), [
+      'bot',
+      'item',
+      'list',
+      '--bot',
+      'b1',
+      '--json'
+    ])
+    assert.deepEqual(
+      withEnvironmentArgs(['bot', 'item', 'list', '--bot', 'b1', '--json'], {
+        name: 'win-remote',
+        on: 'env-win-01'
+      }),
+      ['bot', 'item', 'list', '--bot', 'b1', '--environment', 'env-win-01', '--json']
+    )
+
+    const nowMs = 1_700_500_000_000
+    const localBot: RawBotSummary = { id: 'dev-bot', name: 'dev-bot' }
+    const remoteCloneBot: RawBotSummary = {
+      id: 'dev-bot',
+      name: 'dev-bot',
+      server: { name: 'win-remote', on: 'env-win-01' }
+    }
+
+    const localNeed = mapRawItemToInboxItem(
+      {
+        uid: 'uid-local-1',
+        number: 1,
+        title: '[PROJ-40] 本机审批事项',
+        status: 'needs_you',
+        chat: { id: 'chat-local-1', kind: 'chat', title: '[PROJ-40] Local' },
+        question: {
+          eventId: 'ev-local-1',
+          text: '确认本机发布？',
+          decisions: [{ question: '确认本机发布？', replies: [{ label: '确认' }] }]
+        },
+        version: 1,
+        updatedAt: nowMs - 1000
+      },
+      localBot,
+      null,
+      nowMs
+    )!
+    assert.equal('server' in localNeed, false, 'Local InboxItem must omit server field (zero regression)')
+
+    const remoteNeed = mapRawItemToInboxItem(
+      {
+        uid: 'uid-remote-1',
+        number: 1,
+        title: '[PROJ-41] 远端审批事项',
+        status: 'needs_you',
+        chat: { id: 'chat-remote-1', kind: 'chat', title: '[PROJ-41] Remote' },
+        question: {
+          eventId: 'ev-remote-1',
+          text: '确认远端发布？',
+          decisions: [{ question: '确认远端发布？', replies: [{ label: '批准' }] }]
+        },
+        version: 2,
+        updatedAt: nowMs - 500
+      },
+      remoteCloneBot,
+      null,
+      nowMs
+    )!
+    assert.deepEqual(remoteNeed.server, { name: 'win-remote', on: 'env-win-01' })
+
+    const agg = aggregateThreeZoneState({
+      bots: [localBot, remoteCloneBot],
+      needsYouItems: [localNeed, remoteNeed],
+      activeItems: [
+        {
+          bot: remoteCloneBot,
+          rawItem: {
+            uid: 'uid-remote-active-1',
+            number: 1,
+            title: '[PROJ-42] 远端同号 #1 在途任务',
+            status: 'in_progress',
+            chat: { id: 'chat-remote-2', kind: 'chat', title: '[PROJ-42] Active' },
+            updatedAt: nowMs - 200
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: remoteCloneBot,
+          rawItem: {
+            uid: 'uid-remote-done-3',
+            number: 3,
+            title: '[PROJ-43] 远端已结案任务',
+            status: 'done',
+            closeNote: '远端验证通过',
+            chat: { id: 'chat-remote-3', kind: 'chat', title: '[PROJ-43] Done' },
+            closedAt: nowMs - 100,
+            updatedAt: nowMs - 100
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        ['dev-bot', [{ id: 'chat-local-1', title: '[PROJ-40] Local', home: false, closed: false }]],
+        [
+          'env-win-01::dev-bot',
+          [
+            { id: 'chat-remote-1', title: '[PROJ-41] Remote', home: false, closed: false },
+            { id: 'chat-remote-2', title: '[PROJ-42] Active', home: false, closed: false },
+            { id: 'chat-remote-3', title: '[PROJ-43] Done', home: false, closed: true }
+          ]
+        ]
+      ]),
+      nowMs
+    })
+
+    assert.equal(agg.items.length, 2, 'Both local #1 and remote #1 Needs You items must coexist')
+    assert.equal(
+      agg.activePipelines.length,
+      1,
+      'Remote active #1 must NOT be swallowed by local Needs You #1 sharing the same botId'
+    )
+    assert.deepEqual(agg.activePipelines[0]?.server, { name: 'win-remote', on: 'env-win-01' })
+    assert.deepEqual(agg.completedPipelines[0]?.server, { name: 'win-remote', on: 'env-win-01' })
+
+    const remoteItemOut = agg.items.find((it) => it.uid === 'uid-remote-1')!
+    const localItemOut = agg.items.find((it) => it.uid === 'uid-local-1')!
+    assert.equal('server' in localItemOut, false)
+    assert.deepEqual(remoteItemOut.server, { name: 'win-remote', on: 'env-win-01' })
+    const remoteBotHop = remoteItemOut.relayChain?.find((n) => n.roleKind === 'bot')
+    assert.deepEqual(remoteBotHop?.server, { name: 'win-remote', on: 'env-win-01' })
+    assert.equal(remoteBotHop?.chatAvailable, true)
+  })
+
+  test('AC-02 & AC-03: worker polls remote bots, opens remote chats, and reconciles/submits remote replies with --environment <server.on> while keeping local bots untouched', async () => {
+    const nowMs = 1_700_510_000_000
+    const REMOTE_BOT_UUID = '00000000-0000-4000-8000-000000000040'
+    const REMOTE_ENV = 'win-paired-host'
+    const REMOTE_CHAT_ID = '00000000-0000-4000-8000-000000000401'
+    const LOCAL_CHAT_ID = '00000000-0000-4000-8000-000000000101'
+
+    const extractEnvFlag = (args: readonly string[]): string | null => {
+      const idx = args.indexOf('--environment')
+      return idx >= 0 ? (args[idx + 1] ?? null) : null
+    }
+
+    let remoteSendAttempts = 0
+    const recordedCalls: string[][] = []
+
+    const { runner } = createFakeRunner((args) => {
+      recordedCalls.push([...args])
+      const envFlag = extractEnvFlag(args)
+
+      if (args[0] === 'bot' && args[1] === 'list') {
+        assert.equal(envFlag, null, 'bot list must run globally without --environment')
+        return okJson({
+          bots: [
+            { id: 'local-dev-bot', name: 'dev-bot' },
+            {
+              id: REMOTE_BOT_UUID,
+              name: 'remote-qa-bot',
+              server: { name: 'Windows QA Host', on: REMOTE_ENV }
+            }
+          ]
+        })
+      }
+
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({
+            items: [
+              {
+                uid: 'uid-remote-40',
+                number: 7,
+                title: '[PROJ-40] 远端验收回归拍板',
+                status: 'needs_you',
+                version: 3,
+                lastEventId: 'e12',
+                chat: { id: REMOTE_CHAT_ID, kind: 'chat', title: '[PROJ-40] Remote QA' },
+                question: {
+                  eventId: 'e12',
+                  text: '是否通过远端回归？',
+                  decisions: [
+                    {
+                      question: '是否通过远端回归？',
+                      replies: [{ label: '通过' }, { label: '打回' }]
+                    }
+                  ]
+                },
+                updatedAt: nowMs - 1000
+              }
+            ]
+          })
+        }
+        if (targetBot === 'local-dev-bot') {
+          if (envFlag !== null) {
+            return errJson('invalid_environment', `Unexpected --environment ${envFlag} for local bot`)
+          }
+          return okJson({
+            items: [
+              {
+                uid: 'uid-local-10',
+                number: 7,
+                title: '[PROJ-10] 本机事项',
+                status: 'needs_you',
+                version: 1,
+                lastEventId: 'e1',
+                chat: { id: LOCAL_CHAT_ID, kind: 'chat', title: '[PROJ-10] Local Dev' },
+                question: {
+                  eventId: 'e1',
+                  text: '确认本机动作？',
+                  decisions: [{ question: '确认本机动作？', replies: [{ label: '继续' }] }]
+                },
+                updatedAt: nowMs - 2000
+              }
+            ]
+          })
+        }
+      }
+
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const itemNum = args[3]
+        if (envFlag === REMOTE_ENV && itemNum === '7') {
+          return okJson({
+            item: {
+              uid: 'uid-remote-40',
+              number: 7,
+              title: '[PROJ-40] 远端验收回归拍板',
+              status: 'needs_you',
+              version: 3,
+              lastEventId: 'e12',
+              chat: { id: REMOTE_CHAT_ID, kind: 'chat', title: '[PROJ-40] Remote QA' }
+            },
+            events: [
+              {
+                id: 'e12',
+                kind: 'ask',
+                at: nowMs - 1000,
+                data: {
+                  ask: {
+                    context: '远端 Windows 节点测试报告已出',
+                    questions: [
+                      {
+                        question: '是否通过远端回归？',
+                        options: [{ label: '通过', detail: '准予合入' }, { label: '打回' }]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          })
+        }
+        if (envFlag === null && itemNum === '7') {
+          return okJson({
+            item: {
+              uid: 'uid-local-10',
+              number: 7,
+              title: '[PROJ-10] 本机事项',
+              status: 'needs_you',
+              version: 1,
+              lastEventId: 'e1',
+              chat: { id: LOCAL_CHAT_ID, kind: 'chat', title: '[PROJ-10] Local Dev' }
+            },
+            events: [
+              {
+                id: 'e1',
+                kind: 'ask',
+                at: nowMs - 2000,
+                data: {
+                  ask: {
+                    context: '本机上下文',
+                    questions: [{ question: '确认本机动作？', options: [{ label: '继续' }] }]
+                  }
+                }
+              }
+            ]
+          })
+        }
+        return errJson('not_found', `Item #${itemNum} not found on env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] !== 'open') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({
+            chats: [{ id: REMOTE_CHAT_ID, title: '[PROJ-40] Remote QA', home: false, closed: false }]
+          })
+        }
+        if (targetBot === 'local-dev-bot' && envFlag === null) {
+          return okJson({
+            chats: [{ id: LOCAL_CHAT_ID, title: '[PROJ-10] Local Dev', home: false, closed: false }]
+          })
+        }
+        return errJson('not_found', `Unexpected chats call bot=${targetBot} env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({ opened: true })
+        }
+        if (targetBot === 'local-dev-bot' && envFlag === null) {
+          return okJson({ opened: true })
+        }
+        return errJson('not_found', `Unexpected open call bot=${targetBot} env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const targetSession = args[2]
+        if (targetSession === `orca_session_id:${REMOTE_CHAT_ID}`) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('agent_unknown', `Unknown session ${targetSession} on local host`)
+          }
+          remoteSendAttempts++
+          // Simulate sleeping remote chat on first attempt to verify reopen (`bot chats open`) also carries --environment!
+          if (remoteSendAttempts === 1) {
+            return errJson('agent_unknown', 'Remote chat tab is sleeping')
+          }
+          return okJson({ accepted: true })
+        }
+        if (targetSession === `orca_session_id:${LOCAL_CHAT_ID}` && envFlag === null) {
+          return okJson({ accepted: true })
+        }
+        return errJson('agent_unknown', `Unexpected agent send ${targetSession} env=${String(envFlag)}`)
+      }
+
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => nowMs
+    })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.equal(snap.pollError, null, 'Polling paired remote bots must succeed with zero No bot named <uuid> errors')
+      assert.equal(snap.items.length, 2)
+
+      const remoteItem = snap.items.find((it) => it.uid === 'uid-remote-40')!
+      const localItem = snap.items.find((it) => it.uid === 'uid-local-10')!
+      assert.deepEqual(remoteItem.server, { name: 'Windows QA Host', on: REMOTE_ENV })
+      assert.equal(remoteItem.context.includes('远端 Windows 节点测试报告已出'), true)
+      assert.equal('server' in localItem, false)
+
+      // Open remote chat explicitly with environment AND implicitly via snapshot lookup fallback
+      await worker.request('inbox.openChat', {
+        botId: REMOTE_BOT_UUID,
+        chatId: REMOTE_CHAT_ID,
+        environment: REMOTE_ENV
+      })
+      await worker.request('inbox.openChat', {
+        botId: REMOTE_BOT_UUID,
+        chatId: REMOTE_CHAT_ID
+      })
+      // Open local chat without environment
+      await worker.request('inbox.openChat', {
+        botId: 'local-dev-bot',
+        chatId: LOCAL_CHAT_ID
+      })
+
+      // Submit reply to remote item (exercises `bot item show` + `agent send` -> `agent_unknown` -> `bot chats open` -> `agent send`)
+      const replyRes = (await worker.request('inbox.submitReply', {
+        uid: remoteItem.uid,
+        itemNumber: remoteItem.number,
+        botId: remoteItem.botId,
+        chatId: remoteItem.chatId,
+        environment: REMOTE_ENV,
+        expectedVersion: remoteItem.version,
+        expectedAskEventId: remoteItem.askEventId,
+        submissionId: 'sub-remote-40',
+        answers: [{ prompt: '是否通过远端回归？', selectedLabels: ['通过'] }]
+      })) as { ok: boolean; snapshot: InboxSnapshot }
+      assert.equal(replyRes.ok, true)
+      assert.equal(
+        replyRes.snapshot.items.some((it) => it.uid === 'uid-remote-40'),
+        false,
+        'Accepted remote reply must optimistically remove item into Pending-Ack'
+      )
+      assert.equal(remoteSendAttempts, 2, 'Should reopen sleeping remote chat and deliver reply on retry')
+
+      const remoteOpenCalls = recordedCalls.filter(
+        (c) => c[0] === 'bot' && c[1] === 'chats' && c[2] === 'open' && c.includes(REMOTE_BOT_UUID)
+      )
+      assert.equal(remoteOpenCalls.length, 3, '2 explicit/fallback openChat + 1 submitReply wakeup reopen')
+      for (const call of remoteOpenCalls) {
+        assert.equal(extractEnvFlag(call), REMOTE_ENV)
+      }
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
     }
   })
 })

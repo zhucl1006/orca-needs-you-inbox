@@ -5,6 +5,7 @@
 ## 核心入口
 - [仓库说明与安装使用指南](../README.md)：功能特性、权限说明、命令配置与本地调试流程。
 - [Agent 协作与工程门禁规范](../AGENTS.md)：代码路由（Context Router）、硬门禁（Hard Gates）、领域约束与防复发护栏。
+- [功能与选择器自验证地图](./feature-map.md)：面板三区入口、远端服务器徽章与交互 DOM 选择器、RPC 映射及自验证命令。
 - 历史工程规格归档目录（`docs/specs/`）：
   - [REQ-05 — Needs You Inbox MVP 工程规格](./specs/req-05-needs-you-inbox-mvp-spec.md)
   - [REQ-12 — 双区同屏与全链路派单溯源工程规格](./specs/req-12-dual-zone-pipeline-trace-spec.md)

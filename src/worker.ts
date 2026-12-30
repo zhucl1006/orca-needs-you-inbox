@@ -29,9 +29,12 @@ import {
   extractTaskKey,
   findLatestAskEvent,
   formatReplySummary,
+  getBotScopeKey,
   isValidPollInterval,
   mapRawItemToInboxItem,
+  normalizeBotServer,
   normalizeChatId,
+  normalizeEnvironmentSelector,
   normalizeLocalWorktrees,
   parseSettings,
   parseTitleBotPrefix,
@@ -42,6 +45,7 @@ import {
   sortInboxItems,
   toEpochMs,
   truncateSnapshotForCache,
+  withEnvironmentArgs,
   type ChatTriggerOrigin,
   type PluginSettingsValues,
   type RawBotChat,
@@ -739,13 +743,52 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const invalidateShowCacheForUid = (uid: string): void => {
-    const prefix = `${uid}:`
+  const invalidateShowCacheForUid = (uid: string, environment?: string | null): void => {
+    const cleanEnv = normalizeEnvironmentSelector(environment)
+    const legacyPrefix = `${uid}:`
+    const scopedMarker = `::${uid}:`
     for (const key of Array.from(showCache.keys())) {
-      if (key.startsWith(prefix)) {
+      if (cleanEnv) {
+        if (key.startsWith(`${cleanEnv}::`) && key.includes(scopedMarker)) {
+          showCache.delete(key)
+        }
+      } else if (key.startsWith(legacyPrefix) || key.includes(scopedMarker)) {
         showCache.delete(key)
       }
     }
+  }
+
+  const uniqueRemoteEnvByBotId = new Map<string, string>()
+  const remoteEnvByChatId = new Map<string, string>()
+
+  const resolveSnapshotEnvironmentForChat = (
+    botId: string,
+    cleanChatId: string
+  ): string | null => {
+    for (const it of currentSnapshot.items) {
+      if (normalizeChatId(it.chatId) === cleanChatId && (!botId || it.botId === botId)) {
+        return normalizeEnvironmentSelector(it.server)
+      }
+      for (const n of it.relayChain ?? []) {
+        if (n.chatId && normalizeChatId(n.chatId) === cleanChatId && (!botId || n.botId === botId)) {
+          return normalizeEnvironmentSelector(n.server)
+        }
+      }
+    }
+    for (const p of [
+      ...(currentSnapshot.activePipelines ?? []),
+      ...(currentSnapshot.completedPipelines ?? [])
+    ]) {
+      for (const n of p.relayChain ?? []) {
+        if (n.chatId && normalizeChatId(n.chatId) === cleanChatId && (!botId || n.botId === botId)) {
+          return normalizeEnvironmentSelector(n.server)
+        }
+      }
+      if (p.currentChatId && normalizeChatId(p.currentChatId) === cleanChatId && (!botId || p.currentBotId === botId)) {
+        return normalizeEnvironmentSelector(p.server)
+      }
+    }
+    return remoteEnvByChatId.get(cleanChatId) ?? null
   }
 
   const setShowCache = (key: string, value: RawItemShowResult): void => {
@@ -889,7 +932,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (timeoutMs === null) {
         throw new InboxRpcError('timeout', `轮询总耗时超过 ${getEffectiveBudgetMs()}ms 预算。`)
       }
-      const args = [
+      const baseArgs = [
         'bot',
         'item',
         'list',
@@ -901,9 +944,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         '100'
       ]
       if (cursor) {
-        args.push('--cursor', cursor)
+        baseArgs.push('--cursor', cursor)
       }
-      args.push('--json')
+      baseArgs.push('--json')
+      const args = withEnvironmentArgs(baseArgs, bot.server)
 
       const env = await runOrcaJson<BotItemListResult>(cliRunner, args, {
         timeoutMs,
@@ -973,17 +1017,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (timeoutMs === null) {
       return { chats: null, warning: null }
     }
+    const botLabel = bot.server?.name ? `${bot.name} (${bot.server.name})` : bot.name
     try {
       const env = await runOrcaJson<BotChatsResult>(
         cliRunner,
-        ['bot', 'chats', '--bot', bot.id, '--all', '--json'],
+        withEnvironmentArgs(['bot', 'chats', '--bot', bot.id, '--all', '--json'], bot.server),
         { timeoutMs, signal }
       )
       if (!env.ok) {
-        orca.log(`needs-you-inbox: bot chats ${bot.name} failed (${env.error.code ?? 'action_failed'})`)
+        orca.log(`needs-you-inbox: bot chats ${botLabel} failed (${env.error.code ?? 'action_failed'})`)
         return {
           chats: null,
-          warning: `${bot.name} 会话列表获取失败，深跳能力已局部降级。`
+          warning: `${botLabel} 会话列表获取失败，深跳能力已局部降级。`
         }
       }
       return {
@@ -997,10 +1042,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (checkBudgetExceeded() || signal.aborted) {
         return { chats: null, warning: null }
       }
-      orca.log(`needs-you-inbox: bot chats ${bot.name} skipped (${shortErrorForLog(err)})`)
+      orca.log(`needs-you-inbox: bot chats ${botLabel} skipped (${shortErrorForLog(err)})`)
       return {
         chats: null,
-        warning: `${bot.name} 会话列表获取失败，深跳能力已局部降级。`
+        warning: `${botLabel} 会话列表获取失败，深跳能力已局部降级。`
       }
     }
   }
@@ -1051,6 +1096,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const fetchShowDetails = async (
     rawItem: RawBotItem,
+    bot: RawBotSummary,
     signal: AbortSignal,
     getRemainingTimeout: () => number | null,
     checkBudgetExceeded: () => boolean
@@ -1063,7 +1109,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     const version = typeof rawItem.version === 'number' ? rawItem.version : 1
     const qEventId =
       typeof rawItem.question?.eventId === 'string' ? rawItem.question.eventId.trim() : ''
-    const cacheKey = `${uid}:${qEventId || `v${version}`}`
+    const scopeKey = getBotScopeKey(bot.id, bot.server)
+    const cacheKey = `${scopeKey}::${uid}:${qEventId || `v${version}`}`
 
     const cached = showCache.get(cacheKey)
     if (cached) {
@@ -1078,7 +1125,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     try {
       const env = await runOrcaJson<RawItemShowResult>(
         cliRunner,
-        ['bot', 'item', 'show', String(number), '--json'],
+        withEnvironmentArgs(['bot', 'item', 'show', String(number), '--json'], bot.server),
         { timeoutMs, signal }
       )
       if (env.ok && env.result) {
@@ -1212,10 +1259,33 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         )
       }
 
-      const bots = (botListEnv.result?.bots ?? []).filter(
-        (b): b is RawBotSummary =>
-          Boolean(b && typeof b.id === 'string' && typeof b.name === 'string')
-      )
+      const bots: RawBotSummary[] = []
+      const envsByBotId = new Map<string, Set<string>>()
+      for (const rawBot of botListEnv.result?.bots ?? []) {
+        if (!rawBot || typeof rawBot.id !== 'string' || typeof rawBot.name !== 'string') {
+          continue
+        }
+        const server = normalizeBotServer((rawBot as Record<string, unknown>).server)
+        const normalizedBot: RawBotSummary = {
+          id: rawBot.id,
+          name: rawBot.name,
+          ...(typeof rawBot.paused === 'boolean' ? { paused: rawBot.paused } : {}),
+          ...(server ? { server } : {})
+        }
+        bots.push(normalizedBot)
+        const envSet = envsByBotId.get(normalizedBot.id) ?? new Set<string>()
+        envSet.add(server ? server.on : '__local__')
+        envsByBotId.set(normalizedBot.id, envSet)
+      }
+      uniqueRemoteEnvByBotId.clear()
+      for (const [bId, envSet] of envsByBotId.entries()) {
+        if (envSet.size === 1) {
+          const onlyEnv = Array.from(envSet)[0]
+          if (onlyEnv && onlyEnv !== '__local__') {
+            uniqueRemoteEnvByBotId.set(bId, onlyEnv)
+          }
+        }
+      }
 
       if (!hasPinnedPollBudget) {
         const adaptiveBudgetMs = computeAdaptivePollBudgetMs(
@@ -1283,6 +1353,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
+        const botScopeKey = getBotScopeKey(bot.id, bot.server)
+        const botLabel = bot.server?.name ? `${bot.name} (${bot.server.name})` : bot.name
         try {
           const { needsYou, active, closed } = await fetchBotItems(
             bot,
@@ -1293,7 +1365,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           if (disposed || lifecycleController.signal.aborted) {
             return
           }
-          succeededBotIds.add(bot.id)
+          succeededBotIds.add(botScopeKey)
           for (const rawItem of needsYou) {
             botRawPairs.push({ bot, rawItem })
           }
@@ -1312,8 +1384,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             return
           }
           const code = shortErrorForLog(err)
-          orca.log(`needs-you-inbox: poll bot ${bot.name} failed (${code})`)
-          botErrors.push(`${bot.name}: ${toUserErrorMessage(err)}`)
+          orca.log(`needs-you-inbox: poll bot ${botLabel} failed (${code})`)
+          botErrors.push(`${botLabel}: ${toUserErrorMessage(err)}`)
         }
       })
 
@@ -1330,6 +1402,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
           const showResult = await fetchShowDetails(
             rawItem,
+            bot,
             signal,
             getRemainingTimeout,
             checkBudgetExceeded
@@ -1377,11 +1450,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         .slice(0, MAX_COMPLETED_PIPELINES * 2)
 
       for (const pair of [...botRawPairs, ...botActivePairs, ...recentClosedTopPairs]) {
-        activeBotIds.add(pair.bot.id)
+        const pairBotKey = getBotScopeKey(pair.bot.id, pair.bot.server)
+        activeBotIds.add(pairBotKey)
         const rawChatId = pair.rawItem.chat?.id
         const isHome = pair.rawItem.chat?.kind === 'home'
         const cleanChatId =
           typeof rawChatId === 'string' && rawChatId.trim() ? normalizeChatId(rawChatId) : null
+        if (cleanChatId && pair.bot.server?.on) {
+          remoteEnvByChatId.set(cleanChatId, pair.bot.server.on)
+        }
         if (cleanChatId && !isHome) {
           trackedChatIds.add(cleanChatId)
         }
@@ -1397,7 +1474,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
         }
         if (!cleanChatId && !key && pair.rawItem.status !== 'done' && pair.rawItem.status !== 'canceled') {
-          unanchoredActiveBotIds.add(pair.bot.id)
+          unanchoredActiveBotIds.add(pairBotKey)
         }
       }
 
@@ -1457,8 +1534,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
-      const botsByIdLookup = new Map(bots.map((b) => [b.id, b]))
-      const botsByNameLookup = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+      const localFirstBots = [...bots].sort((a, b) => (a.server ? 1 : 0) - (b.server ? 1 : 0))
+      const botsByIdLookup = new Map<string, RawBotSummary>()
+      const botsByNameLookup = new Map<string, RawBotSummary>()
+      for (const b of localFirstBots) {
+        if (!botsByIdLookup.has(b.id)) botsByIdLookup.set(b.id, b)
+        const lower = b.name.trim().toLowerCase()
+        if (lower && !botsByNameLookup.has(lower)) botsByNameLookup.set(lower, b)
+      }
       for (const wt of rawWorktrees) {
         if (!wt || typeof wt !== 'object' || wt.botHome === true || wt.isArchived === true) {
           continue
@@ -1522,19 +1605,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           ? botsByIdLookup.get(rawBot) ?? botsByNameLookup.get(rawBot.toLowerCase()) ?? null
           : null
         if (matchedBot) {
-          activeBotIds.add(matchedBot.id)
+          activeBotIds.add(getBotScopeKey(matchedBot.id, matchedBot.server))
         }
       }
 
       const botsNeedingChatsIds = new Set<string>(activeBotIds)
       if (activeBotIds.size > 0) {
-        const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+        const botsByNameLower = botsByNameLookup
         for (const pair of [...botRawPairs, ...botActivePairs, ...recentClosedTopPairs]) {
           for (const titleCandidate of [pair.rawItem.chat?.title, pair.rawItem.title]) {
             if (typeof titleCandidate === 'string' && titleCandidate.trim()) {
               const prefixed = parseTitleBotPrefix(titleCandidate, botsByNameLower).bot
               if (prefixed) {
-                botsNeedingChatsIds.add(prefixed.id)
+                botsNeedingChatsIds.add(getBotScopeKey(prefixed.id, prefixed.server))
               }
             }
           }
@@ -1634,11 +1717,17 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               }
               grew = true
             }
-            if (ev.fromActor?.botId && botsByIdMap.has(ev.fromActor.botId)) {
-              botsNeedingChatsIds.add(ev.fromActor.botId)
+            if (ev.fromActor?.botId) {
+              const fromKey = getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+              if (botsByIdMap.has(ev.fromActor.botId)) {
+                botsNeedingChatsIds.add(fromKey)
+              }
             }
-            if (ev.toActor?.botId && botsByIdMap.has(ev.toActor.botId)) {
-              botsNeedingChatsIds.add(ev.toActor.botId)
+            if (ev.toActor?.botId) {
+              const toKey = getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+              if (botsByIdMap.has(ev.toActor.botId)) {
+                botsNeedingChatsIds.add(toKey)
+              }
             }
           }
           if (!grew) {
@@ -1649,7 +1738,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const chatsByBotId = new Map<string, readonly RawBotChat[]>()
       let rawTerminals: RawTerminalEntry[] = []
-      const botsNeedingChats = bots.filter((b) => botsNeedingChatsIds.has(b.id))
+      const botsNeedingChats = bots.filter((b) => {
+        const scopeKey = getBotScopeKey(b.id, b.server)
+        return botsNeedingChatsIds.has(scopeKey) || (!b.server && botsNeedingChatsIds.has(b.id))
+      })
       if (!checkBudgetExceeded()) {
         await Promise.all([
           botsNeedingChats.length > 0
@@ -1661,7 +1753,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                   checkBudgetExceeded
                 )
                 if (chats !== null) {
-                  chatsByBotId.set(bot.id, chats)
+                  chatsByBotId.set(getBotScopeKey(bot.id, bot.server), chats)
+                  if (bot.server?.on) {
+                    for (const c of chats) {
+                      if (c && typeof c.id === 'string' && c.id.trim()) {
+                        remoteEnvByChatId.set(normalizeChatId(c.id), bot.server.on)
+                      }
+                    }
+                  }
                 }
                 if (warning) {
                   partialWarnings.push(warning)
@@ -1729,7 +1828,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         const preservedFromUnsyncedBots = allBotsSucceeded
           ? []
           : currentSnapshot.items.filter(
-              (item) => !succeededBotIds.has(item.botId) && !rawUids.has(item.uid)
+              (item) =>
+                !succeededBotIds.has(getBotScopeKey(item.botId, item.server)) &&
+                !rawUids.has(item.uid)
             )
         const candidateItems = allBotsFailed
           ? currentSnapshot.items
@@ -1805,9 +1906,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             }
           }
           const summary = item.title
+          const notifyBotLabel = item.server?.name
+            ? `${item.botName} @ ${item.server.name}`
+            : item.botName
           try {
             await orca.host.call('notifications.show', {
-              title: `[${item.botName}] 需要你确认 · #${item.number}`,
+              title: `[${notifyBotLabel}] 需要你确认 · #${item.number}`,
               body: summary
             })
           } catch (err) {
@@ -1951,7 +2055,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             (p) =>
               Boolean(p.currentBotId) &&
               p.currentBotId.toLowerCase() !== 'worker' &&
-              !succeededBotIds.has(p.currentBotId) &&
+              !succeededBotIds.has(getBotScopeKey(p.currentBotId, p.server)) &&
               !lowerKeys.has(p.pipelineKey) &&
               (!p.taskKey || !upperTaskKeys.has(p.taskKey))
           )
@@ -1968,7 +2072,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             (p) =>
               Boolean(p.currentBotId) &&
               p.currentBotId.toLowerCase() !== 'worker' &&
-              !succeededBotIds.has(p.currentBotId) &&
+              !succeededBotIds.has(getBotScopeKey(p.currentBotId, p.server)) &&
               !completedKeys.has(p.pipelineKey) &&
               !activeOrUpperKeys.has(p.pipelineKey) &&
               (!p.taskKey || !upperTaskKeys.has(p.taskKey)) &&
@@ -2370,10 +2474,23 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     const executeSubmit = async (): Promise<SubmitReplyResult> => {
       await initializeState()
 
+      const normalizedChatId = normalizeChatId(input.chatId)
+      const cleanBotId = input.botId.trim()
+      const matchedItemInSnapshot = currentSnapshot.items.find((it) => it.uid === uid)
+      const targetEnvironment =
+        input.environment !== undefined
+          ? normalizeEnvironmentSelector(input.environment)
+          : normalizeEnvironmentSelector(matchedItemInSnapshot?.server) ??
+            (matchedItemInSnapshot
+              ? null
+              : remoteEnvByChatId.get(normalizedChatId) ??
+                uniqueRemoteEnvByBotId.get(cleanBotId) ??
+                null)
+
       // Step 1: Optimistic lock check via live `orca bot item show`.
       const showEnv = await runOrcaJson<RawItemShowResult>(
         cliRunner,
-        ['bot', 'item', 'show', String(input.itemNumber), '--json'],
+        withEnvironmentArgs(['bot', 'item', 'show', String(input.itemNumber), '--json'], targetEnvironment),
         { timeoutMs: pollCliTimeoutMs, signal }
       )
       if (!showEnv.ok || !showEnv.result?.item) {
@@ -2432,9 +2549,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         { number: input.itemNumber, version: liveVersion, title: liveTitle },
         input
       )
-      const normalizedChatId = normalizeChatId(input.chatId)
       const sessionTarget = `orca_session_id:${normalizedChatId}`
-      const freshSendArgs = ['agent', 'send', sessionTarget, message, '--json']
+      const freshSendArgs = withEnvironmentArgs(
+        ['agent', 'send', sessionTarget, message, '--json'],
+        targetEnvironment
+      )
 
       type SendAttemptOutcome =
         | { status: 'accepted' }
@@ -2460,15 +2579,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               try {
                 const replayEnv = await runOrcaJson<unknown>(
                   cliRunner,
-                  [
-                    'agent',
-                    'send',
-                    sessionTarget,
-                    message,
-                    '--retry-request',
-                    replayId,
-                    '--json'
-                  ],
+                  withEnvironmentArgs(
+                    [
+                      'agent',
+                      'send',
+                      sessionTarget,
+                      message,
+                      '--retry-request',
+                      replayId,
+                      '--json'
+                    ],
+                    targetEnvironment
+                  ),
                   { timeoutMs: SEND_CLI_TIMEOUT_MS, signal }
                 )
                 if (replayEnv.ok) {
@@ -2517,7 +2639,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         orca.log(`needs-you-inbox: agent_unknown for #${input.itemNumber}, reopening chat`)
         const openEnv = await runOrcaJson<unknown>(
           cliRunner,
-          ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
+          withEnvironmentArgs(
+            ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
+            targetEnvironment
+          ),
           { timeoutMs: pollCliTimeoutMs, signal }
         )
         if (!openEnv.ok) {
@@ -2542,13 +2667,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         orca.log(
           `needs-you-inbox: submitReply #${input.itemNumber} uncertain (${outcome.reason}), reconciling live state`
         )
-        invalidateShowCacheForUid(uid)
+        invalidateShowCacheForUid(uid, targetEnvironment)
 
         let recShowEnv: Awaited<ReturnType<typeof runOrcaJson<RawItemShowResult>>>
         try {
           recShowEnv = await runOrcaJson<RawItemShowResult>(
             cliRunner,
-            ['bot', 'item', 'show', String(input.itemNumber), '--json'],
+            withEnvironmentArgs(
+              ['bot', 'item', 'show', String(input.itemNumber), '--json'],
+              targetEnvironment
+            ),
             { timeoutMs: pollCliTimeoutMs, signal }
           )
         } catch {
@@ -2648,7 +2776,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                 entries?: Array<{ kind?: unknown; role?: unknown; text?: unknown }>
               }>(
                 cliRunner,
-                ['agent', 'read', sessionTarget, '--limit', '20', '--json'],
+                withEnvironmentArgs(
+                  ['agent', 'read', sessionTarget, '--limit', '20', '--json'],
+                  targetEnvironment
+                ),
                 { timeoutMs: pollCliTimeoutMs, signal }
               )
               const deliveredToChat =
@@ -2713,7 +2844,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return promise
   }
 
-  const openChat = async (botId: string, chatId: string, signal: AbortSignal) => {
+  const openChat = async (
+    botId: string,
+    chatId: string,
+    environment: string | null | undefined,
+    signal: AbortSignal
+  ) => {
     const cleanBotId = typeof botId === 'string' ? botId.trim() : ''
     const cleanChatId = typeof chatId === 'string' ? normalizeChatId(chatId) : ''
     if (!cleanBotId || cleanBotId.toLowerCase() === 'worker' || !cleanChatId) {
@@ -2722,9 +2858,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         '该节点暂无可跳转的具体子会话记录，无法精准打开。'
       )
     }
+    await initializeState()
+    const targetEnvironment =
+      environment !== undefined
+        ? normalizeEnvironmentSelector(environment)
+        : resolveSnapshotEnvironmentForChat(cleanBotId, cleanChatId) ??
+          uniqueRemoteEnvByBotId.get(cleanBotId) ??
+          null
     const env = await runOrcaJson<unknown>(
       cliRunner,
-      ['bot', 'chats', 'open', cleanChatId, '--bot', cleanBotId, '--focus', '--json'],
+      withEnvironmentArgs(
+        ['bot', 'chats', 'open', cleanChatId, '--bot', cleanBotId, '--focus', '--json'],
+        targetEnvironment
+      ),
       { timeoutMs: pollCliTimeoutMs, signal }
     )
     if (!env.ok) {
@@ -2981,7 +3127,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   disposables.push(
     orca.panels.handle('inbox.openChat', async (input, context) => {
-      return sanitizeJsonValue(await openChat(input.botId, input.chatId, context.signal))
+      return sanitizeJsonValue(
+        await openChat(input.botId, input.chatId, input.environment, context.signal)
+      )
     })
   )
 
