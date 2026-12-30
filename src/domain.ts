@@ -3040,7 +3040,8 @@ export function normalizeLocalWorktrees(
   nowMs: number,
   rawTerminals: readonly RawTerminalEntry[] = []
 ): WorktreePodRecord[] {
-  const { botsById, botsByNameLower } = buildBotLookupMaps(bots)
+  const localBots = bots.filter((b) => !normalizeBotServer(b.server))
+  const { botsById, botsByNameLower } = buildBotLookupMaps(localBots)
   const validTerminals = normalizeTerminalEntries(rawTerminals)
   const claimedTerminalHandles = new Set<string>()
 
@@ -3375,7 +3376,8 @@ export function extractBotHomeWorkingSignals(
   chatLookup: ReadonlyMap<string, ChatLookupEntry>,
   nowMs: number
 ): BotHomeWorkingSignal[] {
-  const { botsById, botsByNameLower } = buildBotLookupMaps(bots)
+  const localBots = bots.filter((b) => !normalizeBotServer(b.server))
+  const { botsById, botsByNameLower } = buildBotLookupMaps(localBots)
   const signals: BotHomeWorkingSignal[] = []
   const seenKeys = new Set<string>()
 
@@ -3410,6 +3412,9 @@ export function extractBotHomeWorkingSignals(
           ? normalizeChatId(agent.orcaSessionId)
           : extractChatIdFromPaneKey(agent.paneKey)
       const chatHit = chatId ? chatLookup.get(chatId) ?? null : null
+      if (chatHit && normalizeBotServer(chatHit.server)) {
+        continue
+      }
       const botId = matchedFromEntry?.id ?? chatHit?.botId ?? (rawBot || null)
       const botName = matchedFromEntry?.name ?? chatHit?.botName ?? (rawBot || null)
       if (!botId || !botName) {
@@ -4502,6 +4507,10 @@ export function buildRelayChain(params: {
   const podsByHopIdx = new Map<number, WorkerPod[]>()
   const podLinksByHopIdx = new Map<number, InboxExternalLink[]>()
   for (const rec of params.podRecords ?? []) {
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : null
     let targetIdx = -1
     if (rec.linkedItemNumbers.length > 0 || rec.linkedItemUids.length > 0) {
       for (let i = hops.length - 1; i >= 0; i--) {
@@ -4509,11 +4518,13 @@ export function buildRelayChain(params: {
         if (!bItem) {
           continue
         }
+        const hopIsRemote = Boolean(normalizeBotServer(hops[i].server))
         const bNum = typeof bItem.number === 'number' ? bItem.number : null
         const bUid = typeof bItem.uid === 'string' ? bItem.uid.trim() : ''
+        const canMatchLocalNum = !isLocalPod || !hopIsRemote
         if (
-          (bNum !== null && rec.linkedItemNumbers.includes(bNum)) ||
-          (bUid && rec.linkedItemUids.includes(bUid))
+          (bUid && rec.linkedItemUids.includes(bUid)) ||
+          (canMatchLocalNum && bNum !== null && rec.linkedItemNumbers.includes(bNum))
         ) {
           targetIdx = i
           break
@@ -4530,9 +4541,11 @@ export function buildRelayChain(params: {
       if (!bItem) {
         return false
       }
+      const hopIsRemote = Boolean(normalizeBotServer(hops[hopIdx].server))
       const bNum = typeof bItem.number === 'number' ? bItem.number : null
       const bUid = typeof bItem.uid === 'string' ? bItem.uid.trim() : ''
-      const matchesNum = bNum !== null && rec.linkedItemNumbers.includes(bNum)
+      const matchesNum =
+        (!isLocalPod || !hopIsRemote) && bNum !== null && rec.linkedItemNumbers.includes(bNum)
       const matchesUid = Boolean(bUid && rec.linkedItemUids.includes(bUid))
       return !matchesNum && !matchesUid
     }
@@ -4549,9 +4562,11 @@ export function buildRelayChain(params: {
         }
       }
     }
-    if (targetIdx < 0 && rec.botId) {
+    if (targetIdx < 0 && recScopeKey) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].botId === rec.botId && !isHopBoundToConflictingItem(i)) {
+        const hopBotId = hops[i].botId
+        const hopScope = hopBotId ? getBotScopeKey(hopBotId, hops[i].server) : null
+        if (hopScope === recScopeKey && !isHopBoundToConflictingItem(i)) {
           targetIdx = i
           break
         }
@@ -4559,7 +4574,12 @@ export function buildRelayChain(params: {
     }
     if (targetIdx < 0) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].roleKind === 'bot' && !isHopBoundToConflictingItem(i)) {
+        const hopIsRemote = Boolean(normalizeBotServer(hops[i].server))
+        if (
+          hops[i].roleKind === 'bot' &&
+          (!isLocalPod || !hopIsRemote) &&
+          !isHopBoundToConflictingItem(i)
+        ) {
           targetIdx = i
           break
         }
@@ -4622,7 +4642,9 @@ export function buildRelayChain(params: {
       hop.roleKind === 'bot' &&
         isLatestForBot &&
         ((isLatestHopForChat && hop.chatId && params.workingChatIds?.has(hop.chatId)) ||
-          (hop.botId && params.workingBotIds?.has(hop.botId)))
+          (hop.botId &&
+            (params.workingBotIds?.has(hopScopeKey) ||
+              (!hop.server && params.workingBotIds?.has(hop.botId)))))
     )
 
     let visualState: RelayNodeVisualState
@@ -5041,18 +5063,18 @@ function collectChainEvents(params: {
 }
 
 function matchPodRecordsForTask(params: {
-  botIds: ReadonlySet<string>
+  botScopeKeys: ReadonlySet<string>
   taskKey: string | null
   repoKeys?: ReadonlySet<string>
   podRepoKeysByPodId?: ReadonlyMap<string, ReadonlySet<string>>
   chatIds: ReadonlySet<string>
-  itemNumbers: ReadonlySet<number>
+  localItemNumbers: ReadonlySet<number>
   itemUids: ReadonlySet<string>
   scopedBotItemKeys?: ReadonlySet<string>
   dispatchRefs?: ReadonlySet<string>
   claimedChildTaskKeys?: ReadonlySet<string>
   conflictingChatTaskKeys?: ReadonlyMap<string, ReadonlySet<string>>
-  singleBotIdForFallback: string | null
+  singleBotScopeKeyForFallback: string | null
   botItemCount: number
   podRecords: readonly WorktreePodRecord[]
   claimedPodIds: Set<string>
@@ -5072,6 +5094,10 @@ function matchPodRecordsForTask(params: {
     ) {
       continue
     }
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : null
     const byItemUid = rec.linkedItemUids.some((u) => params.itemUids.has(u))
     const cleanRecDispatch = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
     const byDispatchRef = Boolean(
@@ -5085,9 +5111,9 @@ function matchPodRecordsForTask(params: {
           explicitScoped.some((k) => params.scopedBotItemKeys!.has(k))
       ) ||
       Boolean(
-        rec.botId &&
+        recScopeKey &&
           params.scopedBotItemKeys &&
-          explicitNums.some((n) => params.scopedBotItemKeys!.has(`${rec.botId}::${n}`))
+          explicitNums.some((n) => params.scopedBotItemKeys!.has(`${recScopeKey}::${n}`))
       )
 
     const matchedChatId =
@@ -5121,11 +5147,16 @@ function matchPodRecordsForTask(params: {
       continue
     }
 
-    const byItemNum = !hasTaskKeyConflict && rec.linkedItemNumbers.some((n) => params.itemNumbers.has(n))
+    const byItemNum =
+      !hasTaskKeyConflict &&
+      isLocalPod &&
+      (explicitScoped.length === 0 || byScopedItemNum) &&
+      rec.linkedItemNumbers.some((n) => params.localItemNumbers.has(n))
     const byTaskKey = params.taskKey !== null && rec.taskKey === params.taskKey
     const bySingleBotTask =
-      params.singleBotIdForFallback !== null &&
-      rec.botId === params.singleBotIdForFallback &&
+      params.singleBotScopeKeyForFallback !== null &&
+      recScopeKey !== null &&
+      recScopeKey === params.singleBotScopeKeyForFallback &&
       params.botItemCount === 1 &&
       !rec.taskKey &&
       !params.taskKey
@@ -5150,19 +5181,24 @@ function mergeOrphanPodsIntoActivePipeline(
   const extraLinksByNodeIdx = new Map<number, InboxExternalLink[]>()
 
   for (const rec of extraRecs) {
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : ''
     let targetIdx = -1
     const explicitNums = rec.explicitItemNumbers ?? []
     const explicitScoped = rec.explicitScopedItemKeys ?? []
     if (explicitNums.length > 0 || explicitScoped.length > 0) {
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i]
+        const nodeScopeKey = node.botId ? getBotScopeKey(node.botId, node.server) : ''
         if (
           node.roleKind === 'bot' &&
           node.botId &&
           node.itemNumber !== null &&
           node.itemNumber !== undefined &&
-          (explicitScoped.includes(`${node.botId}::${node.itemNumber}`) ||
-            (Boolean(rec.botId && rec.botId === node.botId) &&
+          (explicitScoped.includes(`${nodeScopeKey}::${node.itemNumber}`) ||
+            (Boolean(recScopeKey && recScopeKey === nodeScopeKey) &&
               explicitNums.includes(node.itemNumber)))
         ) {
           targetIdx = i
@@ -5183,9 +5219,10 @@ function mergeOrphanPodsIntoActivePipeline(
         }
       }
     }
-    if (targetIdx < 0 && rec.botId) {
+    if (targetIdx < 0 && recScopeKey) {
       for (let i = nodes.length - 1; i >= 0; i--) {
-        if (nodes[i].roleKind === 'bot' && nodes[i].botId === rec.botId) {
+        const nodeScopeKey = nodes[i].botId ? getBotScopeKey(nodes[i].botId!, nodes[i].server) : ''
+        if (nodes[i].roleKind === 'bot' && nodeScopeKey === recScopeKey) {
           targetIdx = i
           break
         }
@@ -5193,7 +5230,10 @@ function mergeOrphanPodsIntoActivePipeline(
     }
     if (targetIdx < 0) {
       for (let i = nodes.length - 1; i >= 0; i--) {
-        if (nodes[i].roleKind === 'bot') {
+        if (
+          nodes[i].roleKind === 'bot' &&
+          (!isLocalPod || !normalizeBotServer(nodes[i].server))
+        ) {
           targetIdx = i
           break
         }
@@ -6056,8 +6096,9 @@ export function aggregateDualZoneState(params: {
         runningPodScopedItems.add(scoped)
       }
       if (rec.botId) {
+        const recScopeKey = getBotScopeKey(rec.botId, !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId)
         for (const num of rec.explicitItemNumbers ?? []) {
-          runningPodScopedItems.add(`${rec.botId}::${num}`)
+          runningPodScopedItems.add(`${recScopeKey}::${num}`)
         }
       }
       const cleanDisp = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
@@ -6074,7 +6115,8 @@ export function aggregateDualZoneState(params: {
     itemCountByBot.set(scopeKey, (itemCountByBot.get(scopeKey) ?? 0) + 1)
   }
   for (const { bot } of openActiveItems) {
-    itemCountByBot.set(bot.id, (itemCountByBot.get(bot.id) ?? 0) + 1)
+    const scopeKey = getBotScopeKey(bot.id, bot.server)
+    itemCountByBot.set(scopeKey, (itemCountByBot.get(scopeKey) ?? 0) + 1)
   }
 
     for (const rec of params.completedDispatches ?? []) {
@@ -6783,9 +6825,14 @@ export function aggregateDualZoneState(params: {
   }
 
   const collectClusterAttributionSets = (cluster: UnifiedPipelineCluster) => {
-    const botIds = new Set(cluster.allEntries.map((e) => e.bot.id))
-    const itemNumbers = new Set(
-      cluster.allEntries.map((e) => e.number).filter((n): n is number => n !== null)
+    const botScopeKeys = new Set(
+      cluster.allEntries.map((e) => getBotScopeKey(e.bot.id, e.bot.server))
+    )
+    const localItemNumbers = new Set(
+      cluster.allEntries
+        .filter((e) => !normalizeBotServer(e.bot.server))
+        .map((e) => e.number)
+        .filter((n): n is number => n !== null)
     )
     const itemUids = new Set(cluster.allEntries.map((e) => e.uid).filter(Boolean))
     const scopedBotItemKeys = new Set<string>()
@@ -6802,7 +6849,14 @@ export function aggregateDualZoneState(params: {
         claimedChildTaskKeys.add(childTk)
       }
     }
-    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys }
+    return {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    }
   }
 
   type ChatTaskClaim = {
@@ -6837,9 +6891,15 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
-      collectClusterAttributionSets(cluster)
-    const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    } = collectClusterAttributionSets(cluster)
+    const singleBotScopeKey = botScopeKeys.size === 1 ? Array.from(botScopeKeys)[0] : null
     const upperClaim: ChatTaskClaim = {
       taskKey: cluster.taskKey,
       claimedChildTaskKeys
@@ -6859,19 +6919,19 @@ export function aggregateDualZoneState(params: {
     }
 
     const matchedPodRecs = matchPodRecordsForTask({
-      botIds,
+      botScopeKeys,
       taskKey: cluster.taskKey,
       repoKeys: cluster.repoKeys,
       podRepoKeysByPodId,
       chatIds: cluster.nonHomeChatIds,
-      itemNumbers,
+      localItemNumbers,
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
       claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
-      singleBotIdForFallback: singleBotId,
-      botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
+      singleBotScopeKeyForFallback: singleBotScopeKey,
+      botItemCount: singleBotScopeKey ? (itemCountByBot.get(singleBotScopeKey) ?? 1) : 2,
       podRecords,
       claimedPodIds
     })
@@ -6904,10 +6964,13 @@ export function aggregateDualZoneState(params: {
       const entryMetas = orderedNeedsEntries.map((cand) => {
         const it = cand.inboxItem!
         const num = typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null
+        const itemServer = normalizeBotServer(it.server ?? cand.bot.server)
         return {
           uid: it.uid,
           num,
           botId: it.botId,
+          botScopeKey: getBotScopeKey(it.botId, itemServer),
+          isRemote: Boolean(itemServer),
           chatId: it.chatId,
           ownDispatchRefs: new Set(extractItemDispatchRefs(cand.rawItem))
         }
@@ -6916,6 +6979,10 @@ export function aggregateDualZoneState(params: {
         podRecordsByNeedUid.set(m.uid, [])
       }
       for (const rec of matchedPodRecs) {
+        const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+        const recScopeKey = rec.botId
+          ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+          : null
         const cleanRecDispatch = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
         const explicitNums = rec.explicitItemNumbers ?? []
         const explicitScoped = rec.explicitScopedItemKeys ?? []
@@ -6923,8 +6990,9 @@ export function aggregateDualZoneState(params: {
           (m) =>
             rec.linkedItemUids.includes(m.uid) ||
             (m.num !== null &&
-              (explicitScoped.includes(`${m.botId}::${m.num}`) ||
-                ((!rec.botId || rec.botId === m.botId) &&
+              (explicitScoped.includes(`${m.botScopeKey}::${m.num}`) ||
+                ((!isLocalPod || !m.isRemote) &&
+                  (!recScopeKey || recScopeKey === m.botScopeKey) &&
                   (explicitNums.includes(m.num) || rec.linkedItemNumbers.includes(m.num))))) ||
             Boolean(cleanRecDispatch && m.ownDispatchRefs.has(cleanRecDispatch))
         )
@@ -7048,7 +7116,8 @@ export function aggregateDualZoneState(params: {
       cluster.openEntries.some(
         (o) =>
           (o.uid && runningPodItemUids.has(o.uid)) ||
-          (o.number !== null && runningPodScopedItems.has(`${o.bot.id}::${o.number}`)) ||
+          (o.number !== null &&
+            runningPodScopedItems.has(`${getBotScopeKey(o.bot.id, o.bot.server)}::${o.number}`)) ||
           extractItemDispatchRefs(o.rawItem).some((dr) => runningPodDispatchRefs.has(dr))
       )
     if (hasLiveChatOrPod) {
@@ -7070,23 +7139,31 @@ export function aggregateDualZoneState(params: {
         ev.type !== 'worker_done' &&
         Boolean(ev.fromActor?.botId) &&
         Boolean(ev.toActor?.botId) &&
-        ev.fromActor?.botId !== ev.toActor?.botId
+        getBotScopeKey(ev.fromActor!.botId!, ev.fromActor!.server) !==
+          getBotScopeKey(ev.toActor!.botId!, ev.toActor!.server)
     )
-    const closedBotIds = new Set(cluster.closedEntries.map((c) => c.bot.id))
-    const canReachClosedBot = (startBotId: string): boolean => {
-      const visited = new Set<string>([startBotId])
-      const queue: string[] = [startBotId]
+    const closedBotScopeKeys = new Set(
+      cluster.closedEntries.map((c) => getBotScopeKey(c.bot.id, c.bot.server))
+    )
+    const canReachClosedBot = (startBotScopeKey: string): boolean => {
+      const visited = new Set<string>([startBotScopeKey])
+      const queue: string[] = [startBotScopeKey]
       while (queue.length > 0) {
         const curr = queue.shift()!
         for (const ev of transferEvents) {
-          if (ev.fromActor?.botId === curr && ev.toActor?.botId) {
-            const nextBot = ev.toActor.botId
-            if (closedBotIds.has(nextBot)) {
+          const fromScope = ev.fromActor?.botId
+            ? getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+            : ''
+          const toScope = ev.toActor?.botId
+            ? getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+            : ''
+          if (fromScope === curr && toScope) {
+            if (closedBotScopeKeys.has(toScope)) {
               return true
             }
-            if (!visited.has(nextBot)) {
-              visited.add(nextBot)
-              queue.push(nextBot)
+            if (!visited.has(toScope)) {
+              visited.add(toScope)
+              queue.push(toScope)
             }
           }
         }
@@ -7098,14 +7175,21 @@ export function aggregateDualZoneState(params: {
       if (o.rawItem.status !== 'waiting') {
         return false
       }
+      const openScopeKey = getBotScopeKey(o.bot.id, o.bot.server)
       let lastOutgoingIdx = -1
       let lastIncomingIdx = -1
       for (let i = 0; i < transferEvents.length; i++) {
         const ev = transferEvents[i]
-        if (ev.fromActor?.botId === o.bot.id) {
+        const fromScope = ev.fromActor?.botId
+          ? getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+          : ''
+        const toScope = ev.toActor?.botId
+          ? getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+          : ''
+        if (fromScope === openScopeKey) {
           lastOutgoingIdx = i
         }
-        if (ev.toActor?.botId === o.bot.id) {
+        if (toScope === openScopeKey) {
           lastIncomingIdx = i
         }
       }
@@ -7115,13 +7199,15 @@ export function aggregateDualZoneState(params: {
         return false
       }
       const receivedAfterClose = transferEvents.some(
-        (ev) => ev.toActor?.botId === o.bot.id && ev.timestamp > latestClosed.timestamp
+        (ev) =>
+          (ev.toActor?.botId ? getBotScopeKey(ev.toActor.botId, ev.toActor.server) : '') ===
+            openScopeKey && ev.timestamp > latestClosed.timestamp
       )
       if (receivedAfterClose) {
         return false
       }
       if (lastOutgoingIdx >= 0) {
-        return canReachClosedBot(o.bot.id)
+        return canReachClosedBot(openScopeKey)
       }
       // Without cross-Bot transfer events, only roll up strictly older upstream waiting items
       // (never a newer downstream item with higher number).
@@ -7178,24 +7264,30 @@ export function aggregateDualZoneState(params: {
     }
     seenLowerKeys.add(cluster.pipelineKey)
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
-      collectClusterAttributionSets(cluster)
-    const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    } = collectClusterAttributionSets(cluster)
+    const singleBotScopeKey = botScopeKeys.size === 1 ? Array.from(botScopeKeys)[0] : null
 
     const matchedPodRecs = matchPodRecordsForTask({
-      botIds,
+      botScopeKeys,
       taskKey: cluster.taskKey,
       repoKeys: cluster.repoKeys,
       podRepoKeysByPodId,
       chatIds: cluster.nonHomeChatIds,
-      itemNumbers,
+      localItemNumbers,
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
       claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
-      singleBotIdForFallback: singleBotId,
-      botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
+      singleBotScopeKeyForFallback: singleBotScopeKey,
+      botItemCount: singleBotScopeKey ? (itemCountByBot.get(singleBotScopeKey) ?? 1) : 2,
       podRecords,
       claimedPodIds
     })
@@ -7205,14 +7297,15 @@ export function aggregateDualZoneState(params: {
       if (consumedSignalKeys.has(sig.signalKey)) {
         continue
       }
+      const sigScopeKey = getBotScopeKey(sig.botId, null)
       const matchByChat = Boolean(
         sig.chatId && !sig.isHomeChat && cluster.nonHomeChatIds.has(sig.chatId)
       )
       const matchByTask = Boolean(cluster.taskKey && sig.taskKey === cluster.taskKey)
       const matchBySingleBot =
-        singleBotId !== null &&
-        sig.botId === singleBotId &&
-        (itemCountByBot.get(singleBotId) ?? 0) === 1 &&
+        singleBotScopeKey !== null &&
+        sigScopeKey === singleBotScopeKey &&
+        (itemCountByBot.get(singleBotScopeKey) ?? 0) === 1 &&
         !sig.taskKey &&
         (sig.isHomeChat ||
           !sig.chatId ||
@@ -7236,15 +7329,24 @@ export function aggregateDualZoneState(params: {
       return b.timestamp - a.timestamp
     })[0]
 
-    const workingBotIdsForPipe = new Set(matchedSignals.map((s) => s.botId))
+    const seedScopeKey = getBotScopeKey(preliminarySeed.bot.id, preliminarySeed.bot.server)
+    const seedIsRemote = Boolean(normalizeBotServer(preliminarySeed.bot.server))
+    const workingBotIdsForPipe = new Set(matchedSignals.map((s) => getBotScopeKey(s.botId, null)))
     const hasRunningLivePod = matchedPodRecs.some((r) => r.pod.status === 'running')
     const hasRunningDispatchPod = cluster.openEntries.some((o) =>
       extractDispatchPodsFromItem(o.rawItem, params.nowMs).some((p) => p.status === 'running')
     )
     const seedIsWorking =
-      (hasRunningLivePod && matchedPodRecs.some((r) => r.botId === preliminarySeed.bot.id || !r.botId)) ||
+      (hasRunningLivePod &&
+        matchedPodRecs.some((r) => {
+          const isLocalPod = !r.pod.hostId || r.pod.hostId === 'local'
+          const rScope = r.botId
+            ? getBotScopeKey(r.botId, isLocalPod ? null : r.pod.hostId)
+            : null
+          return rScope ? rScope === seedScopeKey : !seedIsRemote
+        })) ||
       extractDispatchPodsFromItem(preliminarySeed.rawItem, params.nowMs).some((p) => p.status === 'running') ||
-      workingBotIdsForPipe.has(preliminarySeed.bot.id) ||
+      workingBotIdsForPipe.has(seedScopeKey) ||
       Boolean(preliminarySeed.chatId && !preliminarySeed.isHome && workingChatIds.has(preliminarySeed.chatId))
 
     const updatedAt = Math.max(
@@ -7258,7 +7360,8 @@ export function aggregateDualZoneState(params: {
       cluster.taskKey,
       botsByNameLower
     )
-    const seedSignal = matchedSignals.find((s) => s.botId === preliminarySeed.bot.id) ?? null
+    const seedSignal =
+      matchedSignals.find((s) => getBotScopeKey(s.botId, null) === seedScopeKey) ?? null
     const seedWaitNote = !seedIsWorking ? extractRawWaitText(preliminarySeed.rawItem.wait) : null
 
     const titleCandidates = cluster.openEntries.flatMap((o) => [o.rawChatTitle, o.rawTitle])
@@ -7457,8 +7560,12 @@ export function aggregateDualZoneState(params: {
       }
     }
     if (rec.botId) {
+      const recScopeKey = getBotScopeKey(
+        rec.botId,
+        !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId
+      )
       for (const num of rec.explicitItemNumbers ?? []) {
-        const sk = `${rec.botId}::${num}`
+        const sk = `${recScopeKey}::${num}`
         if (activeIdxByScopedItem.has(sk)) {
           return activeIdxByScopedItem.get(sk)!
         }
@@ -7493,7 +7600,9 @@ export function aggregateDualZoneState(params: {
     if (
       rec.botId &&
       (rec.explicitItemNumbers ?? []).some((num) =>
-        upperOccupiedScopedItems.has(`${rec.botId}::${num}`)
+        upperOccupiedScopedItems.has(
+          `${getBotScopeKey(rec.botId!, !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId)}::${num}`
+        )
       )
     ) {
       return true

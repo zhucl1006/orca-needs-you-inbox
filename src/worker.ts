@@ -1480,8 +1480,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const preliminaryPods = normalizeLocalWorktrees(rawWorktrees, bots, pollReferenceNow)
       for (const rec of preliminaryPods) {
-        if (rec.botId) {
-          activeBotIds.add(rec.botId)
+        const recScopeKey = rec.botId ? getBotScopeKey(rec.botId, null) : null
+        if (recScopeKey) {
+          activeBotIds.add(recScopeKey)
         }
         if (rec.parentChatId) {
           trackedChatIds.add(rec.parentChatId)
@@ -1492,8 +1493,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (rec.taskKey) {
           activeTaskKeys.add(rec.taskKey)
         }
-        if (rec.botId && !rec.parentChatId && !rec.agentChatId && !rec.taskKey) {
-          unanchoredActiveBotIds.add(rec.botId)
+        if (recScopeKey && !rec.parentChatId && !rec.agentChatId && !rec.taskKey) {
+          unanchoredActiveBotIds.add(recScopeKey)
         }
       }
 
@@ -1504,7 +1505,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         pollReferenceNow
       )
       for (const sig of preliminaryBotHomeSignals) {
-        activeBotIds.add(sig.botId)
+        activeBotIds.add(getBotScopeKey(sig.botId, null))
         if (sig.chatId && !sig.isHomeChat) {
           trackedChatIds.add(sig.chatId)
         }
@@ -1537,10 +1538,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const localFirstBots = [...bots].sort((a, b) => (a.server ? 1 : 0) - (b.server ? 1 : 0))
       const botsByIdLookup = new Map<string, RawBotSummary>()
       const botsByNameLookup = new Map<string, RawBotSummary>()
+      const localOnlyBotsById = new Map<string, RawBotSummary>()
+      const localOnlyBotsByName = new Map<string, RawBotSummary>()
       for (const b of localFirstBots) {
         if (!botsByIdLookup.has(b.id)) botsByIdLookup.set(b.id, b)
         const lower = b.name.trim().toLowerCase()
         if (lower && !botsByNameLookup.has(lower)) botsByNameLookup.set(lower, b)
+        if (!b.server) {
+          if (!localOnlyBotsById.has(b.id)) localOnlyBotsById.set(b.id, b)
+          if (lower && !localOnlyBotsByName.has(lower)) localOnlyBotsByName.set(lower, b)
+        }
       }
       for (const wt of rawWorktrees) {
         if (!wt || typeof wt !== 'object' || wt.botHome === true || wt.isArchived === true) {
@@ -1602,7 +1609,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (!hasDoneAgent) continue
         const rawBot = typeof wt.bot === 'string' ? wt.bot.trim() : ''
         const matchedBot = rawBot
-          ? botsByIdLookup.get(rawBot) ?? botsByNameLookup.get(rawBot.toLowerCase()) ?? null
+          ? localOnlyBotsById.get(rawBot) ?? localOnlyBotsByName.get(rawBot.toLowerCase()) ?? null
           : null
         if (matchedBot) {
           activeBotIds.add(getBotScopeKey(matchedBot.id, matchedBot.server))
@@ -1630,12 +1637,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           new Map(),
           pollReferenceNow
         )
-        const botsByIdMap = new Map(bots.map((b) => [b.id, b]))
+        const botsByScopeMap = new Map(bots.map((b) => [getBotScopeKey(b.id, b.server), b]))
         for (let pass = 0; pass < 4; pass++) {
           let grew = false
           for (const ev of parsedPreview) {
             const evToChatId = ev.toChatId ?? ev.toActor?.chatId ?? null
             const evFromChatId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+            const fromScopeKey = ev.fromActor?.botId
+              ? getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+              : null
+            const toScopeKey = ev.toActor?.botId
+              ? getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+              : null
             const targetChatKnownKey = evToChatId ? knownChatTaskKeys.get(evToChatId) ?? null : null
             const sourceChatKnownKey = evFromChatId ? knownChatTaskKeys.get(evFromChatId) ?? null : null
             if (
@@ -1670,8 +1683,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               unanchoredActiveBotIds.size > 0 &&
               !ev.taskKey &&
               Boolean(
-                (ev.fromActor?.botId && unanchoredActiveBotIds.has(ev.fromActor.botId)) ||
-                  (ev.toActor?.botId && unanchoredActiveBotIds.has(ev.toActor.botId))
+                (fromScopeKey && unanchoredActiveBotIds.has(fromScopeKey)) ||
+                  (toScopeKey && unanchoredActiveBotIds.has(toScopeKey))
               )
             if (!touchesTrackedChat && !touchesActiveTask && !touchesUnanchoredBot) {
               continue
@@ -1717,17 +1730,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               }
               grew = true
             }
-            if (ev.fromActor?.botId) {
-              const fromKey = getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
-              if (botsByIdMap.has(ev.fromActor.botId)) {
-                botsNeedingChatsIds.add(fromKey)
-              }
+            if (fromScopeKey && botsByScopeMap.has(fromScopeKey)) {
+              botsNeedingChatsIds.add(fromScopeKey)
             }
-            if (ev.toActor?.botId) {
-              const toKey = getBotScopeKey(ev.toActor.botId, ev.toActor.server)
-              if (botsByIdMap.has(ev.toActor.botId)) {
-                botsNeedingChatsIds.add(toKey)
-              }
+            if (toScopeKey && botsByScopeMap.has(toScopeKey)) {
+              botsNeedingChatsIds.add(toScopeKey)
             }
           }
           if (!grew) {

@@ -17642,4 +17642,295 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       workerModule.setWorkerTestDeps(undefined)
     }
   })
+
+  test('QA Round-1 Regression: scopes byItemNum, itemCountByBot, singleBotScopeKey, botHomeSignals & unanchoredActiveBotIds so remote items never hijack local pods or pollute same-ID local attribution', async () => {
+    const t = 1_700_520_000_000
+    const localBotA: RawBotSummary = { id: 'loc-b', name: 'loc-b' }
+    const remoteBotB: RawBotSummary = {
+      id: 'rem-b',
+      name: 'rem-b',
+      server: { name: 'Win', on: 'win' }
+    }
+    const sharedLocalBot: RawBotSummary = { id: 'shared-bot', name: 'shared-bot' }
+    const sharedRemoteBot: RawBotSummary = {
+      id: 'shared-bot',
+      name: 'shared-bot',
+      server: { name: 'Win', on: 'win' }
+    }
+
+    // Scenario 1: Remote Needs You #1 must NEVER hijack a local running worktree pod bound to local #1
+    const remoteNeed1 = mapRawItemToInboxItem(
+      {
+        uid: 'uid-rem-1',
+        number: 1,
+        title: 'Remote approval #1',
+        status: 'needs_you',
+        chat: { id: 'chat-rem-1', kind: 'chat' },
+        question: {
+          eventId: 'ev-rem-1',
+          text: 'Approve remote?',
+          decisions: [{ question: 'Approve remote?', replies: [{ label: 'Yes' }] }]
+        },
+        version: 1,
+        updatedAt: t
+      },
+      remoteBotB,
+      null,
+      t
+    )!
+
+    const res1 = aggregateThreeZoneState({
+      bots: [localBotA, remoteBotB],
+      needsYouItems: [remoteNeed1],
+      activeItems: [
+        {
+          bot: localBotA,
+          rawItem: {
+            uid: 'uid-loc-1',
+            number: 1,
+            title: 'Local active #1',
+            status: 'in_progress',
+            chat: { id: 'chat-loc-1', kind: 'chat' },
+            updatedAt: t
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-1',
+          status: 'working',
+          hostId: 'local',
+          bot: 'loc-b',
+          linkedItems: [{ number: 1, bot: 'loc-b' }],
+          agents: [
+            {
+              agentType: 'codex',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map(),
+      nowMs: t
+    })
+    assert.equal(
+      res1.items[0]?.workerPods?.length ?? 0,
+      0,
+      'Remote Needs You #1 must not steal local running pod via unscoped byItemNum'
+    )
+    assert.equal(
+      res1.activePipelines[0]?.workerPods.length,
+      1,
+      'Local In Progress #1 must retain its local running worktree pod'
+    )
+
+    // Scenario 2: Same-ID remote bot item must NOT inflate local itemCountByBot or break local single-bot pod attribution
+    const res2 = aggregateThreeZoneState({
+      bots: [sharedLocalBot, sharedRemoteBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: sharedLocalBot,
+          rawItem: {
+            uid: 'uid-loc-shared',
+            number: 1,
+            title: 'Local shared task',
+            status: 'in_progress',
+            chat: { id: 'chat-loc-shared', kind: 'chat' },
+            updatedAt: t
+          }
+        },
+        {
+          bot: sharedRemoteBot,
+          rawItem: {
+            uid: 'uid-rem-shared',
+            number: 1,
+            title: 'Remote shared task',
+            status: 'in_progress',
+            chat: { id: 'chat-rem-shared', kind: 'chat' },
+            updatedAt: t
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-shared',
+          status: 'working',
+          hostId: 'local',
+          bot: 'shared-bot',
+          agents: [
+            {
+              agentType: 'claude',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map(),
+      nowMs: t
+    })
+    assert.equal(
+      res2.activePipelines.length,
+      2,
+      'Local pod must attach to local single-task pipeline rather than spawning a 3rd orphan pipeline'
+    )
+    const localSharedPipe = res2.activePipelines.find((p) => !p.server)!
+    const remoteSharedPipe = res2.activePipelines.find((p) => Boolean(p.server))!
+    assert.equal(localSharedPipe.workerPods.length, 1)
+    assert.equal(remoteSharedPipe.workerPods.length, 0)
+
+    // Scenario 3: When local shared-bot has 0 items and remote shared-bot has 1 item, local pod & local botHomeSignals must NEVER bind to remote cluster
+    const res3 = aggregateThreeZoneState({
+      bots: [sharedLocalBot, sharedRemoteBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: sharedRemoteBot,
+          rawItem: {
+            uid: 'uid-rem-waiting',
+            number: 1,
+            title: 'Remote waiting task',
+            status: 'waiting',
+            wait: 'Waiting on remote CI',
+            chat: { id: 'chat-rem-wait', kind: 'chat' },
+            updatedAt: t - 5000
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-local-only',
+          status: 'working',
+          hostId: 'local',
+          bot: 'shared-bot',
+          linkedIssue: 1,
+          agents: [
+            {
+              agentType: 'codex',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        },
+        {
+          worktreeId: 'bot-home-shared',
+          botHome: true,
+          hostId: 'local',
+          bot: 'shared-bot',
+          agents: [
+            {
+              agentType: 'claude',
+              state: 'working',
+              orcaSessionId: 'chat-local-home-live',
+              lastAsked: 'Local home question',
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map([
+        ['shared-bot', [{ id: 'chat-local-home-live', title: 'Home', home: true, closed: false }]]
+      ]),
+      nowMs: t
+    })
+    const remoteWaitPipe = res3.activePipelines.find((p) => p.server?.on === 'win')!
+    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist')
+    assert.equal(
+      remoteWaitPipe.workerPods.length,
+      0,
+      'Local pod with bare linkedIssue=1 & same botId must NEVER attach to remote cluster'
+    )
+    assert.equal(
+      remoteWaitPipe.status,
+      'waiting',
+      'Local botHome working signal must NEVER mark remote same-ID pipeline as working'
+    )
+    const localStandalonePipes = res3.activePipelines.filter((p) => !p.server)
+    assert.equal(
+      localStandalonePipes.length,
+      2,
+      'Local unlinked pod and local botHome conversation must remain independent local active pipelines'
+    )
+
+    // Scenario 4: Worker unanchoredActiveBotIds & botsByScopeMap strictly isolate local vs remote same-ID bot chat fetches
+    const chatsFetchedForEnv: Array<string | null> = []
+    const { runner } = createFakeRunner((args) => {
+      const envIdx = args.indexOf('--environment')
+      const envVal = envIdx >= 0 ? (args[envIdx + 1] ?? null) : null
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'shared-bot', name: 'shared-bot' },
+            { id: 'shared-bot', name: 'shared-bot', server: { name: 'Win', on: 'win' } }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        if (envVal === 'win') {
+          return okJson({
+            items: [
+              {
+                uid: 'uid-rem-unanchored',
+                number: 5,
+                title: '远端无单号无会话锚点在途项',
+                status: 'in_progress',
+                updatedAt: t
+              }
+            ]
+          })
+        }
+        return okJson({ items: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({
+          messages: [
+            {
+              id: 'msg_1',
+              type: 'handoff',
+              from: 'owner',
+              to: 'bot:shared-bot',
+              chatId: 'chat-local-msg',
+              subject: '本机无单号派单',
+              created_at: t - 1000
+            }
+          ]
+        })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        chatsFetchedForEnv.push(envVal)
+        return okJson({ chats: [] })
+      }
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => t })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.equal(snap.pollError, null)
+      assert.deepEqual(
+        chatsFetchedForEnv,
+        ['win'],
+        'Remote unanchored bot must NOT match local same-ID orchestration actor or trigger local bot chats fetch'
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
 })
