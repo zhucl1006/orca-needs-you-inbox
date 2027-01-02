@@ -994,6 +994,15 @@ export function createPanelController(options) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let viewportToastTimer = null
 
+  // Frontend-only Bot filter & keyword search state (preserved across snapshot refreshes)
+  const DEFAULT_VISIBLE_BOT_PILLS = 5
+  /** @type {string | null} */
+  let selectedBotFilter = null
+  let searchQuery = ''
+  let isBotPillsExpanded = false
+  /** @type {Record<string, string>} */
+  const botDisplayNameById = {}
+
   /**
    * @param {{ podId?: string | null; terminalHandle?: string | null; worktreeId?: string | null; workspaceKind?: string | null } | null | undefined} input
    * @returns {string}
@@ -1782,6 +1791,341 @@ export function createPanelController(options) {
     delete draftsByUid[uid]
     delete selectionsByUid[uid]
     delete submitErrorsByUid[uid]
+  }
+
+  /**
+   * @param {unknown} raw
+   * @returns {raw is string}
+   */
+  function isFilterableBotId(raw) {
+    if (typeof raw !== 'string') {
+      return false
+    }
+    const trimmed = raw.trim()
+    return trimmed.length > 0 && trimmed.toLowerCase() !== 'worker'
+  }
+
+  /**
+   * @param {InboxItem | ActivePipelineItem | CompletedPipelineItem} card
+   * @param {'needs' | 'active' | 'waiting' | 'completed'} kind
+   * @returns {Map<string, string>}
+   */
+  function collectBotsForCard(card, kind) {
+    /** @type {Map<string, string>} */
+    const bots = new Map()
+    /**
+     * @param {unknown} rawId
+     * @param {unknown} rawName
+     */
+    const register = (rawId, rawName) => {
+      if (!isFilterableBotId(rawId)) {
+        return
+      }
+      const botId = rawId.trim()
+      const displayName =
+        typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : botId
+      if (!bots.has(botId) || (bots.get(botId) === botId && displayName !== botId)) {
+        bots.set(botId, displayName)
+      }
+      if (!botDisplayNameById[botId] || (botDisplayNameById[botId] === botId && displayName !== botId)) {
+        botDisplayNameById[botId] = displayName
+      }
+    }
+
+    if (kind === 'needs') {
+      const item = /** @type {InboxItem} */ (card)
+      register(item.botId, item.botName)
+    } else {
+      const pipe = /** @type {ActivePipelineItem | CompletedPipelineItem} */ (card)
+      register(pipe.currentBotId, pipe.currentBotName)
+    }
+
+    for (const node of card.relayChain ?? []) {
+      if (node.roleKind === 'bot' || isFilterableBotId(node.botId)) {
+        register(node.botId, node.displayName)
+      }
+    }
+    return bots
+  }
+
+  /**
+   * @param {readonly InboxItem[]} items
+   * @param {readonly ActivePipelineItem[]} activePipelines
+   * @param {readonly ActivePipelineItem[]} waitingPipelines
+   * @param {readonly CompletedPipelineItem[]} completedPipelines
+   * @returns {Array<{ botId: string; displayName: string; count: number }>}
+   */
+  function buildBotFilterOptions(items, activePipelines, waitingPipelines, completedPipelines) {
+    /** @type {Map<string, { botId: string; displayName: string; count: number }>} */
+    const counts = new Map()
+    /**
+     * @param {Map<string, string>} cardBots
+     */
+    const tally = (cardBots) => {
+      for (const [botId, displayName] of cardBots.entries()) {
+        const prev = counts.get(botId)
+        if (prev) {
+          prev.count += 1
+          if (prev.displayName === botId && displayName !== botId) {
+            prev.displayName = displayName
+          }
+        } else {
+          counts.set(botId, { botId, displayName, count: 1 })
+        }
+      }
+    }
+
+    for (const item of items) {
+      tally(collectBotsForCard(item, 'needs'))
+    }
+    for (const pipe of activePipelines) {
+      tally(collectBotsForCard(pipe, 'active'))
+    }
+    for (const pipe of waitingPipelines) {
+      tally(collectBotsForCard(pipe, 'waiting'))
+    }
+    for (const pipe of completedPipelines) {
+      tally(collectBotsForCard(pipe, 'completed'))
+    }
+
+    const sorted = Array.from(counts.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count
+      return a.displayName.localeCompare(b.displayName, 'zh-CN')
+    })
+
+    if (selectedBotFilter !== null && !counts.has(selectedBotFilter)) {
+      sorted.push({
+        botId: selectedBotFilter,
+        displayName: botDisplayNameById[selectedBotFilter] ?? selectedBotFilter,
+        count: 0
+      })
+    }
+
+    return sorted
+  }
+
+  /**
+   * @param {string} rawQuery
+   * @returns {string[]}
+   */
+  function tokenizeSearchQuery(rawQuery) {
+    const normalized = rawQuery.trim().toLowerCase()
+    return normalized ? normalized.split(/\s+/).filter(Boolean) : []
+  }
+
+  /**
+   * @param {InboxItem | ActivePipelineItem | CompletedPipelineItem} card
+   * @param {'needs' | 'active' | 'waiting' | 'completed'} kind
+   * @param {string | null} botFilter
+   * @param {readonly string[]} searchTokens
+   * @returns {boolean}
+   */
+  function matchesCardFilters(card, kind, botFilter, searchTokens) {
+    if (botFilter !== null) {
+      const cardBots = collectBotsForCard(card, kind)
+      if (!cardBots.has(botFilter)) {
+        return false
+      }
+    }
+    if (searchTokens.length === 0) {
+      return true
+    }
+
+    /** @type {string[]} */
+    const parts = []
+    /**
+     * @param {unknown} value
+     */
+    const pushText = (value) => {
+      if (typeof value === 'string' && value.trim()) {
+        parts.push(value)
+      }
+    }
+    /**
+     * @param {unknown} num
+     */
+    const pushNumber = (num) => {
+      if (typeof num === 'number' && Number.isFinite(num)) {
+        parts.push(`#${num}`, String(num))
+      }
+    }
+
+    pushText(card.title)
+    pushText(card.taskKey)
+
+    if (kind === 'needs') {
+      const item = /** @type {InboxItem} */ (card)
+      pushNumber(item.number)
+      pushText(item.botName)
+      pushText(item.botId)
+      for (const pod of item.workerPods ?? []) {
+        pushText(pod.taskSummary)
+      }
+    } else if (kind === 'active' || kind === 'waiting') {
+      const pipe = /** @type {ActivePipelineItem} */ (card)
+      pushNumber(pipe.itemNumber)
+      pushText(pipe.currentBotName)
+      pushText(pipe.currentBotId)
+      pushText(pipe.waitingNote)
+      for (const pod of pipe.workerPods ?? []) {
+        pushText(pod.taskSummary)
+      }
+    } else {
+      const pipe = /** @type {CompletedPipelineItem} */ (card)
+      pushNumber(pipe.itemNumber)
+      pushText(pipe.currentBotName)
+      pushText(pipe.currentBotId)
+      pushText(pipe.closeNote)
+    }
+
+    for (const node of card.relayChain ?? []) {
+      pushText(node.displayName)
+      pushText(node.botId)
+      pushText(node.assignmentSummary)
+      pushText(node.handoffSummary)
+      pushText(node.waitingNote)
+      pushNumber(node.itemNumber)
+      for (const pod of node.workerPods ?? []) {
+        pushText(pod.taskSummary)
+      }
+    }
+
+    const haystack = parts.join('\n').toLowerCase()
+    return searchTokens.every((tok) => haystack.includes(tok))
+  }
+
+  /**
+   * Renders the sticky keyword search bar that stays pinned directly under the telemetry header.
+   * @returns {string}
+   */
+  function renderStickySearchBarHtml() {
+    const clearBtnHtml =
+      searchQuery.length > 0
+        ? `<button
+            type="button"
+            class="filter-search-clear"
+            data-action="clear-search"
+            aria-label="清除搜索关键词"
+            title="清除搜索"
+          >×</button>`
+        : ''
+
+    return `
+      <div class="filter-search-sticky" role="search" aria-label="任务关键词搜索">
+        <div class="filter-search-wrap">
+          <span class="filter-search-icon" aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            class="filter-search-input"
+            data-action="search-input"
+            value="${escapeHtml(searchQuery)}"
+            placeholder="搜索标题、#编号、Bot、摘要或 Waits on…"
+            aria-label="搜索任务"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          ${clearBtnHtml}
+        </div>
+      </div>
+    `
+  }
+
+  /**
+   * @param {{
+   *   botOptions: Array<{ botId: string; displayName: string; count: number }>
+   *   allTotal: number
+   *   filteredTotal: number
+   *   hasActiveFilter: boolean
+   * }} params
+   * @returns {string}
+   */
+  function renderFilterBarHtml({ botOptions, allTotal, filteredTotal, hasActiveFilter }) {
+    if (botOptions.length === 0 && !hasActiveFilter) {
+      return ''
+    }
+
+    const canCollapseBots = botOptions.length > DEFAULT_VISIBLE_BOT_PILLS
+    let visibleBots = botOptions
+    if (canCollapseBots && !isBotPillsExpanded) {
+      visibleBots = botOptions.slice(0, DEFAULT_VISIBLE_BOT_PILLS)
+      if (
+        selectedBotFilter !== null &&
+        !visibleBots.some((bot) => bot.botId === selectedBotFilter)
+      ) {
+        const selectedOption = botOptions.find((bot) => bot.botId === selectedBotFilter)
+        if (selectedOption) {
+          visibleBots = [...visibleBots, selectedOption]
+        }
+      }
+    }
+    const hiddenBotCount = Math.max(0, botOptions.length - visibleBots.length)
+    const toggleBtnHtml =
+      canCollapseBots && (isBotPillsExpanded || hiddenBotCount > 0)
+        ? `<button
+            type="button"
+            class="filter-bot-toggle"
+            data-action="toggle-bot-pills"
+            aria-expanded="${isBotPillsExpanded ? 'true' : 'false'}"
+            title="${isBotPillsExpanded ? '收起多余的 Bot 筛选胶囊' : `展开其余 ${hiddenBotCount} 个 Bot 筛选胶囊`}"
+          >${isBotPillsExpanded ? '收起 ▴' : `展开全部 (+${hiddenBotCount}) ▾`}</button>`
+        : ''
+
+    const botPillsHtml =
+      botOptions.length > 0
+        ? `
+          <div class="filter-bot-pills" role="group" aria-label="按 Bot 筛选">
+            <button
+              type="button"
+              class="filter-bot-pill ${selectedBotFilter === null ? 'is-active' : ''}"
+              data-action="filter-bot"
+              data-bot-id=""
+              aria-pressed="${selectedBotFilter === null ? 'true' : 'false'}"
+              title="显示全部 Bot 任务"
+            ><span class="filter-pill-label">全部</span><span class="filter-pill-count">${allTotal}</span></button>
+            ${visibleBots
+              .map((bot) => {
+                const isSelected = selectedBotFilter === bot.botId
+                return `<button
+                  type="button"
+                  class="filter-bot-pill ${isSelected ? 'is-active' : ''}${bot.count === 0 ? ' is-zero' : ''}"
+                  data-action="filter-bot"
+                  data-bot-id="${escapeHtml(bot.botId)}"
+                  aria-pressed="${isSelected ? 'true' : 'false'}"
+                  title="${escapeHtml(isSelected ? `${bot.displayName}（再次点击取消筛选）` : `${bot.displayName}（点击仅看该 Bot 任务）`)}"
+                ><span class="filter-pill-label">${escapeHtml(bot.displayName)}</span><span class="filter-pill-count">${bot.count}</span></button>`
+              })
+              .join('')}
+          </div>
+        `
+        : ''
+
+    const resetBtnHtml = hasActiveFilter
+      ? `<button
+            type="button"
+            class="filter-reset-link"
+            data-action="reset-filters"
+          >重置筛选</button>`
+      : ''
+
+    const statusRowHtml =
+      hasActiveFilter || toggleBtnHtml
+        ? `
+        <div class="filter-status-row">
+          <span class="filter-status-summary"${hasActiveFilter ? ' role="status" aria-live="polite"' : ''}>${hasActiveFilter ? `匹配 ${filteredTotal} / 共 ${allTotal}` : ''}</span>
+          <div class="filter-status-actions">
+            ${resetBtnHtml}
+            ${toggleBtnHtml}
+          </div>
+        </div>
+      `
+        : ''
+
+    return `
+      <section class="filter-bar" aria-label="按 Bot 筛选">
+        ${botPillsHtml}
+        ${statusRowHtml}
+      </section>
+    `
   }
 
   /**
@@ -4717,11 +5061,50 @@ export function createPanelController(options) {
       ? `<div class="callout ${noticeToneClass}" role="status">${escapeHtml(actionNotice.message)}</div>`
       : ''
 
-    const allZero =
-      items.length === 0 &&
-      activePipelines.length === 0 &&
-      waitingPipelines.length === 0 &&
-      completedPipelines.length === 0
+    const allTotal =
+      items.length + activePipelines.length + waitingPipelines.length + completedPipelines.length
+    const allZero = allTotal === 0
+    const searchTokens = tokenizeSearchQuery(searchQuery)
+    const hasActiveFilter = selectedBotFilter !== null || searchTokens.length > 0
+    const botOptions = buildBotFilterOptions(
+      items,
+      activePipelines,
+      waitingPipelines,
+      completedPipelines
+    )
+
+    const visibleItems = hasActiveFilter
+      ? items.filter((it) => matchesCardFilters(it, 'needs', selectedBotFilter, searchTokens))
+      : items
+    const visibleActivePipelines = hasActiveFilter
+      ? activePipelines.filter((p) =>
+          matchesCardFilters(p, 'active', selectedBotFilter, searchTokens)
+        )
+      : activePipelines
+    const visibleWaitingPipelines = hasActiveFilter
+      ? waitingPipelines.filter((p) =>
+          matchesCardFilters(p, 'waiting', selectedBotFilter, searchTokens)
+        )
+      : waitingPipelines
+    const visibleCompletedPipelines = hasActiveFilter
+      ? completedPipelines.filter((p) =>
+          matchesCardFilters(p, 'completed', selectedBotFilter, searchTokens)
+        )
+      : completedPipelines
+
+    const filteredTotal =
+      visibleItems.length +
+      visibleActivePipelines.length +
+      visibleWaitingPipelines.length +
+      visibleCompletedPipelines.length
+
+    const stickySearchBarHtml = renderStickySearchBarHtml()
+    const filterBarHtml = renderFilterBarHtml({
+      botOptions,
+      allTotal,
+      filteredTotal,
+      hasActiveFilter
+    })
     const emptyHtml =
       allZero && !snap.pollError
         ? `
@@ -4734,19 +5117,45 @@ export function createPanelController(options) {
         `
         : ''
 
+    const selectedBotOption =
+      selectedBotFilter !== null
+        ? botOptions.find((opt) => opt.botId === selectedBotFilter) ?? null
+        : null
+    const filterEmptyDesc =
+      selectedBotOption && selectedBotOption.count === 0
+        ? `当前选中的 Bot「${selectedBotOption.displayName}」暂无任务卡片，可切换其他 Bot 或重置筛选。`
+        : '当前筛选或搜索条件下没有匹配的任务卡片，可调整关键词或重置筛选。'
+    const filterEmptyHtml =
+      !allZero && hasActiveFilter && filteredTotal === 0
+        ? `
+          <div class="empty-state filter-empty-state" role="status">
+            <div class="empty-icon">🔎</div>
+            <div class="empty-title">未找到匹配的任务</div>
+            <div class="empty-desc">${escapeHtml(filterEmptyDesc)}</div>
+            <button type="button" class="btn btn-xs btn-outline" data-action="reset-filters">重置筛选</button>
+          </div>
+        `
+        : ''
+
+    const needsCountLabel = hasActiveFilter
+      ? `匹配 ${visibleItems.length} / 共 ${items.length}`
+      : String(visibleItems.length)
     const needsSection =
-      items.length > 0
+      visibleItems.length > 0
         ? `
           <section class="zone-section" id="zone-needs" data-zone-section="needs">
-            <h2 class="zone-heading"><span class="zone-heading-static">🟠 待你拍板 (${items.length})</span></h2>
-            <div class="zone-cards" id="zone-cards-needs">${items.map((it) => renderNeedsYouCardHtml(it, nowMs)).join('')}</div>
+            <h2 class="zone-heading"><span class="zone-heading-static">🟠 待你拍板 (${needsCountLabel})</span></h2>
+            <div class="zone-cards" id="zone-cards-needs">${visibleItems.map((it) => renderNeedsYouCardHtml(it, nowMs)).join('')}</div>
           </section>
         `
         : ''
 
     const isActiveCollapsed = Boolean(collapsedZones.active)
+    const activeCountLabel = hasActiveFilter
+      ? `匹配 ${visibleActivePipelines.length} / 共 ${activePipelines.length}`
+      : String(visibleActivePipelines.length)
     const activeSection =
-      activePipelines.length > 0
+      visibleActivePipelines.length > 0
         ? `
           <section class="zone-section ${isActiveCollapsed ? 'is-collapsed' : ''}" id="zone-active" data-zone-section="active">
             <h2 class="zone-heading">
@@ -4759,21 +5168,24 @@ export function createPanelController(options) {
                 aria-controls="zone-cards-active"
               >
                 <span class="zone-chevron" aria-hidden="true">${isActiveCollapsed ? '▸' : '▾'}</span>
-                <span>🔵 正在执行 (${activePipelines.length})</span>
+                <span>🔵 正在执行 (${activeCountLabel})</span>
               </button>
             </h2>
             ${
               isActiveCollapsed
                 ? ''
-                : `<div class="zone-cards" id="zone-cards-active">${activePipelines.map((p) => renderActiveCardHtml(p, nowMs)).join('')}</div>`
+                : `<div class="zone-cards" id="zone-cards-active">${visibleActivePipelines.map((p) => renderActiveCardHtml(p, nowMs)).join('')}</div>`
             }
           </section>
         `
         : ''
 
     const isWaitingCollapsed = Boolean(collapsedZones.waiting)
+    const waitingCountLabel = hasActiveFilter
+      ? `匹配 ${visibleWaitingPipelines.length} / 共 ${waitingPipelines.length}`
+      : String(visibleWaitingPipelines.length)
     const waitingSection =
-      waitingPipelines.length > 0
+      visibleWaitingPipelines.length > 0
         ? `
           <section class="zone-section ${isWaitingCollapsed ? 'is-collapsed' : ''}" id="zone-waiting" data-zone-section="waiting">
             <h2 class="zone-heading">
@@ -4786,21 +5198,24 @@ export function createPanelController(options) {
                 aria-controls="zone-cards-waiting"
               >
                 <span class="zone-chevron" aria-hidden="true">${isWaitingCollapsed ? '▸' : '▾'}</span>
-                <span>⏳ 等待中 (${waitingPipelines.length})</span>
+                <span>⏳ 等待中 (${waitingCountLabel})</span>
               </button>
             </h2>
             ${
               isWaitingCollapsed
                 ? ''
-                : `<div class="zone-cards" id="zone-cards-waiting">${waitingPipelines.map((p) => renderWaitingCardHtml(p, nowMs)).join('')}</div>`
+                : `<div class="zone-cards" id="zone-cards-waiting">${visibleWaitingPipelines.map((p) => renderWaitingCardHtml(p, nowMs)).join('')}</div>`
             }
           </section>
         `
         : ''
 
     const isCompletedCollapsed = Boolean(collapsedZones.completed)
+    const completedCountLabel = hasActiveFilter
+      ? `匹配 ${visibleCompletedPipelines.length} / 共 ${completedPipelines.length}`
+      : String(visibleCompletedPipelines.length)
     const completedSection =
-      completedPipelines.length > 0
+      visibleCompletedPipelines.length > 0
         ? `
           <section class="zone-section ${isCompletedCollapsed ? 'is-collapsed' : ''}" id="zone-completed" data-zone-section="completed">
             <h2 class="zone-heading">
@@ -4813,13 +5228,13 @@ export function createPanelController(options) {
                 aria-controls="zone-cards-completed"
               >
                 <span class="zone-chevron" aria-hidden="true">${isCompletedCollapsed ? '▸' : '▾'}</span>
-                <span>🟢 已完成 (${completedPipelines.length})</span>
+                <span>🟢 已完成 (${completedCountLabel})</span>
               </button>
             </h2>
             ${
               isCompletedCollapsed
                 ? ''
-                : `<div class="zone-cards" id="zone-cards-completed">${completedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')}</div>`
+                : `<div class="zone-cards" id="zone-cards-completed">${visibleCompletedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')}</div>`
             }
           </section>
         `
@@ -4835,10 +5250,13 @@ export function createPanelController(options) {
           snap.pollIntervalSeconds,
           false
         )}
+        ${stickySearchBarHtml}
+        ${filterBarHtml}
         ${pollErrorBanner}
         ${partialBanner}
         ${noticeBanner}
         ${emptyHtml}
+        ${filterEmptyHtml}
         ${needsSection}
         ${activeSection}
         ${waitingSection}
@@ -5123,14 +5541,21 @@ export function createPanelController(options) {
      */
     jumpToZone(zone) {
       isIntervalMenuOpen = false
-      const count =
+      const searchTokens = tokenizeSearchQuery(searchQuery)
+      const hasActiveFilter = selectedBotFilter !== null || searchTokens.length > 0
+      const rawList =
         zone === 'needs'
-          ? (snapshot?.items?.length ?? 0)
+          ? (snapshot?.items ?? [])
           : zone === 'active'
-            ? (snapshot?.activePipelines?.length ?? 0)
+            ? (snapshot?.activePipelines ?? [])
             : zone === 'waiting'
-              ? (snapshot?.waitingPipelines?.length ?? 0)
-              : (snapshot?.completedPipelines?.length ?? 0)
+              ? (snapshot?.waitingPipelines ?? [])
+              : (snapshot?.completedPipelines ?? [])
+      const count = hasActiveFilter
+        ? rawList.filter((entry) =>
+            matchesCardFilters(entry, zone, selectedBotFilter, searchTokens)
+          ).length
+        : rawList.length
 
       if (count <= 0) {
         const label =
@@ -5143,7 +5568,10 @@ export function createPanelController(options) {
                 : '已完成'
         actionNotice = {
           tone: 'neutral',
-          message: `当前暂无「${label}」事项`
+          message:
+            hasActiveFilter && rawList.length > 0
+              ? `当前筛选条件下暂无「${label}」匹配事项`
+              : `当前暂无「${label}」事项`
         }
         notifyRender()
         onScrollToZone(zone, { empty: true })
@@ -5160,6 +5588,64 @@ export function createPanelController(options) {
       }
       notifyRender()
       onScrollToZone(zone, { empty: false })
+    },
+
+    /**
+     * @param {string | null | undefined} botId
+     */
+    setBotFilter(botId) {
+      const normalized =
+        typeof botId === 'string' && botId.trim() && botId.trim() !== 'all'
+          ? botId.trim()
+          : null
+      const next = normalized !== null && selectedBotFilter === normalized ? null : normalized
+      if (selectedBotFilter === next) {
+        return
+      }
+      selectedBotFilter = next
+      notifyRender()
+    },
+
+    /**
+     * @param {string} query
+     * @param {{ forceRender?: boolean }} [opts]
+     */
+    setSearchQuery(query, opts = {}) {
+      const next = typeof query === 'string' ? query : ''
+      if (searchQuery === next && !opts.forceRender) {
+        return
+      }
+      searchQuery = next
+      notifyRender()
+    },
+
+    clearSearchQuery() {
+      if (searchQuery === '') {
+        return
+      }
+      searchQuery = ''
+      notifyRender()
+    },
+
+    resetFilters() {
+      if (selectedBotFilter === null && searchQuery === '') {
+        return
+      }
+      selectedBotFilter = null
+      searchQuery = ''
+      notifyRender()
+    },
+
+    /**
+     * @param {boolean} [forceExpanded]
+     */
+    toggleBotPillsExpanded(forceExpanded) {
+      const next = typeof forceExpanded === 'boolean' ? forceExpanded : !isBotPillsExpanded
+      if (isBotPillsExpanded === next) {
+        return
+      }
+      isBotPillsExpanded = next
+      notifyRender()
     },
 
     /**
@@ -6090,6 +6576,9 @@ export function createPanelController(options) {
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,
         hasAgentsMdPreviewModal: Boolean(agentsMdPreviewModal),
         collapsedZones: { ...collapsedZones },
+        selectedBotFilter,
+        searchQuery,
+        isBotPillsExpanded,
         avatarsByBotId: { ...avatarsByBotId },
         draftsByUid: { ...draftsByUid },
         selectionsByUid: { ...selectionsByUid },

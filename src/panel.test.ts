@@ -8578,4 +8578,996 @@ describe('REQ-68 remote Bot display differentiation, avatar isolation & environm
 
     ctrl.dispose()
   })
+
+  test('bot filter pills support single selection, switching, toggling back to all, and keep global telemetry counts', async () => {
+    const needsA = makeItem({
+      uid: 'item-bot-a',
+      number: 292,
+      botId: 'bot-gpu',
+      botName: 'gpu-bot',
+      taskKey: 'PROJ-12',
+      title: '[PROJ-12] 调度 GPU 集群算力',
+      relayChain: [
+        {
+          nodeId: 'bot-gpu:1',
+          roleKind: 'bot',
+          botId: 'bot-gpu',
+          displayName: 'gpu-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-gpu-1',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '等待确认显卡配额',
+          assignmentSummary: '核验 GPU 节点可用性',
+          links: []
+        }
+      ]
+    })
+
+    const needsB = makeItem({
+      uid: 'item-bot-b',
+      number: 293,
+      botId: 'bot-oss',
+      botName: 'oss-bot',
+      taskKey: 'PROJ-13',
+      title: '[PROJ-13] 审核 PR 文档改动',
+      relayChain: [
+        {
+          nodeId: 'bot-oss:1',
+          roleKind: 'bot',
+          botId: 'bot-oss',
+          displayName: 'oss-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-oss-1',
+          chatAvailable: true,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: '等待发布说明拍板',
+          assignmentSummary: '整理开源仓库 Changelog',
+          links: []
+        }
+      ]
+    })
+
+    const activeGpu: ActivePipelineItem = {
+      pipelineKey: 'active-gpu-1',
+      taskKey: 'PROJ-14',
+      title: '[PROJ-14] 训练任务压测',
+      status: 'working',
+      currentBotId: 'bot-gpu',
+      currentBotName: 'gpu-bot',
+      currentChatId: 'chat-gpu-2',
+      itemNumber: 294,
+      relayChain: [
+        {
+          nodeId: 'bot-gpu:active',
+          roleKind: 'bot',
+          botId: 'bot-gpu',
+          displayName: 'gpu-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-gpu-2',
+          chatAvailable: true,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: '正在执行压测脚本',
+          assignmentSummary: '执行多卡吞吐基准测试',
+          waitingNote: '等待 CUDA 镜像拉取完成',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: '等待 CUDA 镜像拉取完成',
+      externalLinks: [],
+      updatedAt: NOW - 15_000
+    }
+
+    const completedOss: CompletedPipelineItem = {
+      pipelineKey: 'done-oss-1',
+      taskKey: 'PROJ-15',
+      title: '[PROJ-15] 合并依赖升级 PR',
+      status: 'done',
+      currentBotId: 'bot-oss',
+      currentBotName: 'oss-bot',
+      currentChatId: 'chat-oss-2',
+      itemNumber: 295,
+      relayChain: [
+        {
+          nodeId: 'bot-oss:done',
+          roleKind: 'bot',
+          botId: 'bot-oss',
+          displayName: 'oss-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-oss-2',
+          chatAvailable: true,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '已完成合入',
+          assignmentSummary: '自动升级依赖并验证 CI',
+          links: []
+        }
+      ],
+      closeNote: 'PR #88 已合并',
+      externalLinks: [],
+      completedAt: NOW - 100_000,
+      updatedAt: NOW - 100_000
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [needsA, needsB],
+            activePipelines: [activeGpu],
+            completedPipelines: [completedOss]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Initial state: filter bar renders "全部" (4) and deduplicated bot pills (gpu-bot: 2, oss-bot: 2)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id=""[^>]*aria-pressed="true"[^>]*>.*全部.*4/s)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-gpu"[^>]*aria-pressed="false"[^>]*>.*gpu-bot.*2/s)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-oss"[^>]*aria-pressed="false"[^>]*>.*oss-bot.*2/s)
+
+    // Select gpu-bot
+    ctrl.setBotFilter('bot-gpu')
+    assert.equal(ctrl.getState().selectedBotFilter, 'bot-gpu')
+    assert.match(html, /匹配 2 \/ 共 4/)
+    assert.match(html, /🟠 待你拍板 \(匹配 1 \/ 共 2\)/)
+    assert.match(html, /🔵 正在执行 \(匹配 1 \/ 共 1\)/)
+    assert.equal(html.includes('data-card-key="needs:item-bot-a"'), true)
+    assert.equal(html.includes('data-card-key="needs:item-bot-b"'), false)
+    assert.equal(html.includes('data-card-key="active:active-gpu-1"'), true)
+    assert.equal(html.includes('data-card-key="completed:done-oss-1"'), false)
+    // Telemetry bar keeps real global counts (2 / 1 / 1)
+    assert.match(html, /🟠 2 待拍板/)
+    assert.match(html, /🔵 1 正在执行/)
+    assert.match(html, /🟢 1 已完成/)
+
+    // Switch directly to oss-bot
+    ctrl.setBotFilter('bot-oss')
+    assert.equal(ctrl.getState().selectedBotFilter, 'bot-oss')
+    assert.equal(html.includes('data-card-key="needs:item-bot-a"'), false)
+    assert.equal(html.includes('data-card-key="needs:item-bot-b"'), true)
+    assert.equal(html.includes('data-card-key="completed:done-oss-1"'), true)
+
+    // Clicking the active bot pill again toggles back to "全部"
+    ctrl.setBotFilter('bot-oss')
+    assert.equal(ctrl.getState().selectedBotFilter, null)
+    assert.equal(html.includes('data-card-key="needs:item-bot-a"'), true)
+    assert.equal(html.includes('data-card-key="needs:item-bot-b"'), true)
+    assert.equal(html.includes('data-card-key="active:active-gpu-1"'), true)
+    assert.equal(html.includes('data-card-key="completed:done-oss-1"'), true)
+
+    ctrl.dispose()
+  })
+
+  test('keyword search matches title, item number, bot name, assignment summary, and Waits on case-insensitively and supports clear', async () => {
+    const needsItem = makeItem({
+      uid: 'item-search-1',
+      number: 292,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      taskKey: 'PROJ-20',
+      title: '[PROJ-20] GPU 推理服务扩容',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-dev-292',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '等待确认副本数',
+          assignmentSummary: '调整 TensorRT 推理参数',
+          links: []
+        }
+      ]
+    })
+
+    const activePipe: ActivePipelineItem = {
+      pipelineKey: 'pipe-search-2',
+      taskKey: 'PROJ-21',
+      title: '[PROJ-21] 灰度发布校验',
+      status: 'waiting',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-293',
+      itemNumber: 293,
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-qa-293',
+          chatAvailable: true,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: '等待外部流水线',
+          assignmentSummary: '回归接口兼容性',
+          waitingNote: 'Waits on upstream Staging deploy',
+          links: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: 'Waits on upstream Staging deploy',
+      externalLinks: [],
+      updatedAt: NOW - 25_000
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [needsItem],
+            activePipelines: [activePipe],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Match title case-insensitively
+    ctrl.setSearchQuery('gpu')
+    assert.match(html, /data-action="clear-search"/)
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), true)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), false)
+
+    // Match item number "#292"
+    ctrl.setSearchQuery('#292')
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), true)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), false)
+
+    // Match bot name
+    ctrl.setSearchQuery('QA-BOT')
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), false)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), true)
+
+    // Match assignment summary
+    ctrl.setSearchQuery('tensorrt')
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), true)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), false)
+
+    // Match Waits on text
+    ctrl.setSearchQuery('staging deploy')
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), false)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), true)
+
+    // Clear search restores all cards and hides clear button
+    ctrl.clearSearchQuery()
+    assert.equal(ctrl.getState().searchQuery, '')
+    assert.equal(html.includes('data-action="clear-search"'), false)
+    assert.equal(html.includes('data-card-key="needs:item-search-1"'), true)
+    assert.equal(html.includes('data-card-key="active:pipe-search-2"'), true)
+
+    ctrl.dispose()
+  })
+
+  test('combined bot filter + keyword search shows empty state and reset button when no cards match', async () => {
+    const itemA = makeItem({
+      uid: 'item-combo-1',
+      number: 301,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      title: '[PROJ-30] 修复登录鉴权超时',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:combo',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-dev-301',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '等待鉴权方案拍板',
+          assignmentSummary: '排查登录超时原因',
+          links: []
+        }
+      ]
+    })
+    const itemB = makeItem({
+      uid: 'item-combo-2',
+      number: 302,
+      botId: 'bot-qa',
+      botName: 'qa-bot',
+      title: '[PROJ-31] 补充 GPU 压测报告',
+      relayChain: [
+        {
+          nodeId: 'bot-qa:combo',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-qa-302',
+          chatAvailable: true,
+          handedOffAt: NOW - 40_000,
+          handoffSummary: '等待压测结论确认',
+          assignmentSummary: '汇总 GPU 压测指标',
+          links: []
+        }
+      ]
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [itemA, itemB],
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    ctrl.setBotFilter('bot-dev')
+    ctrl.setSearchQuery('GPU')
+
+    assert.match(html, /filter-empty-state/)
+    assert.match(html, /未找到匹配的任务/)
+    assert.match(html, /data-action="reset-filters"/)
+    assert.match(html, /匹配 0 \/ 共 2/)
+    assert.equal(html.includes('data-card-key="needs:item-combo-1"'), false)
+    assert.equal(html.includes('data-card-key="needs:item-combo-2"'), false)
+
+    // Reset filters clears both bot selection and keyword query
+    ctrl.resetFilters()
+    assert.equal(ctrl.getState().selectedBotFilter, null)
+    assert.equal(ctrl.getState().searchQuery, '')
+    assert.equal(html.includes('filter-empty-state'), false)
+    assert.equal(html.includes('data-card-key="needs:item-combo-1"'), true)
+    assert.equal(html.includes('data-card-key="needs:item-combo-2"'), true)
+
+    ctrl.dispose()
+  })
+
+  test('background snapshot refresh preserves active bot filter and search query even if selected bot temporarily has no cards', async () => {
+    const itemDev = makeItem({
+      uid: 'item-refresh-dev',
+      number: 401,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      title: '[PROJ-40] 优化 PR 构建缓存',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:refresh',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-dev-401',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '等待确认缓存策略',
+          assignmentSummary: '优化 PR 构建缓存命中',
+          links: []
+        }
+      ]
+    })
+    const itemQa = makeItem({
+      uid: 'item-refresh-qa',
+      number: 402,
+      botId: 'bot-qa',
+      botName: 'qa-bot',
+      title: '[PROJ-41] 回归测试 PR 流水线',
+      relayChain: [
+        {
+          nodeId: 'bot-qa:refresh',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-qa-402',
+          chatAvailable: true,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: '等待回归放行',
+          assignmentSummary: '执行 PR 流水线回归',
+          links: []
+        }
+      ]
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [itemDev, itemQa],
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    ctrl.setBotFilter('bot-dev')
+    ctrl.setSearchQuery('PR')
+    assert.equal(html.includes('data-card-key="needs:item-refresh-dev"'), true)
+    assert.equal(html.includes('data-card-key="needs:item-refresh-qa"'), false)
+
+    // 15s background refresh arrives where bot-dev still has matching card
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [itemDev, itemQa],
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: NOW + 15_000
+      })
+    )
+    assert.equal(ctrl.getState().selectedBotFilter, 'bot-dev')
+    assert.equal(ctrl.getState().searchQuery, 'PR')
+    assert.equal(html.includes('data-card-key="needs:item-refresh-dev"'), true)
+    assert.equal(html.includes('data-card-key="needs:item-refresh-qa"'), false)
+
+    // Subsequent refresh arrives where bot-dev temporarily has 0 cards
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [itemQa],
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: NOW + 30_000
+      })
+    )
+    assert.equal(ctrl.getState().selectedBotFilter, 'bot-dev')
+    assert.equal(ctrl.getState().searchQuery, 'PR')
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-dev"[^>]*aria-pressed="true"[^>]*>.*dev-bot.*0/s)
+    assert.match(html, /filter-empty-state/)
+    assert.match(html, /当前选中的 Bot「dev-bot」暂无任务卡片/)
+    assert.match(html, /data-action="reset-filters"/)
+
+    ctrl.dispose()
+  })
+
+  test('review P2 fixes: empty snapshot keeps search input mounted, setSearchQuery supports forceRender for IME composition flush, and long unbroken bot name wraps safely', async () => {
+    const itemA = makeItem({
+      uid: 'item-p2-1',
+      number: 501,
+      botId: 'bot-long',
+      botName: 'superlongcontinuousenglishbotnamewithoutspaces0123456789',
+      title: '[PROJ-50] 验证空态与超长 Bot 名称'
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [itemA],
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    let renderCount = 0
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        renderCount += 1
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // P2-1: setSearchQuery with same value skips redundant render by default, but forceRender flushes pending IME composition updates
+    ctrl.setSearchQuery('PROJ')
+    const countAfterFirstSet = renderCount
+    ctrl.setSearchQuery('PROJ')
+    assert.equal(renderCount, countAfterFirstSet)
+    ctrl.setSearchQuery('PROJ', { forceRender: true })
+    assert.equal(renderCount, countAfterFirstSet + 1)
+
+    // P2-3: long unbroken English bot name renders in empty state when bot has 0 cards after refresh
+    ctrl.setBotFilter('bot-long')
+    ctrl.clearSearchQuery()
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [
+          makeItem({
+            uid: 'item-p2-other',
+            number: 502,
+            botId: 'bot-other',
+            botName: 'other-bot',
+            title: '[PROJ-51] 其他 Bot 任务',
+            relayChain: [
+              {
+                nodeId: 'bot-other:1',
+                roleKind: 'bot',
+                botId: 'bot-other',
+                displayName: 'other-bot',
+                visualState: 'waiting_owner',
+                round: 1,
+                chatId: 'chat-other-502',
+                chatAvailable: true,
+                handedOffAt: NOW - 10_000,
+                handoffSummary: '等待确认',
+                assignmentSummary: '其他任务',
+                links: []
+              }
+            ]
+          })
+        ],
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: NOW + 15_000
+      })
+    )
+    assert.match(html, /filter-empty-state/)
+    assert.match(
+      html,
+      /当前选中的 Bot「superlongcontinuousenglishbotnamewithoutspaces0123456789」暂无任务卡片/
+    )
+
+    // P2-2: resetting filters and transitioning to a 0-card empty snapshot still keeps the search input mounted
+    ctrl.resetFilters()
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items: [],
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: NOW + 30_000
+      })
+    )
+    assert.match(html, /data-action="search-input"/)
+    assert.match(html, /全员待命/)
+
+    // Verify CSS wrap guard for long bot names and app.mjs pendingRenderAfterComposition flush
+    const stylesPath = path.resolve(process.cwd(), 'panel', 'styles.css')
+    const stylesCss = await fs.readFile(stylesPath, 'utf8')
+    assert.match(stylesCss, /\.empty-desc\s*\{[^}]*max-width:\s*min\(100%,\s*280px\);[^}]*overflow-wrap:\s*anywhere;/s)
+    assert.match(stylesCss, /\.filter-empty-state\s+\.empty-desc\s*\{[^}]*max-width:\s*min\(100%,\s*280px\);[^}]*overflow-wrap:\s*anywhere;/s)
+
+    const appPath = path.resolve(process.cwd(), 'panel', 'app.mjs')
+    const appSource = await fs.readFile(appPath, 'utf8')
+    assert.match(appSource, /pendingRenderAfterComposition/)
+    assert.match(appSource, /setSearchQuery\(target\.value,\s*\{\s*forceRender:\s*shouldForceFlush\s*\}\)/)
+
+    ctrl.dispose()
+  })
+
+  test('bot filter pills wrap and collapse beyond threshold, keep selected hidden bot visible, preserve expanded state on refresh, and keep search bar sticky', async () => {
+    const botNames = [
+      'alpha-bot',
+      'beta-bot',
+      'gamma-bot',
+      'delta-bot',
+      'epsilon-bot',
+      'zeta-bot',
+      'eta-bot',
+      'theta-bot'
+    ]
+    const items = botNames.map((name, idx) =>
+      makeItem({
+        uid: `item-wrap-${idx + 1}`,
+        number: 600 + idx + 1,
+        botId: `bot-${idx + 1}`,
+        botName: name,
+        title: `[PROJ-${60 + idx}] 任务 ${name}`,
+        relayChain: [
+          {
+            nodeId: `bot-${idx + 1}:1`,
+            roleKind: 'bot',
+            botId: `bot-${idx + 1}`,
+            displayName: name,
+            visualState: 'waiting_owner',
+            round: 1,
+            chatId: `chat-wrap-${idx + 1}`,
+            chatAvailable: true,
+            handedOffAt: NOW - (idx + 1) * 10_000,
+            handoffSummary: `等待 ${name} 确认`,
+            assignmentSummary: `执行 ${name} 子任务`,
+            links: []
+          }
+        ]
+      })
+    )
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items,
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Search input lives inside dedicated sticky container separate from bot pills section
+    assert.match(html, /class="filter-search-sticky"[^>]*>.*data-action="search-input"/s)
+    assert.equal(ctrl.getState().isBotPillsExpanded, false)
+
+    // Default collapsed: 5 visible bot pills + expand toggle (+3)
+    const collapsedPillMatches = html.match(/data-action="filter-bot"[^>]*data-bot-id="bot-\d+"/g) ?? []
+    assert.equal(collapsedPillMatches.length, 5)
+    assert.match(
+      html,
+      /data-action="toggle-bot-pills"[^>]*aria-expanded="false"[^>]*>展开全部 \(\+3\) ▾<\/button>/
+    )
+
+    // Expand all 8 bot pills
+    ctrl.toggleBotPillsExpanded()
+    assert.equal(ctrl.getState().isBotPillsExpanded, true)
+    const expandedPillMatches = html.match(/data-action="filter-bot"[^>]*data-bot-id="bot-\d+"/g) ?? []
+    assert.equal(expandedPillMatches.length, 8)
+    assert.match(
+      html,
+      /data-action="toggle-bot-pills"[^>]*aria-expanded="true"[^>]*>收起 ▴<\/button>/
+    )
+
+    // Background 15s refresh preserves expanded state
+    bridge.emit(
+      'inbox.updated',
+      makeSnapshot({
+        items,
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: NOW + 15_000
+      })
+    )
+    assert.equal(ctrl.getState().isBotPillsExpanded, true)
+    assert.equal(
+      (html.match(/data-action="filter-bot"[^>]*data-bot-id="bot-\d+"/g) ?? []).length,
+      8
+    )
+
+    // Select a bot that falls in the collapsed tail (zeta-bot is sorted last alphabetically) and collapse
+    ctrl.setBotFilter('bot-6')
+    ctrl.toggleBotPillsExpanded(false)
+    assert.equal(ctrl.getState().isBotPillsExpanded, false)
+    assert.match(
+      html,
+      /data-action="filter-bot"[^>]*data-bot-id="bot-6"[^>]*aria-pressed="true"/
+    )
+    assert.match(
+      html,
+      /data-action="toggle-bot-pills"[^>]*aria-expanded="false"[^>]*>展开全部 \(\+2\) ▾<\/button>/
+    )
+
+    // CSS assertions: equal-width responsive grid without horizontal scroll, sticky search bar with z-index and opaque bg
+    const stylesPath = path.resolve(process.cwd(), 'panel', 'styles.css')
+    const stylesCss = await fs.readFile(stylesPath, 'utf8')
+    const pillsBlockMatch = stylesCss.match(/\.filter-bot-pills\s*\{([^}]*)\}/s)
+    assert.ok(pillsBlockMatch, 'expected .filter-bot-pills CSS block')
+    assert.match(pillsBlockMatch[1], /display:\s*grid;/)
+    assert.match(pillsBlockMatch[1], /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(110px,\s*1fr\)\);/)
+    assert.equal(/overflow-x:\s*auto/.test(pillsBlockMatch[1]), false)
+
+    // Toggle button lives in minimalist footer row (.filter-status-row), outside the bot grid
+    assert.match(html, /class="filter-status-row"[\s\S]*class="filter-status-actions"[\s\S]*data-action="toggle-bot-pills"/)
+
+    const stickyBlockMatch = stylesCss.match(/\.filter-search-sticky\s*\{([^}]*)\}/s)
+    assert.ok(stickyBlockMatch, 'expected .filter-search-sticky CSS block')
+    assert.match(stickyBlockMatch[1], /position:\s*sticky;/)
+    assert.match(stickyBlockMatch[1], /top:\s*var\(--ny-telemetry-height/)
+    assert.match(stickyBlockMatch[1], /z-index:\s*\d+;/)
+    assert.match(stickyBlockMatch[1], /background-color:\s*var\(--ny-sticky-bg\);/)
+
+    ctrl.dispose()
+  })
+
+  test('four-zone waitingPipelines: included in bot filter counts, bot filtering, keyword search, jumpToZone empty notice, and filter reset', async () => {
+    const needsItem = makeItem({
+      uid: 'item-4z-needs',
+      number: 601,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      taskKey: 'PROJ-601',
+      title: '[PROJ-601] 审批发布配置',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-dev-601',
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: null,
+          waitingNote: null,
+          itemStatus: 'needs_you',
+          itemNumber: 601,
+          links: [],
+          workerPods: []
+        }
+      ]
+    })
+
+    const activePipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-602',
+      taskKey: 'PROJ-602',
+      title: '[PROJ-602] 执行端到端回归',
+      status: 'working',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-602',
+      itemNumber: 602,
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-qa-602',
+          chatAvailable: true,
+          handedOffAt: NOW - 45_000,
+          handoffSummary: null,
+          waitingNote: null,
+          itemStatus: 'in_progress',
+          itemNumber: 602,
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 45_000
+    }
+
+    const waitingDev: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-603',
+      taskKey: 'PROJ-603',
+      title: '[PROJ-603] 等待上游镜像构建',
+      status: 'waiting',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-dev-603',
+      itemNumber: 603,
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-dev-603',
+          chatAvailable: true,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: null,
+          waitingNote: 'Waits on upstream CI-PIPELINE-99',
+          itemStatus: 'waiting',
+          itemNumber: 603,
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: 'Waits on upstream CI-PIPELINE-99',
+      externalLinks: [],
+      updatedAt: NOW - 120_000
+    }
+
+    const waitingOps: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-604',
+      taskKey: 'PROJ-604',
+      title: '[PROJ-604] 等待灰度窗口开启',
+      status: 'waiting',
+      currentBotId: 'bot-ops',
+      currentBotName: 'ops-bot',
+      currentChatId: 'chat-ops-604',
+      itemNumber: 604,
+      relayChain: [
+        {
+          nodeId: 'bot-ops:1',
+          roleKind: 'bot',
+          botId: 'bot-ops',
+          displayName: 'ops-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-ops-604',
+          chatAvailable: true,
+          handedOffAt: NOW - 90_000,
+          handoffSummary: null,
+          waitingNote: '等待维护窗口 02:00 UTC',
+          itemStatus: 'waiting',
+          itemNumber: 604,
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: '等待维护窗口 02:00 UTC',
+      externalLinks: [],
+      updatedAt: NOW - 90_000
+    }
+
+    const completedPipe: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-605',
+      taskKey: 'PROJ-605',
+      title: '[PROJ-605] 历史巡检已完成',
+      status: 'done',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-605',
+      itemNumber: 605,
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-qa-605',
+          chatAvailable: true,
+          handedOffAt: NOW - 300_000,
+          handoffSummary: null,
+          waitingNote: null,
+          itemStatus: 'done',
+          itemNumber: 605,
+          links: [],
+          workerPods: []
+        }
+      ],
+      closeNote: '巡检通过',
+      externalLinks: [],
+      completedAt: NOW - 240_000,
+      updatedAt: NOW - 240_000
+    }
+
+    const snap = makeSnapshot({
+      items: [needsItem],
+      activePipelines: [activePipe],
+      waitingPipelines: [waitingDev, waitingOps],
+      completedPipelines: [completedPipe]
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const scrollCalls: Array<{ zone: string; empty: boolean }> = []
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      },
+      onScrollToZone: (zone, info) => {
+        scrollCalls.push({ zone, empty: info.empty })
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Total count across all 4 zones is 5 (1 needs + 1 active + 2 waiting + 1 completed)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id=""[^>]*aria-pressed="true"[^>]*>.*全部.*5/s)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-dev"[^>]*>.*dev-bot.*2/s)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-qa"[^>]*>.*qa-bot.*2/s)
+    assert.match(html, /data-action="filter-bot"[^>]*data-bot-id="bot-ops"[^>]*>.*ops-bot.*1/s)
+    assert.match(html, /⏳ 2 等待中/)
+    assert.match(html, /⏳ 等待中 \(2\)/)
+
+    // Filter by bot-dev: 1 needs + 1 waiting = 2 / 5
+    ctrl.setBotFilter('bot-dev')
+    assert.match(html, /匹配 2 \/ 共 5/)
+    assert.match(html, /🟠 待你拍板 \(匹配 1 \/ 共 1\)/)
+    assert.match(html, /⏳ 等待中 \(匹配 1 \/ 共 2\)/)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-603"'), true)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-604"'), false)
+    assert.equal(html.includes('id="zone-active"'), false)
+    assert.equal(html.includes('id="zone-completed"'), false)
+    // Telemetry bar keeps real 4-zone totals
+    assert.match(html, /🟠 1 待拍板/)
+    assert.match(html, /🔵 1 正在执行/)
+    assert.match(html, /⏳ 2 等待中/)
+    assert.match(html, /🟢 1 已完成/)
+
+    // Filter by bot-qa (has 0 waiting cards): waiting section hides and jumpToZone('waiting') reports filtered empty notice
+    ctrl.setBotFilter('bot-qa')
+    assert.equal(html.includes('id="zone-waiting"'), false)
+    ctrl.jumpToZone('waiting')
+    assert.match(html, /当前筛选条件下暂无「等待中」匹配事项/)
+    assert.deepEqual(scrollCalls[scrollCalls.length - 1], { zone: 'waiting', empty: true })
+
+    // Keyword search matches waitingPipelines by waitingNote (case-insensitive)
+    ctrl.setBotFilter(null)
+    ctrl.setSearchQuery('ci-pipeline-99')
+    assert.match(html, /匹配 1 \/ 共 5/)
+    assert.match(html, /⏳ 等待中 \(匹配 1 \/ 共 2\)/)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-603"'), true)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-604"'), false)
+
+    // Keyword search matches waitingPipelines by #itemNumber
+    ctrl.setSearchQuery('#604')
+    assert.match(html, /匹配 1 \/ 共 5/)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-604"'), true)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-603"'), false)
+
+    // Non-matching search shows empty state; resetFilters restores all 4 zones
+    ctrl.setSearchQuery('no-such-waiting-keyword')
+    assert.match(html, /未找到匹配的任务/)
+    assert.equal(html.includes('id="zone-waiting"'), false)
+    ctrl.resetFilters()
+    assert.equal(html.includes('id="zone-waiting"'), true)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-603"'), true)
+    assert.equal(html.includes('data-card-key="waiting:task:PROJ-604"'), true)
+    assert.match(html, /⏳ 等待中 \(2\)/)
+
+    ctrl.dispose()
+  })
 })

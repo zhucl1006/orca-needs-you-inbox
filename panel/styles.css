@@ -14,6 +14,7 @@
   --ny-code-bg: rgba(255, 255, 255, 0.08);
   --ny-sticky-bg: #191c22;
   --ny-sticky-shadow: 0 6px 16px rgba(0, 0, 0, 0.34);
+  --ny-telemetry-height: 41px;
   --ny-menu-bg: #1f232b;
   --ny-menu-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
 
@@ -1412,7 +1413,8 @@ html.light .node-worker-badge {
 .empty-desc {
   font-size: 11.5px;
   color: var(--ny-muted);
-  max-width: 280px;
+  max-width: min(100%, 280px);
+  overflow-wrap: anywhere;
 }
 
 @keyframes ny-pulse {
@@ -3168,4 +3170,274 @@ body.light .focus-toast {
 .healthy-metrics-fold[hidden],
 .healthy-metrics-list[hidden] {
   display: none;
+}
+
+/* Sticky keyword search bar pinned directly under telemetry header */
+.filter-search-sticky {
+  position: sticky;
+  top: var(--ny-telemetry-height, 41px);
+  z-index: 28;
+  margin: -12px -12px 0;
+  padding: 6px 12px 8px;
+  background: color-mix(in srgb, var(--ny-bg) 95%, #ffffff 5%);
+  background-color: var(--ny-sticky-bg);
+  border-bottom: 1px solid var(--ny-card-border);
+  box-shadow: var(--ny-sticky-shadow);
+}
+
+html.light .filter-search-sticky,
+html[data-theme="light"] .filter-search-sticky,
+body.light .filter-search-sticky {
+  background: color-mix(in srgb, var(--ny-bg) 97%, #0f172a 3%);
+  background-color: var(--ny-sticky-bg);
+}
+
+/* Compact Bot filter pills container (scrolls naturally under sticky search bar) */
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-card-bg);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.filter-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.filter-search-icon {
+  position: absolute;
+  left: 8px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ny-subtle);
+  pointer-events: none;
+  user-select: none;
+}
+
+.filter-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 26px 0 26px;
+  border-radius: 6px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-input-bg);
+  color: var(--ny-fg);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.filter-search-input::placeholder {
+  color: var(--ny-subtle);
+}
+
+.filter-search-input:focus {
+  outline: none;
+  border-color: var(--ny-blue-border);
+  box-shadow: 0 0 0 2px var(--ny-blue-bg);
+}
+
+.filter-search-input::-webkit-search-decoration,
+.filter-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.filter-search-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ny-muted);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.filter-search-clear:hover {
+  background: var(--ny-pill-hover);
+  color: var(--ny-fg);
+}
+
+.filter-search-clear:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
+}
+
+.filter-bot-pills {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.filter-bot-pill {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-card-bg);
+  background-color: var(--ny-card-bg);
+  color: var(--ny-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.filter-bot-pill:hover {
+  background: var(--ny-pill-hover);
+  background-color: var(--ny-pill-hover);
+  color: var(--ny-fg);
+}
+
+.filter-bot-pill:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
+}
+
+.filter-bot-pill.is-active {
+  background: var(--ny-blue-bg);
+  background-color: var(--ny-blue-bg);
+  border-color: var(--ny-blue-border);
+  color: var(--ny-blue);
+  font-weight: 600;
+}
+
+.filter-bot-pill.is-zero:not(.is-active) {
+  background: var(--ny-card-bg);
+  background-color: var(--ny-card-bg);
+  color: var(--ny-muted);
+}
+
+.filter-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.filter-pill-count {
+  flex-shrink: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  opacity: 0.65;
+}
+
+.filter-bot-pill.is-active .filter-pill-count {
+  background: transparent;
+  opacity: 0.8;
+}
+
+.filter-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ny-card-border);
+  font-size: 11px;
+  color: var(--ny-muted);
+}
+
+.filter-status-summary {
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.filter-reset-link,
+.filter-bot-toggle {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ny-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.filter-reset-link:hover,
+.filter-bot-toggle:hover {
+  background: var(--ny-pill-hover);
+  color: var(--ny-fg);
+}
+
+.filter-reset-link:focus-visible,
+.filter-bot-toggle:focus-visible {
+  outline: 1.5px solid var(--ny-blue);
+  outline-offset: 1px;
+}
+
+.filter-empty-state {
+  padding-top: 20px;
+  padding-bottom: 20px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.filter-empty-state .empty-desc {
+  max-width: min(100%, 280px);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }

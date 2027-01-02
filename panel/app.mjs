@@ -12,6 +12,9 @@ export function bootstrapPanel() {
   }
 
   let isComposing = false
+  let pendingRenderAfterComposition = false
+  /** @type {string | null} */
+  let pendingRenderHtml = null
   /** @type {{ cardKey: string; metricKey: string } | null} */
   let pendingExplainerFocus = null
 
@@ -24,6 +27,20 @@ export function bootstrapPanel() {
       ? CSS.escape(raw)
       : String(raw).replace(/["\\]/g, '\\$&')
 
+  const syncStickyOffsets = () => {
+    const barEl = root.querySelector('.telemetry-bar')
+    const barHeight = barEl instanceof HTMLElement && barEl.offsetHeight > 0 ? Math.ceil(barEl.offsetHeight) : 0
+    if (barHeight > 0) {
+      root.style.setProperty('--ny-telemetry-height', `${barHeight}px`)
+    }
+    const searchEl = root.querySelector('.filter-search-sticky')
+    const searchHeight =
+      searchEl instanceof HTMLElement && searchEl.offsetHeight > 0 ? Math.ceil(searchEl.offsetHeight) : 0
+    if (barHeight > 0 || searchHeight > 0) {
+      root.style.setProperty('--ny-telemetry-offset', `${barHeight + searchHeight + 8}px`)
+    }
+  }
+
   /**
    * Updates the DOM while preserving active `<textarea>` or explainer-trigger focus, selection range,
    * and scroll offset across interactive toggles and background 15-second `inbox.updated` broadcasts.
@@ -31,12 +48,18 @@ export function bootstrapPanel() {
    */
   const renderToDom = (html) => {
     if (isComposing) {
+      pendingRenderAfterComposition = true
+      pendingRenderHtml = html
       return
     }
+    pendingRenderAfterComposition = false
+    pendingRenderHtml = null
     const prevScrollTop = window.scrollY
     const activeEl = document.activeElement
     /** @type {{ uid: string; start: number | null; end: number | null; scrollTop: number } | null} */
     let activeDraftState = null
+    /** @type {{ start: number | null; end: number | null } | null} */
+    let activeSearchState = null
     /** @type {{ cardKey: string; metricKey: string } | null} */
     let explainerFocusTarget = pendingExplainerFocus
     /** @type {{ action: string; cardKey: string } | null} */
@@ -50,6 +73,14 @@ export function bootstrapPanel() {
         start: activeEl.selectionStart,
         end: activeEl.selectionEnd,
         scrollTop: activeEl.scrollTop
+      }
+    } else if (
+      activeEl instanceof HTMLInputElement &&
+      activeEl.dataset.action === 'search-input'
+    ) {
+      activeSearchState = {
+        start: activeEl.selectionStart,
+        end: activeEl.selectionEnd
       }
     } else if (
       !explainerFocusTarget &&
@@ -84,6 +115,7 @@ export function bootstrapPanel() {
     }
 
     root.innerHTML = html
+    syncStickyOffsets()
 
     if (activeDraftState) {
       const selector = `textarea[data-draft-uid="${escapeCssAttr(activeDraftState.uid)}"]`
@@ -98,6 +130,18 @@ export function bootstrapPanel() {
           }
         }
         restored.scrollTop = activeDraftState.scrollTop
+      }
+    } else if (activeSearchState) {
+      const restoredSearch = root.querySelector('input[data-action="search-input"]')
+      if (restoredSearch instanceof HTMLInputElement && !restoredSearch.disabled) {
+        restoredSearch.focus({ preventScroll: true })
+        if (activeSearchState.start !== null && activeSearchState.end !== null) {
+          try {
+            restoredSearch.setSelectionRange(activeSearchState.start, activeSearchState.end)
+          } catch {
+            // ignore selection restore failure
+          }
+        }
       }
     } else if (explainerFocusTarget) {
       const btnSelector = `button[data-action="toggle-metric-explainer"][data-card-key="${escapeCssAttr(explainerFocusTarget.cardKey)}"][data-metric-key="${escapeCssAttr(explainerFocusTarget.metricKey)}"]`
@@ -130,16 +174,15 @@ export function bootstrapPanel() {
         window.scrollTo({ top: 0, behavior: 'smooth' })
         return
       }
-      const barEl = root.querySelector('.telemetry-bar')
-      if (barEl instanceof HTMLElement && barEl.offsetHeight > 0) {
-        root.style.setProperty('--ny-telemetry-offset', `${Math.ceil(barEl.offsetHeight) + 8}px`)
-      }
+      syncStickyOffsets()
       const sectionEl = root.querySelector(`#zone-${CSS.escape(zone)}`)
       if (sectionEl instanceof HTMLElement) {
         sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
     }
   })
+
+  window.addEventListener('resize', syncStickyOffsets)
 
   root.addEventListener('compositionstart', () => {
     isComposing = true
@@ -152,6 +195,30 @@ export function bootstrapPanel() {
       const uid = target.dataset.draftUid
       ctrl.setDraft(uid, target.value, { silentDom: true })
       syncSubmitButtonsForUid(root, uid, ctrl.canSubmitUid(uid))
+      if (pendingRenderAfterComposition) {
+        const htmlToFlush = pendingRenderHtml ?? ctrl.renderHtml()
+        pendingRenderAfterComposition = false
+        pendingRenderHtml = null
+        renderToDom(htmlToFlush)
+      }
+      return
+    }
+    if (target instanceof HTMLInputElement && target.dataset.action === 'search-input') {
+      const shouldForceFlush = pendingRenderAfterComposition
+      ctrl.setSearchQuery(target.value, { forceRender: shouldForceFlush })
+      if (pendingRenderAfterComposition) {
+        const htmlToFlush = pendingRenderHtml ?? ctrl.renderHtml()
+        pendingRenderAfterComposition = false
+        pendingRenderHtml = null
+        renderToDom(htmlToFlush)
+      }
+      return
+    }
+    if (pendingRenderAfterComposition) {
+      const htmlToFlush = pendingRenderHtml ?? ctrl.renderHtml()
+      pendingRenderAfterComposition = false
+      pendingRenderHtml = null
+      renderToDom(htmlToFlush)
     }
   })
 
@@ -161,6 +228,12 @@ export function bootstrapPanel() {
       const uid = target.dataset.draftUid
       ctrl.setDraft(uid, target.value, { silentDom: true })
       syncSubmitButtonsForUid(root, uid, ctrl.canSubmitUid(uid))
+      return
+    }
+    if (target instanceof HTMLInputElement && target.dataset.action === 'search-input') {
+      if (!isComposing) {
+        ctrl.setSearchQuery(target.value)
+      }
     }
   })
 
@@ -202,6 +275,17 @@ export function bootstrapPanel() {
 
   root.addEventListener('keydown', (ev) => {
     const target = ev.target
+    if (
+      target instanceof HTMLInputElement &&
+      target.dataset.action === 'search-input' &&
+      ev.key === 'Escape' &&
+      !ev.isComposing &&
+      target.value.length > 0
+    ) {
+      ev.preventDefault()
+      ctrl.clearSearchQuery()
+      return
+    }
     if (
       target instanceof HTMLTextAreaElement &&
       target.dataset.draftUid &&
@@ -304,6 +388,31 @@ export function bootstrapPanel() {
     if (action === 'refresh') {
       ev.preventDefault()
       void ctrl.refresh()
+      return
+    }
+
+    if (action === 'filter-bot') {
+      ev.preventDefault()
+      const botId = actionEl.dataset.botId ?? ''
+      ctrl.setBotFilter(botId || null)
+      return
+    }
+
+    if (action === 'clear-search') {
+      ev.preventDefault()
+      ctrl.clearSearchQuery()
+      return
+    }
+
+    if (action === 'reset-filters') {
+      ev.preventDefault()
+      ctrl.resetFilters()
+      return
+    }
+
+    if (action === 'toggle-bot-pills') {
+      ev.preventDefault()
+      ctrl.toggleBotPillsExpanded()
       return
     }
 
