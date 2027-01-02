@@ -1120,9 +1120,19 @@ export function createPanelController(options) {
       }
     }
     for (const pipe of snap.waitingPipelines ?? []) {
-      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
+      const pipeServer =
+        pipe.server ?? pipe.relayChain?.find((n) => n.botId === pipe.currentBotId)?.server
+      if (
+        !resolveRemoteServerMeta(pipeServer) &&
+        pipe.currentBotId &&
+        pipe.currentBotId.toLowerCase() !== 'worker'
+      ) {
+        ids.add(pipe.currentBotId)
+      }
       for (const n of pipe.relayChain ?? []) {
-        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
+        if (!resolveRemoteServerMeta(n.server) && n.botId && n.botId.toLowerCase() !== 'worker') {
+          ids.add(n.botId)
+        }
       }
     }
     for (const pipe of snap.completedPipelines ?? []) {
@@ -4478,6 +4488,10 @@ export function createPanelController(options) {
     const taskBadge = pipe.taskKey
       ? `<span class="task-badge tone-waiting">${escapeHtml(pipe.taskKey)}</span>`
       : ''
+    const waitingRemote = resolveRemoteServerMeta(pipe.server ?? selectedNode?.server)
+    const waitingServerBadgeHtml = waitingRemote
+      ? `<span class="server-badge" title="远端 Orca 环境：${escapeHtml(waitingRemote.title)}">🌐 ${escapeHtml(waitingRemote.name)}</span>`
+      : ''
     const numHtml =
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
@@ -4491,6 +4505,7 @@ export function createPanelController(options) {
           <div class="card-header-top">
             <div class="card-badges">
               ${taskBadge}
+              ${waitingServerBadgeHtml}
               ${numHtml}
               <span class="card-status-meta tone-waiting">等待中 · ${escapeHtml(formatRelativeTime(pipe.updatedAt, nowMs))}</span>
             </div>
@@ -4502,6 +4517,7 @@ export function createPanelController(options) {
         ${
           selectedNode
             ? renderNodeInspectorHtml({
+                cardKey,
                 node: selectedNode,
                 chain,
                 hopIndex: selectedIdx,

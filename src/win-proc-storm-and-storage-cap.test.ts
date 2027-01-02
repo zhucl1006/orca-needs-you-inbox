@@ -1086,4 +1086,180 @@ describe('Windows process storm throttling & 256 KiB storage key budget', () => 
       teardown()
     }
   })
+
+  test('BUG-72 AC-05: enforceSnapshotStorageBudget trims completedPipelines -> waitingPipelines -> activePipelines -> items in strict priority order', () => {
+    const heavyMd = 'M'.repeat(6_000)
+    const heavySummary = 'S'.repeat(600)
+    const padTitle = 'T'.repeat(240)
+
+    const makeActiveOrWaiting = (
+      prefix: 'active' | 'waiting',
+      count: number
+    ): InboxSnapshot['activePipelines'] =>
+      Array.from({ length: count }, (_, i) => ({
+        pipelineKey: `${prefix}-${i}`,
+        title: `PROJ-${prefix === 'active' ? 300 + i : 500 + i} ${padTitle}`,
+        taskKey: `PROJ-${prefix === 'active' ? 300 + i : 500 + i}`,
+        status: prefix === 'active' ? ('working' as const) : ('waiting' as const),
+        currentBotId: 'dev-bot',
+        currentBotName: 'dev-bot',
+        currentChatId: `chat-${prefix}-${i}`,
+        itemNumber: (prefix === 'active' ? 300 : 500) + i,
+        workerPods: [],
+        waitingNote: prefix === 'waiting' ? `等待依赖 #${i}` : null,
+        externalLinks: [],
+        updatedAt: 1_765_000_000_000 - i * 1000,
+        relayChain: [
+          {
+            nodeId: `node-${prefix}-${i}`,
+            roleKind: 'bot' as const,
+            displayName: 'dev-bot',
+            visualState: prefix === 'active' ? ('working' as const) : ('waiting' as const),
+            round: 1,
+            botId: 'dev-bot',
+            chatId: `chat-${prefix}-${i}`,
+            chatAvailable: true,
+            handedOffAt: 1_765_000_000_000 - i * 1000,
+            links: [],
+            outputMarkdown: heavyMd,
+            waitingNote: prefix === 'waiting' ? heavySummary : null,
+            assignmentSummary: heavySummary,
+            handoffSummary: heavySummary
+          }
+        ]
+      }))
+
+    const baseSnapshot: InboxSnapshot = {
+      items: Array.from({ length: 2 }, (_, i) => ({
+        uid: `u-needs-${i}`,
+        number: 10 + i,
+        botId: 'dev-bot',
+        botName: 'dev-bot',
+        title: `PROJ-${10 + i} Needs You approval`,
+        version: 1,
+        askEventId: `ev-${i}`,
+        askedAt: 1_765_000_000_000 - i * 1000,
+        chatId: `chat-needs-${i}`,
+        context: 'C'.repeat(800),
+        questions: [{ prompt: 'Approve?', options: [{ label: 'Yes' }], multi: false }],
+        updatedAt: 1_765_000_000_000 - i * 1000,
+        externalLinks: []
+      })),
+      activePipelines: makeActiveOrWaiting('active', 8),
+      waitingPipelines: makeActiveOrWaiting('waiting', 10),
+      completedPipelines: Array.from({ length: 8 }, (_, i) => ({
+        pipelineKey: `done-${i}`,
+        title: `PROJ-${700 + i} ${padTitle}`,
+        taskKey: `PROJ-${700 + i}`,
+        status: 'done' as const,
+        currentBotId: 'dev-bot',
+        currentBotName: 'dev-bot',
+        currentChatId: `chat-done-${i}`,
+        itemNumber: 700 + i,
+        completedAt: 1_765_000_000_000 - i * 1000,
+        updatedAt: 1_765_000_000_000 - i * 1000,
+        closeNote: heavyMd,
+        externalLinks: [],
+        relayChain: []
+      })),
+      lastSyncedAt: 1_765_000_000_000,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    }
+
+    // Measure exact Stage 5a boundary (completed=0, items context=0, all active=8 & waiting=10 stripped of markdown & summaries)
+    const probeAfterCompletedAndMarkdownStripped = enforceSnapshotStorageBudget(baseSnapshot, 40_000)
+    assert.equal(
+      (probeAfterCompletedAndMarkdownStripped.completedPipelines ?? []).length,
+      0,
+      'completedPipelines must be evicted to 0 before any waitingPipelines item is dropped'
+    )
+    assert.equal(
+      probeAfterCompletedAndMarkdownStripped.waitingPipelines?.length,
+      10,
+      'all 10 waitingPipelines must remain intact when stripping completedPipelines + heavy markdown fits budget'
+    )
+    assert.equal(probeAfterCompletedAndMarkdownStripped.activePipelines.length, 8)
+    assert.equal(probeAfterCompletedAndMarkdownStripped.items.length, 2)
+
+    // Compute exact Stage 5a byte sizes (after completed=0, items context='', and markdown + summaries stripped)
+    const stripSummariesSnapshot = (
+      waitingCount: number
+    ): InboxSnapshot => ({
+      ...baseSnapshot,
+      items: baseSnapshot.items.map((it) => ({ ...it, context: '' })),
+      activePipelines: baseSnapshot.activePipelines.map((p) => ({
+        ...p,
+        relayChain: p.relayChain.map((n) => ({
+          ...n,
+          outputMarkdown: null,
+          waitingNote: null,
+          assignmentSummary: null,
+          handoffSummary: null
+        }))
+      })),
+      waitingPipelines: (baseSnapshot.waitingPipelines ?? []).slice(0, waitingCount).map((p) => ({
+        ...p,
+        relayChain: p.relayChain.map((n) => ({
+          ...n,
+          outputMarkdown: null,
+          waitingNote: null,
+          assignmentSummary: null,
+          handoffSummary: null
+        }))
+      })),
+      completedPipelines: []
+    })
+
+    const fullWaitingAfterStage5aBytes = utf8JsonByteLength(stripSummariesSnapshot(10))
+    const zeroWaitingAfterStage5aBytes = utf8JsonByteLength(stripSummariesSnapshot(0))
+    assert.ok(fullWaitingAfterStage5aBytes > zeroWaitingAfterStage5aBytes + 2000)
+
+    const midWaitingBudget = Math.floor(
+      (fullWaitingAfterStage5aBytes + zeroWaitingAfterStage5aBytes) / 2
+    )
+    const trimmedWaitingStage = enforceSnapshotStorageBudget(baseSnapshot, midWaitingBudget)
+    assert.ok(
+      utf8JsonByteLength(trimmedWaitingStage) <= midWaitingBudget,
+      `trimmedWaitingStage must fit <= ${midWaitingBudget} bytes`
+    )
+    assert.equal((trimmedWaitingStage.completedPipelines ?? []).length, 0)
+    assert.ok(
+      (trimmedWaitingStage.waitingPipelines?.length ?? 0) < 10 &&
+        (trimmedWaitingStage.waitingPipelines?.length ?? 0) > 0,
+      `waitingPipelines must be partially trimmed (0 < len < 10) under midWaitingBudget, got ${trimmedWaitingStage.waitingPipelines?.length}`
+    )
+    assert.equal(
+      trimmedWaitingStage.activePipelines.length,
+      8,
+      'activePipelines must stay 100% intact (8/8) while waitingPipelines is being trimmed'
+    )
+    assert.equal(
+      trimmedWaitingStage.items.length,
+      2,
+      'Needs You items must stay 100% intact (2/2) while waitingPipelines is being trimmed'
+    )
+
+    // Tighten budget strictly below zeroWaitingAfterStage5aBytes so waitingPipelines hits 0 first, then activePipelines trims, while items stay 2/2
+    const trimActiveBudget = Math.max(2048, zeroWaitingAfterStage5aBytes - 1_200)
+    const trimmedActiveStage = enforceSnapshotStorageBudget(baseSnapshot, trimActiveBudget)
+    assert.ok(utf8JsonByteLength(trimmedActiveStage) <= trimActiveBudget)
+    assert.equal((trimmedActiveStage.completedPipelines ?? []).length, 0)
+    assert.equal(
+      trimmedActiveStage.waitingPipelines?.length ?? 0,
+      0,
+      'waitingPipelines must reach 0 before activePipelines loses any entry'
+    )
+    assert.ok(
+      trimmedActiveStage.activePipelines.length < 8 && trimmedActiveStage.activePipelines.length > 0,
+      `activePipelines must trim only after waitingPipelines is 0, got ${trimmedActiveStage.activePipelines.length}`
+    )
+    assert.equal(
+      trimmedActiveStage.items.length,
+      2,
+      'Needs You items must remain untouched (2/2) even when activePipelines begins trimming'
+    )
+  })
 })

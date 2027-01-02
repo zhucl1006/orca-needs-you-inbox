@@ -2046,14 +2046,25 @@ export function parsePipelineKeyDisambiguator(
   if (!pipelineKey) {
     return null
   }
-  const base = pipelineKey.includes(':item:')
-    ? pipelineKey.slice(0, pipelineKey.indexOf(':item:'))
-    : pipelineKey
-  const atIdx = base.lastIndexOf('@')
+  const cardItemIdx = pipelineKey.indexOf(':item:')
+  const withoutCardItem = cardItemIdx > 0 ? pipelineKey.slice(0, cardItemIdx) : pipelineKey
+  const clusterItemIdx = withoutCardItem.indexOf('@item:')
+  const base = clusterItemIdx > 0 ? withoutCardItem.slice(0, clusterItemIdx) : withoutCardItem
+  const lowerBase = base.toLowerCase()
+  const repoTagIdx = lowerBase.indexOf('@repo:')
+  const scopeTagIdx = lowerBase.indexOf('@scope:')
+  const atIdx =
+    repoTagIdx > 0 && scopeTagIdx > 0
+      ? Math.min(repoTagIdx, scopeTagIdx)
+      : repoTagIdx > 0
+        ? repoTagIdx
+        : scopeTagIdx > 0
+          ? scopeTagIdx
+          : base.lastIndexOf('@')
   if (atIdx <= 0) {
     return null
   }
-  const rawTag = base.slice(atIdx + 1).trim().toLowerCase()
+  const rawTag = lowerBase.slice(atIdx + 1).trim()
   if (!rawTag) {
     return null
   }
@@ -2192,6 +2203,7 @@ export function isPreservedPipelineSupersededByUpperNeeds(
     title: string
     currentBotId?: string | null
     currentChatId?: string | null
+    server?: InboxItem['server']
     itemNumber?: number | null
     externalLinks?: ReadonlyArray<{ url?: string | null }>
     relayChain?: ReadonlyArray<{
@@ -2212,6 +2224,7 @@ export function isPreservedPipelineSupersededByUpperNeeds(
   const cardRepoKeys = extractCardRepoIdentityKeys(card)
   const cardChatIds = collectNonHomeCardChatIds(card)
   const cardBotId = card.currentBotId?.trim() || null
+  const cardBotScope = cardBotId ? getBotScopeKey(cardBotId, card.server) : null
   const cardItemNum =
     typeof card.itemNumber === 'number' && Number.isFinite(card.itemNumber) ? card.itemNumber : null
 
@@ -2242,10 +2255,12 @@ export function isPreservedPipelineSupersededByUpperNeeds(
     if (hasExplicitSameRepoMatch(itemRepoKeys, cardRepoKeys)) {
       return true
     }
+    const itemBotId = item.botId?.trim() || null
+    const itemBotScope = itemBotId ? getBotScopeKey(itemBotId, item.server) : null
     if (
-      cardBotId &&
-      item.botId &&
-      cardBotId === item.botId &&
+      cardBotScope &&
+      itemBotScope &&
+      cardBotScope === itemBotScope &&
       cardItemNum !== null &&
       typeof item.number === 'number' &&
       Number.isFinite(item.number) &&

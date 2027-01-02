@@ -8432,4 +8432,150 @@ describe('REQ-68 remote Bot display differentiation, avatar isolation & environm
 
     ctrl.dispose()
   })
+
+  test('BUG-72 AC-02: renderWaitingCardHtml renders remote Server 🌐 badge and skips local avatar lookup for remote-only waiting bots', async () => {
+    const NOW = 1_765_000_000_000
+    const avatarRequests: string[][] = []
+
+    const remoteWaitingPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-722-REM',
+      taskKey: 'PROJ-722',
+      title: '[PROJ-722] 等待远端 Windows 签名机完成公证',
+      status: 'waiting',
+      currentBotId: 'rem-release-bot',
+      currentBotName: 'release-bot',
+      currentChatId: 'chat-rem-722',
+      server: { name: 'Win-Signer', on: 'env-win-signer' },
+      itemNumber: 72,
+      waitingNote: '等待公证回调',
+      workerPods: [],
+      externalLinks: [],
+      updatedAt: NOW - 30_000,
+      relayChain: [
+        {
+          nodeId: 'bot:remote:env-win-signer::rem-release-bot:0',
+          roleKind: 'bot',
+          botId: 'rem-release-bot',
+          displayName: 'release-bot',
+          server: { name: 'Win-Signer', on: 'env-win-signer' },
+          chatId: 'chat-rem-722',
+          chatAvailable: true,
+          round: 1,
+          visualState: 'waiting',
+          itemStatus: 'waiting',
+          itemNumber: 72,
+          waitingNote: '等待公证回调',
+          handedOffAt: NOW - 30_000,
+          handoffSummary: null,
+          links: [],
+          workerPods: []
+        }
+      ]
+    }
+
+    const nodeFallbackRemoteWaitingPipe: ActivePipelineItem = {
+      ...remoteWaitingPipe,
+      pipelineKey: 'task:PROJ-724-FALLBACK',
+      taskKey: 'PROJ-724',
+      title: '[PROJ-724] 节点级远端 Server 回退等待卡',
+      currentBotId: 'rem-qa-bot',
+      server: undefined,
+      relayChain: [
+        {
+          ...remoteWaitingPipe.relayChain[0],
+          nodeId: 'bot:remote:env-qa-box::rem-qa-bot:0',
+          botId: 'rem-qa-bot',
+          displayName: 'qa-bot',
+          server: { name: 'QA-Remote', on: 'env-qa-box' },
+          chatId: 'chat-rem-724'
+        }
+      ]
+    }
+
+    const localWaitingPipe: ActivePipelineItem = {
+      ...remoteWaitingPipe,
+      pipelineKey: 'task:PROJ-725-LOC',
+      taskKey: 'PROJ-725',
+      title: '[PROJ-725] 本机等待上游合并',
+      currentBotId: 'loc-dev-bot',
+      currentBotName: 'dev-bot',
+      server: undefined,
+      relayChain: [
+        {
+          ...remoteWaitingPipe.relayChain[0],
+          nodeId: 'bot:loc-dev-bot:0',
+          botId: 'loc-dev-bot',
+          displayName: 'dev-bot',
+          server: undefined,
+          chatId: 'chat-loc-725'
+        }
+      ]
+    }
+
+    const snap = makeSnapshot({
+      items: [],
+      activePipelines: [],
+      waitingPipelines: [remoteWaitingPipe, nodeFallbackRemoteWaitingPipe, localWaitingPipe],
+      completedPipelines: []
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': (input) => {
+          const ids = ((input as { botIds?: string[] })?.botIds ?? []).slice()
+          avatarRequests.push(ids)
+          return { avatars: {} }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Remote waiting card header renders `.server-badge` 🌐 Win-Signer
+    const remStart = html.indexOf('data-card-key="waiting:task:PROJ-722-REM"')
+    assert.ok(remStart >= 0, 'remote waiting card must render in #zone-cards-waiting')
+    const remHeaderEnd = html.indexOf('<div class="relay-track"', remStart)
+    const remHeaderHtml = html.slice(remStart, remHeaderEnd)
+    assert.ok(
+      remHeaderHtml.includes('class="server-badge"') && remHeaderHtml.includes('🌐 Win-Signer'),
+      'remote waiting card header must render 🌐 Win-Signer server-badge'
+    )
+
+    // 2. Waiting card without pipe.server falls back to selectedNode.server (matching renderActiveCardHtml)
+    const fbStart = html.indexOf('data-card-key="waiting:task:PROJ-724-FALLBACK"')
+    assert.ok(fbStart >= 0)
+    const fbHeaderEnd = html.indexOf('<div class="relay-track"', fbStart)
+    const fbHeaderHtml = html.slice(fbStart, fbHeaderEnd)
+    assert.ok(
+      fbHeaderHtml.includes('class="server-badge"') && fbHeaderHtml.includes('🌐 QA-Remote'),
+      'waiting card header must fall back to selectedNode.server for 🌐 QA-Remote server-badge'
+    )
+
+    // 3. Local waiting card header renders zero `.server-badge`
+    const locStart = html.indexOf('data-card-key="waiting:task:PROJ-725-LOC"')
+    assert.ok(locStart >= 0)
+    const locHeaderEnd = html.indexOf('<div class="relay-track"', locStart)
+    const locHeaderHtml = html.slice(locStart, locHeaderEnd)
+    assert.equal(
+      locHeaderHtml.includes('class="server-badge"'),
+      false,
+      'local waiting card header must NOT render server-badge'
+    )
+
+    // 4. Only local botId is sent to inbox.getBotAvatars (remote-only waiting botIds are excluded)
+    assert.deepEqual(avatarRequests, [['loc-dev-bot']])
+
+    ctrl.dispose()
+  })
 })

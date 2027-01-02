@@ -18878,4 +18878,323 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       .map((n) => n.botId)
     assert.ok(crossBots.includes('bot-dev') && crossBots.includes('bot-qa'), 'merged cross-Bot chain must contain both dev-bot and qa-bot')
   })
+
+  test('BUG-72 AC-01: preservedWaitingPipelines scopes succeededBotIds by getBotScopeKey(p.currentBotId, p.server) for remote same-ID bots', async () => {
+    const nowMs = 1_765_000_000_000
+    let pollRound = 1
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'shared-bot', name: 'shared-bot', paused: false },
+            {
+              id: 'shared-bot',
+              name: 'shared-bot',
+              paused: false,
+              server: { name: 'WinHost', on: 'win' }
+            }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const envIdx = args.indexOf('--environment')
+        const envVal = envIdx >= 0 ? args[envIdx + 1] : null
+
+        if (pollRound === 1) {
+          // Round 1: both local & remote succeed; remote shared-bot has static waiting #42
+          if (envVal === 'win') {
+            return okJson({
+              items: [
+                makeRawItem({
+                  uid: 'u-rem-wait-42',
+                  number: 42,
+                  status: 'waiting',
+                  title: '[PROJ-721] 等待远端构建产物上传',
+                  wait: { text: '等待 WinHost 构建上传', at: nowMs - 20_000 },
+                  links: [{ url: 'https://github.com/acme/repo-win/pull/42', kind: 'pr' }],
+                  chat: { id: 'chat-rem-42', kind: 'chat', title: '[PROJ-721] 远端等待' },
+                  updatedAt: nowMs - 20_000
+                })
+              ]
+            })
+          }
+          return okJson({ items: [] })
+        }
+
+        if (pollRound === 2) {
+          // Round 2: remote shared-bot fails (transient timeout), while local shared-bot succeeds
+          // and even exposes a local needs_you item with the SAME host-independent itemNumber #42
+          if (envVal === 'win') {
+            return errJson('timeout', 'remote win host transient timeout')
+          }
+          return okJson({
+            items: [
+              makeRawItem({
+                uid: 'u-loc-needs-42',
+                number: 42,
+                status: 'needs_you',
+                title: '[PROJ-721] 本机独立仓审批',
+                links: [{ url: 'https://github.com/acme/repo-mac/pull/42', kind: 'pr' }],
+                chat: { id: 'chat-loc-42', kind: 'chat', title: '[PROJ-721] 本机审批' },
+                updatedAt: nowMs - 5_000
+              })
+            ]
+          })
+        }
+
+        // Round 3: remote shared-bot recovers and succeeds with empty items (waiting #42 finished/cleared),
+        // while local shared-bot experiences a transient timeout!
+        if (envVal === 'win') {
+          return okJson({ items: [] })
+        }
+        return errJson('timeout', 'local shared-bot transient timeout')
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const envIdx = args.indexOf('--environment')
+        const envVal = envIdx >= 0 ? args[envIdx + 1] : null
+        const num = Number(args[3])
+        if (!envVal && num === 42) {
+          return okJson({
+            item: makeRawItem({
+              uid: 'u-loc-needs-42',
+              number: 42,
+              status: 'needs_you',
+              title: '[PROJ-721] 本机独立仓审批',
+              links: [{ url: 'https://github.com/acme/repo-mac/pull/42', kind: 'pr' }],
+              chat: { id: 'chat-loc-42', kind: 'chat', title: '[PROJ-721] 本机审批' },
+              updatedAt: nowMs - 5_000
+            }),
+            events: [
+              {
+                id: 'evt-loc-42',
+                kind: 'ask',
+                createdAt: nowMs - 5_000,
+                payload: {
+                  questions: [{ prompt: '批准本机发布？', options: [{ label: '批准' }] }]
+                }
+              }
+            ]
+          })
+        }
+        return okJson({ item: null, events: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return okJson({ chats: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => nowMs })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await flushAsync()
+
+      const r1 = (await worker.request('inbox.getState', {
+        supportsWaitingZone: true
+      })) as InboxSnapshot
+      assert.equal(r1.waitingPipelines?.length, 1, 'Round 1 must place remote waiting #42 in waitingPipelines')
+      assert.equal(r1.waitingPipelines?.[0]?.server?.on, 'win')
+
+      // Round 2: remote shared-bot fails, local shared-bot succeeds -> remote waiting #42 MUST be preserved!
+      pollRound = 2
+      const r2 = (await worker.request('inbox.refresh', {
+        supportsWaitingZone: true
+      })) as InboxSnapshot
+      assert.equal(r2.items.length, 1, 'Local shared-bot needs_you #42 must appear in items')
+      assert.ok(
+        (r2.waitingPipelines ?? []).some(
+          (p) => p.server?.on === 'win' && p.itemNumber === 42 && p.taskKey === 'PROJ-721'
+        ),
+        'Remote shared-bot waiting #42 must stay preserved when only local same-ID shared-bot succeeded'
+      )
+
+      // Round 3: remote shared-bot succeeds with 0 items, local shared-bot fails -> remote waiting #42 MUST be cleared (no zombie)!
+      pollRound = 3
+      const r3 = (await worker.request('inbox.refresh', {
+        supportsWaitingZone: true
+      })) as InboxSnapshot
+      assert.equal(
+        (r3.waitingPipelines ?? []).some((p) => p.server?.on === 'win'),
+        false,
+        'Remote shared-bot waiting #42 must NOT be zombie-preserved once remote shared-bot poll succeeded'
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('BUG-72 AC-03: parsePipelineKeyDisambiguator strips @item: cluster suffix and preserves @repo:/@scope: through aggregateThreeZoneState & partial-failure superseding', () => {
+    const nowMs = 1_765_000_000_000
+
+    // 1) Direct unit coverage of @item: combinations with @repo:, @scope:, and :item:
+    assert.deepEqual(
+      parsePipelineKeyDisambiguator('task:PROJ-900@repo:github.com/acme/beta@item:24'),
+      {
+        kind: 'repo',
+        value: 'github.com/acme/beta',
+        repoKeys: ['repo-full:github.com/acme/beta', 'repo-owner:acme/beta', 'repo-slug:beta']
+      }
+    )
+    assert.deepEqual(
+      parsePipelineKeyDisambiguator('task:PROJ-900@repo:acme/beta@item:24-2:item:u-1'),
+      {
+        kind: 'repo',
+        value: 'acme/beta',
+        repoKeys: ['repo-owner:acme/beta', 'repo-slug:beta']
+      }
+    )
+    assert.deepEqual(
+      parsePipelineKeyDisambiguator('task:PROJ-900@scope:chat-a-900@item:24'),
+      {
+        kind: 'scope',
+        value: 'chat-a-900',
+        repoKeys: []
+      }
+    )
+    assert.deepEqual(
+      parsePipelineKeyDisambiguator('task:PROJ-900@scope:bot@win-host@item:24:item:u-2'),
+      {
+        kind: 'scope',
+        value: 'bot@win-host',
+        repoKeys: []
+      }
+    )
+    assert.equal(
+      parsePipelineKeyDisambiguator('task:US-02@item:24'),
+      null,
+      'bare taskKey with only @item: disambiguator must not be mistaken for @repo: or @scope:'
+    )
+
+    // 2) End-to-end cluster collision in aggregateThreeZoneState producing @scope:...@item:24 at src/domain.ts:7194
+    const opsBot: RawBotSummary = { id: 'bot-ops', name: 'ops-bot', paused: false }
+    const qaBot: RawBotSummary = { id: 'bot-qa', name: 'qa-bot', paused: false }
+    const agg = aggregateThreeZoneState({
+      bots: [opsBot, qaBot],
+      needsYouItems: [
+        {
+          uid: 'u-alpha-10',
+          number: 10,
+          botId: 'bot-qa',
+          botName: 'qa-bot',
+          chatId: 'chat-alpha-10',
+          title: '[PROJ-723] Alpha 仓审批',
+          context: '',
+          questions: [],
+          externalLinks: [
+            { label: 'PR', url: 'https://github.com/acme/repo-alpha/pull/10', kind: 'pr' }
+          ],
+          version: 1,
+          askEventId: 'ev-10',
+          askedAt: nowMs - 30_000,
+          updatedAt: nowMs - 30_000
+        },
+        {
+          uid: 'u-gamma-11',
+          number: 11,
+          botId: 'bot-qa',
+          botName: 'qa-bot',
+          chatId: 'chat-gamma-11',
+          title: '[PROJ-723] Gamma 仓审批',
+          context: '',
+          questions: [],
+          externalLinks: [
+            { label: 'PR', url: 'https://github.com/acme/repo-gamma/pull/11', kind: 'pr' }
+          ],
+          version: 1,
+          askEventId: 'ev-11',
+          askedAt: nowMs - 29_000,
+          updatedAt: nowMs - 29_000
+        }
+      ],
+      activeItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'u-home-349',
+            number: 349,
+            title: '[PROJ-723] Home 等待窗口 A',
+            status: 'waiting',
+            wait: '等待窗口 A',
+            chat: { id: 'chat-ops-home', kind: 'home', title: 'Home' },
+            updatedAt: nowMs - 20_000
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'u-home-24',
+            number: 24,
+            title: '[PROJ-723] Home 历史归档 B',
+            status: 'done',
+            closedAt: nowMs - 86_400_000,
+            closeNote: '已归档',
+            chat: { id: 'chat-ops-home', kind: 'home', title: 'Home' },
+            updatedAt: nowMs - 86_400_000
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([['bot-ops', [{ id: 'chat-ops-home', home: true, title: 'Home' }]]]),
+      nowMs
+    })
+
+    assert.equal(agg.waitingPipelines.length, 1)
+    assert.equal(agg.completedPipelines.length, 1)
+    assert.equal(agg.completedPipelines[0].pipelineKey, 'task:PROJ-723@scope:chat-ops-home@item:24')
+    assert.deepEqual(parsePipelineKeyDisambiguator(agg.completedPipelines[0].pipelineKey), {
+      kind: 'scope',
+      value: 'chat-ops-home',
+      repoKeys: []
+    })
+
+    // 3) Preserved card with @repo:acme/repo-beta@item:24 (even with externalLinks stripped) retains repo identity across superseding checks
+    const strippedPreservedBetaCard = {
+      ...agg.waitingPipelines[0],
+      pipelineKey: 'task:PROJ-723@repo:acme/repo-beta@item:24',
+      externalLinks: [],
+      relayChain: agg.waitingPipelines[0].relayChain.map((n) => ({
+        ...n,
+        links: [],
+        handoffSummary: null,
+        outputMarkdown: null
+      }))
+    }
+
+    // Cross-repo needs_you (acme/repo-alpha & acme/repo-gamma) MUST NOT supersede @repo:acme/repo-beta@item:24
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(strippedPreservedBetaCard, agg.items),
+      false,
+      'conflicting repos must NOT supersede @repo:acme/repo-beta@item:24 waiting card'
+    )
+
+    // Same-repo needs_you (acme/repo-beta) MUST supersede @repo:acme/repo-beta@item:24 via recovered @repo: identity
+    const sameRepoBetaNeeds: InboxItem = {
+      ...agg.items[0],
+      uid: 'u-beta-handoff',
+      number: 500,
+      chatId: 'chat-qa-beta-500',
+      pipelineKey: 'task:PROJ-723',
+      taskKey: 'PROJ-723',
+      externalLinks: [
+        { label: 'PR', url: 'https://github.com/acme/repo-beta/pull/500', kind: 'pr' }
+      ]
+    }
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(strippedPreservedBetaCard, [sameRepoBetaNeeds]),
+      true,
+      'same-repo acme/repo-beta needs_you must supersede @repo:acme/repo-beta@item:24 waiting card'
+    )
+  })
 })

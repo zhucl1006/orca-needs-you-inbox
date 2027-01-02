@@ -10,12 +10,12 @@
 | 打开面板命令 | `needsYouInbox.open` | `orca.panels.open('needs-you-inbox')` |
 | 立即刷新命令 | `needsYouInbox.refresh` | `inbox.refresh` → `pollOnce()` |
 
-## 2. 三区态势面板与核心交互选择器
+## 2. 四区态势面板与核心交互选择器
 | 功能模块 | 关键 DOM 选择器 / 属性 | 预期行为与 RPC |
 | --- | --- | --- |
-| 顶栏吸顶直达与调频 | `[data-action="jump-zone"]`、`[data-action="set-poll-interval"]` | 平滑定位至对应分区；热更新 `5s~60s` 轮询间隔（`inbox.setPollInterval`） |
-| 三区卡片容器 | `#zone-cards-needs`、`#zone-cards-active`、`#zone-cards-completed` | 分别渲染待拍板（`.card-needs`）、正在执行（`.card-active`）、最近完成（`.card-completed`） |
-| 远端服务器标识 | `.server-badge`、`.node-server-tag`、`.inspector-server-tag` | 仅当 Bot 携带 `server: { name, on }` 时渲染 `🌐 <server.name>`；本机 Bot 零额外标签 |
+| 顶栏吸顶直达与调频 | `[data-action="jump-zone"]`（含 `data-zone="needs"` / `"active"` / `"waiting"` / `"completed"`）、`[data-action="set-poll-interval"]` | 平滑定位（目标分区已折叠时自动展开）至对应分区；热更新 `5s~60s` 轮询间隔（`inbox.setPollInterval`） |
+| 四区容器与折叠面板 | `#zone-needs`、`#zone-active`、`#zone-waiting`、`#zone-completed`；`#zone-cards-needs`、`#zone-cards-active`、`#zone-cards-waiting`、`#zone-cards-completed`；`[data-action="toggle-zone"][data-zone="waiting"]` | 分别渲染待拍板（`.card-needs`）、正在执行（`.card-active`）、等待中（`.card-waiting`，纯静态等待链路独立成区，支持折叠持久化 `inbox.collapsedZones.v1`）、最近完成（`.card-completed`） |
+| 远端服务器标识 | `.server-badge`、`.node-server-tag`、`.inspector-server-tag` | 仅当 Bot 携带 `server: { name, on }` 时在四区卡片头、接力节点与检视器渲染 `🌐 <server.name>`；本机 Bot 零额外标签 |
 | 接力链节点切换 | `.relay-node[data-action="select-node"]` | 切换下方 `.node-inspector` 检视棒次，不跳转离开收件箱且保留全部未提交草稿 |
 | 打开节点会话 | `.open-chat-btn[data-action="open-chat"]`（远端含 `data-environment`） | 调用 `inbox.openChat` → `orca bot chats open <chatId> --bot <botId> --focus`（远端自动附带 `--environment <server.on>`） |
 | Worker 聚焦与降级 | `[data-action="focus-worker"]`、`[data-action="open-worker-coordinator"]` | 活跃 Worker 直达终端/Worktree；已结束或已清理 Worker 打开所属非 Home 协调会话（远端自动透传 `data-environment`） |

@@ -221,4 +221,62 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       `Expected >= 8 withEnvironmentArgs(...) call sites in src/worker.ts (item list, item show x3, bot chats, bot chats open x2, agent send x2, agent read), found ${wrappedMatches.length}`
     )
   })
+
+  test('BUG-72 CI Hardening & AC-04: enforces getBotScopeKey in succeededBotIds.has, 4-zone resolveRemoteServerMeta parity, and Waiting zone selectors in docs/feature-map.md', async () => {
+    const workerSrc = await fs.readFile(path.join(REPO_ROOT, 'src', 'worker.ts'), 'utf8')
+    const controllerSrc = await fs.readFile(path.join(REPO_ROOT, 'panel', 'controller.mjs'), 'utf8')
+    const featureMap = await fs.readFile(path.join(REPO_ROOT, 'docs', 'feature-map.md'), 'utf8')
+
+    // 1) Every succeededBotIds.has(...) in src/worker.ts MUST wrap its argument with getBotScopeKey(...)
+    const succeededHasCalls = workerSrc.match(/succeededBotIds\.has\([^)]+\)/g) ?? []
+    assert.ok(
+      succeededHasCalls.length >= 4,
+      `Expected >= 4 succeededBotIds.has(...) checks across 4 zones in src/worker.ts, found ${succeededHasCalls.length}`
+    )
+    for (const callExpr of succeededHasCalls) {
+      assert.ok(
+        callExpr.includes('getBotScopeKey('),
+        `Bare botId passed to succeededBotIds.has is forbidden (breaks paired remote same-ID bots): ${callExpr}`
+      )
+    }
+
+    // 2) All 4 zone card renderers and collectBotIdsFromSnapshot in panel/controller.mjs must invoke resolveRemoteServerMeta
+    for (const fnName of [
+      'collectBotIdsFromSnapshot',
+      'renderNeedsYouCardHtml',
+      'renderActiveCardHtml',
+      'renderWaitingCardHtml',
+      'renderCompletedCardHtml'
+    ]) {
+      const startIdx = controllerSrc.indexOf(`function ${fnName}(`)
+      assert.ok(startIdx >= 0, `Expected function ${fnName} in panel/controller.mjs`)
+      const nextFnIdx = controllerSrc.indexOf('\n  function ', startIdx + 1)
+      const fnBody = controllerSrc.slice(startIdx, nextFnIdx > startIdx ? nextFnIdx : startIdx + 3000)
+      if (fnName === 'collectBotIdsFromSnapshot') {
+        const count = (fnBody.match(/resolveRemoteServerMeta\(/g) ?? []).length
+        assert.ok(
+          count >= 8,
+          `collectBotIdsFromSnapshot must guard all 4 zones (card + relayChain nodes = 8 checks) with resolveRemoteServerMeta, found ${count}`
+        )
+      } else {
+        assert.ok(
+          fnBody.includes('resolveRemoteServerMeta(') && fnBody.includes('server-badge'),
+          `${fnName} must render remote .server-badge via resolveRemoteServerMeta(...)`
+        )
+      }
+    }
+
+    // 3) AC-04: docs/feature-map.md must document Waiting zone and all required selectors
+    for (const selector of [
+      '#zone-waiting',
+      '#zone-cards-waiting',
+      '.card-waiting',
+      'data-zone="waiting"'
+    ]) {
+      assert.ok(
+        featureMap.includes(selector),
+        `docs/feature-map.md must document Waiting zone selector: ${selector}`
+      )
+    }
+  })
 })

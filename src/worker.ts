@@ -2943,7 +2943,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             (p) =>
               Boolean(p.currentBotId) &&
               p.currentBotId.toLowerCase() !== 'worker' &&
-              !succeededBotIds.has(p.currentBotId) &&
+              !succeededBotIds.has(getBotScopeKey(p.currentBotId, p.server)) &&
               !lowerKeys.has(p.pipelineKey) &&
               !preservedActiveKeys.has(p.pipelineKey) &&
               !isSupersededByUpperNeedsItem(p)
